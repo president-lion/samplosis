@@ -1,5 +1,5 @@
 """Adding samples named for their notes and dynamics (Ab3P.wav, Ab3MF.wav) maps them: each note's samples cover the
-keys halfway to the next note, and a note's loudness layers split the velocity range, softest lowest."""
+only their own key (no other key plays them), and a note's loudness layers split the velocity range, softest lowest."""
 from test_plugin import P, browse_add, got, gui, tone  # noqa: F401 (P: a fixture)
 
 
@@ -18,11 +18,11 @@ def test_adding_named_samples_maps_them(P, tmp_path):
     out = gui(P, tmp_path, "keep_length off\n", browse_add(kit(tmp_path / "kit")) + ["list Samples", "status"])
     assert [x.split(",")[0] for x in got(out, "list")[0][1:]] == ["Ab3MF.wav", "Ab3P.wav", "C4MF.wav", "C4P.wav",
                                                                   "E4.wav"]
-    assert rows(out) == ["root G#3, keys C-1 to A#3, velocity 64 to 127",
-                         "root G#3, keys C-1 to A#3, velocity 1 to 63",
-                         "root C4, keys B3 to D4, velocity 64 to 127",
-                         "root C4, keys B3 to D4, velocity 1 to 63",
-                         "root E4, keys D#4 to G9, velocity 1 to 127"]
+    assert rows(out) == ["root G#3, keys G#3 to G#3, velocity 64 to 127",
+                         "root G#3, keys G#3 to G#3, velocity 1 to 63",
+                         "root C4, keys C4 to C4, velocity 64 to 127",
+                         "root C4, keys C4 to C4, velocity 1 to 63",
+                         "root E4, keys E4 to E4, velocity 1 to 127"]
     st = [ln for ln in out.splitlines() if ln.startswith("status: ")][-1]
     assert st == "status: Ready: 5 samples, mapped to 3 notes in up to 2 velocity layers", st
 
@@ -46,7 +46,7 @@ def test_adding_more_notes_remaps(P, tmp_path):
     tone(a, "C4.wav", 262)
     tone(b, "C5.wav", 523)
     out = gui(P, tmp_path, "keep_length off\n", browse_add(a) + browse_add(b) + ["list Samples", "status"])
-    assert rows(out) == ["root C4, keys C-1 to F#4, velocity 1 to 127", "root C5, keys G4 to G9, velocity 1 to 127"]
+    assert rows(out) == ["root C4, keys C4 to C4, velocity 1 to 127", "root C5, keys C5 to C5, velocity 1 to 127"]
     st = [ln for ln in out.splitlines() if ln.startswith("status: ")][-1]
     assert st == "status: Ready: 2 samples, mapped to 2 notes", st
 

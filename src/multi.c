@@ -315,8 +315,7 @@ SMP_API int smp_multi_set_range(SmpMulti *m, int i, int klo, int khi, int vlo, i
   sync_zone(m, z);
   return 1;
 }
-/* every sample whose file name gives a note: its note's keys reach halfway to the next sampled notes (the lowest
-   down to C-1, the highest up to G9), and the samples on one note split velocity 1..127, softest lowest (no dynamic
+/* every sample whose file name gives a note: it plays on that key only (no other key plays it), and the samples on one note split velocity 1..127, softest lowest (no dynamic
    ranks as mf; ties keep the list's order). Returns how many notes; *layers the most samples on one */
 SMP_API int smp_multi_map_by_name(SmpMulti *m, int *layers) {
   int note[SMP_MULTI_MAX], dyn[SMP_MULTI_MAX], notes[SMP_MULTI_MAX], nn = 0, most = 0, i, k;
@@ -338,7 +337,7 @@ SMP_API int smp_multi_map_by_name(SmpMulti *m, int *layers) {
   for (i = 0, k = 0; i < m->n; i++) k += note[i] >= 0;
   if (k < 2) return 0;                   /* one named sample: nothing to map it against (its ranges stay) */
   for (k = 0; k < nn; k++) {
-    int lo = k ? (notes[k - 1] + notes[k]) / 2 + 1 : 0, hi = k + 1 < nn ? (notes[k] + notes[k + 1]) / 2 : 127;
+    int lo = notes[k], hi = notes[k];      /* its own key only: no other key plays it */
     int L = 0, j, r;
     for (i = 0; i < m->n; i++) L += note[i] == notes[k];
     if (L > most) most = L;
