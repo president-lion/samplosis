@@ -116,3 +116,27 @@ def test_browser_preview(P, tmp_path, settings_file):
     assert peaks[0] == 0 and peaks[1] > 0.3 and peaks[2] == 0 and peaks[-1] == 0, peaks
     lines = open(settings_file, encoding="utf-8").read().splitlines()
     assert "browse_preview on" in lines and ("browse_folder %s" % m) in lines   # both remembered
+
+
+def test_browser_arrows_at_either_end_say_nothing(P, tmp_path):
+    """Down on the last item, Up on the first (and End, Home, Page Down, Page Up there) don't move, so they tell a
+    screen reader nothing: no item read again."""
+    m = tmp_path / "One"
+    m.mkdir()
+    tone(m, "only.wav", 220)
+    out = gui(P, tmp_path, "keep_length off\n", opened(m) + ["events", "key down", "events", "key down", "key down",
+                                                             "key end", "key pagedown",
+                                                             "events", "key up", "events", "key up", "key home",
+                                                             "key pageup", "events"])
+    e = [int(x[0]) for x in got(out, "events")]
+    assert e[1] > 0 and e[3] > 0                                            # moving: told
+    assert e[2] == 0 and e[4] == 0, e                                       # at an end: nothing
+
+
+def test_samples_list_arrows_at_either_end_say_nothing(P, tmp_path):
+    from test_plugin import two_samples
+    a, b, text = two_samples(tmp_path)
+    out = gui(P, tmp_path, text, ["focus Samples", "events", "key down", "events", "key down", "key end", "events",
+                                  "key up", "events", "key up", "key home", "events"])
+    e = [int(x[0]) for x in got(out, "events")]
+    assert e[1] > 0 and e[3] > 0 and e[2] == 0 and e[4] == 0, e

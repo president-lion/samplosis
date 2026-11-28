@@ -753,6 +753,16 @@ static bool lb_ctrl_key(HWND lb, WPARAM w) {
   else return false;
   return true;
 }
+/* a key that can't move a list's cursor (Down, Page Down or End on the last item; Up, Page Up or Home on the
+   first) and wouldn't change what is picked: true, and the list shouldn't get it. Given it, a list box selects the
+   same item again, and a screen reader reads it again. */
+static bool lb_stuck(HWND lb, WPARAM w) {
+  int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0), k = (int)SendMessageW(lb, LB_GETCARETINDEX, 0, 0);
+  bool down = w == VK_DOWN || w == VK_NEXT || w == VK_END, up = w == VK_UP || w == VK_PRIOR || w == VK_HOME;
+  if (n <= 0 || GetKeyState(VK_CONTROL) < 0 || !((down && k >= n - 1) || (up && k <= 0))) return false;
+  if (GetKeyState(VK_SHIFT) < 0) return true;  /* the picked run already reaches this end */
+  return SendMessageW(lb, LB_GETSELCOUNT, 0, 0) == 1 && SendMessageW(lb, LB_GETSEL, (WPARAM)k, 0) > 0;
+}
 static bool zones_key(Gui *g, WPARAM w) {
   if (!smp_plug_zone_count(g->P) || !lb_ctrl_key(g->zlist, w)) return false;
   zones_taken(g);
@@ -1699,6 +1709,7 @@ static LRESULT CALLBACK ctl_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
     if (w == VK_RETURN) { br_enter(g); return 0; }
     if (w == VK_BACK) { br_up(g); return 0; }
     if (lb_ctrl_key(h, w)) { br_preview(g); return 0; }
+    if (lb_stuck(h, w)) return 0;
   }
   if (id == ID_BRLIST && m == WM_CHAR) {
     if (w == 1 || w == 8 || w == '\r' || w == '\n' || (w == ' ' && ctrl)) return 0;   /* Ctrl+A, Backspace, Enter */
@@ -1706,7 +1717,7 @@ static LRESULT CALLBACK ctl_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
   }
   if (id == ID_BRDIR && m == WM_KEYDOWN && w == VK_RETURN) { br_go(g); return 0; }
   if (m == WM_KEYDOWN && w == VK_DELETE && id == ID_ZLIST) { zone_remove(g); return 0; }
-  if (m == WM_KEYDOWN && id == ID_ZLIST && zones_key(g, w)) return 0;
+  if (m == WM_KEYDOWN && id == ID_ZLIST && (zones_key(g, w) || lb_stuck(h, w))) return 0;
   if (m == WM_CHAR && id == ID_ZLIST && (w == 1 || (w == ' ' && GetKeyState(VK_CONTROL) < 0))) return 0;   /* Ctrl+A, Ctrl+Space */
   if (m == WM_KEYDOWN && w == VK_ESCAPE && id == ID_ZVEL) {   /* as it was */
     char v[32]; int a, b, c, d;

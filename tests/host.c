@@ -38,6 +38,8 @@
      dropdown <open|close>   open or close the focused combo box's list (CB_SHOWDROPDOWN)
      load <state.txt>      the host loads another state while the window is open ("load: ok")
      list <name>             a combo box's entries: "list: <name> | <entry> | <entry> ..."
+     events                  "events: N", the focus and selection events list boxes raised since the last
+                             "events" (the first one starts counting: "events: 0")
      counts                  "counts: beeps N | request_flush N | mark_dirty N"
      pump <ms>               let the window's timers run
      dialog <pick|closegui|destroy> <path>   the next file or folder dialog returns path at once; closegui first
@@ -528,6 +530,13 @@ static HWND find_named(const char *want) {
   }
   return NULL;
 }
+/* what a screen reader is told about the plugin's list boxes: focus and selection events (WinEvents), counted */
+static int lb_events;
+static void CALLBACK on_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD th, DWORD t) {
+  wchar_t c[32] = L"";
+  (void)hk; (void)ev; (void)obj; (void)child; (void)th; (void)t;
+  if (h && GetClassNameW(h, c, 32) && !_wcsicmp(c, L"ListBox")) lb_events++;
+}
 static void pump(int ms) {
   DWORD end = GetTickCount() + (DWORD)ms; MSG m;
   for (;;) {
@@ -746,6 +755,13 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
       GlobalUnlock(hg);
       SendMessageW(plugwin, WM_DROPFILES, (WPARAM)hg, 0);   /* the window calls DragFinish, which frees it */
       pump(100); settle(p, 0);
+    } else if (!strcmp(a, "events")) {   /* the list boxes' focus and selection events since the last "events" */
+      static HWINEVENTHOOK hk;
+      if (!hk) hk = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTIONWITHIN, NULL, on_event,
+                                    GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+      pump(50);
+      printf("events: %d\n", lb_events);
+      lb_events = 0;
     } else if (!strcmp(a, "counts")) printf("counts: beeps %ld | request_flush %d | mark_dirty %d\n", beeps(), flushes, dirties);
     else if (!strcmp(a, "pump")) pump(atoi(arg));
     else if (!strcmp(a, "dialog")) {     /* the next file or folder dialog: returns the path at once */
