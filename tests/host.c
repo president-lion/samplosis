@@ -38,6 +38,9 @@
      dropdown <open|close>   open or close the focused combo box's list (CB_SHOWDROPDOWN)
      load <state.txt>      the host loads another state while the window is open ("load: ok")
      list <name>             a combo box's entries: "list: <name> | <entry> | <entry> ..."
+     reaperkey <a|up|down|space|enter> [ctrl]   the key posted to the focused control and taken from the queue by a
+                             loop that eats every Ctrl key (as REAPER's shortcuts do): "reaperkey: ate N", then the
+                             focus line
      accel <a|up|down|space|enter> [ctrl]   "accel: N", what the plugin's REAPER accelerator hook returns for that
                              key down on the focused control (-1: to the control, 0: REAPER's), or "accel: none"
      events                  "events: N", the focus and selection events list boxes raised since the last
@@ -765,6 +768,21 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
       GlobalUnlock(hg);
       SendMessageW(plugwin, WM_DROPFILES, (WPARAM)hg, 0);   /* the window calls DragFinish, which frees it */
       pump(100); settle(p, 0);
+    } else if (!strcmp(a, "reaperkey")) {   /* a key through the message queue, to a loop that, like REAPER's, takes
+                                              every Ctrl key it gets for its own shortcuts (Ctrl+A: select all items) */
+      char k[32] = ""; MSG msg; BYTE ks[256]; WPARAM vk; int ate = 0;
+      sscanf(arg, "%31s", k);
+      vk = !strcmp(k, "a") ? 'A' : !strcmp(k, "up") ? VK_UP : !strcmp(k, "down") ? VK_DOWN : !strcmp(k, "space") ? VK_SPACE : VK_RETURN;
+      GetKeyboardState(ks); ks[VK_CONTROL] = strstr(arg, "ctrl") ? 0x80 : 0; SetKeyboardState(ks);
+      PostMessageW(GetFocus(), WM_KEYDOWN, vk, 1);
+      PostMessageW(GetFocus(), WM_KEYUP, vk, 0xC0000001);
+      while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_KEYUP) && GetKeyState(VK_CONTROL) < 0) { ate++; continue; }
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+      }
+      ks[VK_CONTROL] = 0; SetKeyboardState(ks);
+      printf("reaperkey: ate %d\n", ate);
+      pump(60); say();
     } else if (!strcmp(a, "accel")) {   /* what the accelerator hook says of a key down on the focused control */
       char k[32] = ""; MSG msg; BYTE ks[256];
       sscanf(arg, "%31s", k);

@@ -174,3 +174,12 @@ def test_lists_get_their_ctrl_keys_in_reaper(P, tmp_path):
     assert [x[0] for x in got(out, "accel")] == ["-1", "-1", "-1", "-1", "0", "0", "0", "-1"]
     r = [ln for ln in out.splitlines() if "accelerator" in ln]
     assert r == ["reaper: register accelerator", "reaper: unregister accelerator"]   # closed with the window
+
+
+def test_ctrl_a_beats_the_hosts_shortcuts(P, tmp_path):
+    """REAPER takes Ctrl keys for its own shortcuts as it takes them from the queue; the plugin's lists get theirs
+    first, so Ctrl+A picks every sound and Enter adds them all."""
+    m = music(tmp_path)
+    out = gui(P, tmp_path, "keep_length off\n", opened(m) + ["reaperkey a ctrl", "key enter", "list Samples"])
+    assert got(out, "reaperkey")[0][0] == "ate 1"                           # REAPER still gets the key up
+    assert [x.split(",")[0] for x in got(out, "list")[0][1:]] == ["2 b.wav", "10 b.wav", "boom.wav", "LOUD.WAV"]

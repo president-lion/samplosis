@@ -1879,14 +1879,17 @@ static HWND param_box(Gui *g, int page, int id, int x, int y, int lw, int cw) {
 #define W_HEIGHT_F (8 + 23 * ROW + 26 + 8)   /* the SoundFont page with every knob: Settings 23 rows down */
 #define W_HEIGHT (W_HEIGHT_S > W_HEIGHT_F ? W_HEIGHT_S : W_HEIGHT_F)
 
-/* REAPER's own shortcuts come before a plugin window's keys: Ctrl+A there selects all items, so a list here never
-   saw it. An "accelerator" hook (REAPER's API, through the cockos.reaper_extension host extension) hands the lists
-   their Ctrl keys (Ctrl+A, Ctrl+Up, Ctrl+Down, Ctrl+Space) while one of them has the focus; every other key is
-   left to REAPER, as before. One hook for every open window. */
+/* REAPER's own shortcuts come before a plugin window's keys: its message loop takes Ctrl+A (select all items) and
+   the other Ctrl keys for itself, so a list here never saw them. The lists' Ctrl keys (Ctrl+A, Ctrl+Up, Ctrl+Down,
+   Ctrl+Space), while one of them has the focus, are handed to the list as the message is taken from the queue (a
+   WH_GETMESSAGE hook on this thread, which runs before the host's loop sees the message), and also claimed through
+   REAPER's "accelerator" hook (its API, through the cockos.reaper_extension host extension). Every other key is
+   left to the host, as before. One of each for every open window. */
 typedef struct { int caller_version; HWND hwnd_main; int (*Register)(const char *, void *); void *(*GetFunc)(const char *); } RprInfo;
 typedef struct Accel { int (*translate)(MSG *, struct Accel *); bool is_local; void *user; } Accel;
 static HWND accel_wins[64]; static int naccel;
 static int (*accel_register)(const char *, void *);
+static HHOOK key_hook;
 static int accel_key(MSG *m, Accel *a) {
   wchar_t c[32] = L""; int i;
   (void)a;
@@ -1898,17 +1901,31 @@ static int accel_key(MSG *m, Accel *a) {
   return m->wParam == 'A' || m->wParam == VK_UP || m->wParam == VK_DOWN || m->wParam == VK_SPACE ? -1 : 0;   /* to the list */
 }
 static Accel accel = {accel_key, true, NULL};
+/* a list's Ctrl key, taken from the queue: the list gets it now and the host's loop gets nothing */
+static LRESULT CALLBACK key_hook_proc(int code, WPARAM wp, LPARAM lp) {
+  MSG *m = (MSG *)lp;
+  if (code == HC_ACTION && wp == PM_REMOVE && (m->message == WM_KEYDOWN || m->message == WM_CHAR) && accel_key(m, NULL) == -1) {
+    if (m->message == WM_KEYDOWN) SendMessageW(m->hwnd, WM_KEYDOWN, m->wParam, m->lParam);
+    m->message = WM_NULL;
+  }
+  return CallNextHookEx(key_hook, code, wp, lp);
+}
 static void accel_add(Gui *g) {
   const RprInfo *R = g->P && g->P->host && g->P->host->get_extension
                      ? g->P->host->get_extension(g->P->host, "cockos.reaper_extension") : NULL;
-  if (!R || !R->Register || naccel >= 64) return;
-  if (!naccel && R->Register("accelerator", &accel)) accel_register = R->Register;
-  if (accel_register) accel_wins[naccel++] = g->win;
+  if (naccel >= 64) return;
+  if (!naccel) {
+    key_hook = SetWindowsHookExW(WH_GETMESSAGE, key_hook_proc, NULL, GetCurrentThreadId());
+    if (R && R->Register && R->Register("accelerator", &accel)) accel_register = R->Register;
+  }
+  accel_wins[naccel++] = g->win;
 }
 static void accel_remove(HWND w) {
   int i;
   for (i = 0; i < naccel; i++) if (accel_wins[i] == w) { accel_wins[i] = accel_wins[--naccel]; break; }
-  if (!naccel && accel_register) { accel_register("-accelerator", &accel); accel_register = NULL; }
+  if (naccel) return;
+  if (accel_register) { accel_register("-accelerator", &accel); accel_register = NULL; }
+  if (key_hook) { UnhookWindowsHookEx(key_hook); key_hook = NULL; }
 }
 
 static bool build(Gui *g, HWND parent) {
