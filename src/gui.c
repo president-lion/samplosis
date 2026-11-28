@@ -66,7 +66,7 @@ enum { ID_VAL = 100,                          /* + parameter id: its slider or c
        ID_TABS, ID_FONT, ID_SFBROWSE, ID_SFFILE, ID_SFMODE, ID_SFPRESET, ID_SFCHANNEL, ID_SFSTATUS,
        ID_SFSETTINGS, ID_RAWRATE, ID_RAWCH, ID_RAWFMT, ID_RAWEND, ID_FFMPEG, ID_FFBROWSE,
        ID_ZLIST, ID_ZADD, ID_ZREMOVE, ID_ZEXPLODE, ID_ZLO, ID_ZHI, ID_ZVEL, ID_UPDATE, ID_UPDSTATUS,
-       ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRCANCEL,
+       ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRMAP, ID_BRCANCEL,
        ID_EDIT = 300,                        /* + slider number: the edit box that stands in for it */
        ID_CHAN = 400,                         /* + channel - 1: its preset combo box */
        ID_OUT = 420,                          /* + channel - 1: its output combo box */
@@ -134,7 +134,7 @@ typedef struct Gui {
   /* the Sampler's samples: the list, Add samples, Remove sample, the selected one's Start key, End key and
      Velocity ("15,80") */
   /* the file browser: Folder, the list (its label named for the folder), Preview while browsing, Cancel */
-  HWND brdir, brlab, brlist, brprev, brcancel;
+  HWND brdir, brlab, brlist, brprev, brmap, brcancel;
   BrItem *br; int nbr, capbr;                 /* the list's items, in its order */
   wchar_t br_dir[1100];                       /* the folder listed; "" the drives */
   wchar_t br_playing[1100];                   /* the file previewing, or "" */
@@ -1269,7 +1269,9 @@ static void br_clear(Gui *g) {
   for (i = 0; i < g->nbr; i++) free(g->br[i].path);
   g->nbr = 0;
 }
-static void br_add(Gui *g, const wchar_t *path, int kind, const wchar_t *text) {
+/* an item; its text ends with where it is in the list ("boom.wav, 3 of 8"), as Explorer's lists are read */
+static void br_add(Gui *g, const wchar_t *path, int kind, const wchar_t *text, int total) {
+  wchar_t t[1300];
   if (g->nbr == g->capbr) {
     int nc = g->capbr ? g->capbr * 2 : 256; BrItem *nb = realloc(g->br, (size_t)nc * sizeof *nb);
     if (!nb) return;
@@ -1277,7 +1279,8 @@ static void br_add(Gui *g, const wchar_t *path, int kind, const wchar_t *text) {
   }
   if (!(g->br[g->nbr].path = _wcsdup(path ? path : L""))) return;
   g->br[g->nbr++].kind = kind;
-  SendMessageW(g->brlist, LB_ADDSTRING, 0, (LPARAM)text);
+  swprintf(t, 1300, L"%s, %d of %d", text, g->nbr, total);
+  SendMessageW(g->brlist, LB_ADDSTRING, 0, (LPARAM)t);
 }
 static bool is_root(const wchar_t *d) {               /* "C:\" or "\\server\share\" */
   size_t n = wcslen(d); const wchar_t *p;
@@ -1306,7 +1309,8 @@ static void br_save(Gui *g) {
   smp_settings_get(&s); t = s;
   if (WideCharToMultiByte(CP_UTF8, 0, g->br_dir, -1, t.browse_dir, sizeof t.browse_dir, NULL, NULL) <= 0) t.browse_dir[0] = 0;
   t.browse_preview = on;
-  if (strcmp(t.browse_dir, s.browse_dir) || t.browse_preview != s.browse_preview) smp_settings_set(&t);
+  t.no_map = SendMessageW(g->brmap, BM_GETCHECK, 0, 0) != BST_CHECKED;
+  if (strcmp(t.browse_dir, s.browse_dir) || t.browse_preview != s.browse_preview || t.no_map != s.no_map) smp_settings_set(&t);
 }
 /* the sound under the cursor plays while Preview while browsing is checked; anything else stops it */
 static void br_preview(Gui *g) {
@@ -1365,22 +1369,23 @@ static bool br_show(Gui *g, const wchar_t *dir, const wchar_t *select) {
   if (dir[0]) {
     wchar_t up[1100]; size_t dl = wcslen(dir);
     br_parent(dir, up, 1100);
-    br_add(g, up, BR_UP, L"Up one folder");
+    br_add(g, up, BR_UP, L"Up one folder", n + 1);
     for (i = 0; i < n; i++) {
       swprintf(full, 1200, L"%s%s%s", dir, dir[dl - 1] == L'\\' ? L"" : L"\\", names[i].name);
-      if (names[i].dir) { swprintf(text, 1200, L"%s, folder", names[i].name); br_add(g, full, BR_FOLDER, text); }
-      else br_add(g, full, BR_FILE, names[i].name);
+      if (names[i].dir) { swprintf(text, 1200, L"%s, folder", names[i].name); br_add(g, full, BR_FOLDER, text, n + 1); }
+      else br_add(g, full, BR_FILE, names[i].name, n + 1);
       free(names[i].name);
     }
   } else {
-    wchar_t drives[512], *r;
+    wchar_t drives[512], *r; int nd = 0;
     DWORD dn = GetLogicalDriveStringsW(511, drives);
+    for (r = drives; dn && dn < 511 && *r; r += wcslen(r) + 1) nd++;
     for (r = drives; dn && dn < 511 && *r; r += wcslen(r) + 1) {
       wchar_t vol[MAX_PATH + 1] = L""; UINT t = GetDriveTypeW(r);
       if ((t == DRIVE_FIXED || t == DRIVE_RAMDISK) && !GetVolumeInformationW(r, vol, MAX_PATH + 1, NULL, NULL, NULL, NULL, 0))
         vol[0] = 0;                               /* removable, CD and network drives aren't asked: they can be slow */
       swprintf(text, 1200, vol[0] ? L"%.2s %s, drive" : L"%.2s%s, drive", r, vol);
-      br_add(g, r, BR_DRIVE, text);
+      br_add(g, r, BR_DRIVE, text, nd);
     }
   }
   free(names);
@@ -1482,6 +1487,7 @@ static void br_open(Gui *g) {
   SmpSettings s; wchar_t d[1100] = L"", sel[1100] = L""; char path[1100]; DWORD a;
   smp_settings_get(&s);
   SendMessageW(g->brprev, BM_SETCHECK, s.browse_preview ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(g->brmap, BM_SETCHECK, s.no_map ? BST_UNCHECKED : BST_CHECKED, 0);
   if (s.browse_dir[0] && MultiByteToWideChar(CP_UTF8, 0, s.browse_dir, -1, d, 1100) &&
       (a = GetFileAttributesW(d)) != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
   } else if (smp_plug_sample_path(g->P, path, sizeof path) && MultiByteToWideChar(CP_UTF8, 0, path, -1, sel, 1100)) {
@@ -1632,6 +1638,7 @@ static void click(Gui *g, int id) {
     case ID_ZADD: br_open(g); break;
     case ID_BRCANCEL: br_leave(g, g->zadd); break;
     case ID_BRPREVIEW: br_save(g); br_preview(g); break;
+    case ID_BRMAP: br_save(g); break;
     case ID_ZREMOVE: zone_remove(g); break;
     case ID_ZEXPLODE: zone_explode(g); break;
     case ID_SFBROWSE: browse_file(g, 1); break;
@@ -2051,6 +2058,8 @@ static bool build(Gui *g, HWND parent) {
                   LBS_NOINTEGRALHEIGHT, 132, y, W_WIDTH - 140, 18 * ROW, ID_BRLIST);
   y += 18 * ROW + 6;
   g->brprev = ctl(g, PG_BROWSE, L"BUTTON", L"Preview while browsing", T | BS_AUTOCHECKBOX, 132, y, 260, 24, ID_BRPREVIEW);
+  g->brmap = ctl(g, PG_BROWSE, L"BUTTON", L"Set start and end keys from file names", T | BS_AUTOCHECKBOX, 400, y, 352, 24,
+                 ID_BRMAP);
   y += ROW;
   g->brcancel = ctl(g, PG_BROWSE, L"BUTTON", L"Cancel", T | BS_PUSHBUTTON, 132, y, 120, 26, ID_BRCANCEL);
 

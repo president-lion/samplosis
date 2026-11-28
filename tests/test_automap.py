@@ -49,3 +49,17 @@ def test_adding_more_notes_remaps(P, tmp_path):
     assert rows(out) == ["root C4, keys C-1 to F#4, velocity 1 to 127", "root C5, keys G4 to G9, velocity 1 to 127"]
     st = [ln for ln in out.splitlines() if ln.startswith("status: ")][-1]
     assert st == "status: Ready: 2 samples, mapped to 2 notes", st
+
+
+def test_unchecked_box_leaves_added_samples_alone(P, tmp_path, settings_file):
+    """The file browser's "Set start and end keys from file names", unchecked: added samples keep every key and
+    velocity; the box is remembered (browse_map_keys off)."""
+    k = kit(tmp_path / "kit")
+    out = gui(P, tmp_path, "keep_length off\n", ["focus Add samples", "key enter",
+                                                "focus Set start and end keys from file names", "key space",   # checked at first: off
+                                                "focus Folder", "type %s" % k, "key enter", "key a ctrl", "key enter",
+                                                "list Samples", "status"])
+    assert all(r.endswith("keys C-1 to G9, velocity 1 to 127") for r in rows(out)), rows(out)
+    st = [ln for ln in out.splitlines() if ln.startswith("status: ")][-1]
+    assert st == "status: Ready: 5 samples", st
+    assert "browse_map_keys off" in open(settings_file, encoding="utf-8").read().splitlines()

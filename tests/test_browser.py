@@ -3,7 +3,15 @@ Preview while browsing, and the folder and preview box remembered."""
 import ctypes
 import os
 
-from test_plugin import P, got, gui, tone  # noqa: F401 (P: a fixture)
+import re
+
+from test_plugin import P, gui, tone  # noqa: F401 (P: a fixture)
+from test_plugin import got as got_raw
+
+
+def got(out, tag):
+    """As test_plugin's, with the browser items' positions (", 3 of 8") taken off: the tests below are about names."""
+    return [[re.sub(r", \d+ of \d+$", "", x) for x in row] for row in got_raw(out, tag)]
 
 
 def music(tmp_path):
@@ -101,8 +109,10 @@ def test_browser_tab_order(P, tmp_path):
     out = gui(P, tmp_path, "keep_length off\n", opened(m) + ["key tab", "key tab", "key tab", "focus Cancel",
                                                              "key tab shift", "key tab shift", "key tab shift"])
     f = [x[:2] for x in got(out, "focus")]
-    assert f[-6:] == [["Button", "Preview while browsing"], ["Button", "Cancel"], ["Button", "after"],   # out
-                      ["Button", "Preview while browsing"], ["ListBox", "Music"], ["Edit", "Folder"]]
+    assert f[-6:] == [["Button", "Preview while browsing"], ["Button", "Set start and end keys from file names"],
+                      ["Button", "Cancel"],
+                      ["Button", "Set start and end keys from file names"], ["Button", "Preview while browsing"],
+                      ["ListBox", "Music"]]
 
 
 def test_browser_preview(P, tmp_path, settings_file):
@@ -140,3 +150,13 @@ def test_samples_list_arrows_at_either_end_say_nothing(P, tmp_path):
                                   "key up", "events", "key up", "key home", "events"])
     e = [int(x[0]) for x in got(out, "events")]
     assert e[1] > 0 and e[3] > 0 and e[2] == 0 and e[4] == 0, e
+
+
+def test_browser_items_say_where_they_are(P, tmp_path):
+    """Each item ends with its place in the list, as Explorer's are read: "boom.wav, 6 of 7"."""
+    m = music(tmp_path)
+    out = gui(P, tmp_path, "keep_length off\n", opened(m) + ["key down", "list Music"])
+    assert got_raw(out, "focus")[-2][2] == "Up one folder, 1 of 7"
+    assert got_raw(out, "focus")[-1][2] == "Kits, folder, 2 of 7"
+    assert got_raw(out, "list")[0][1:] == ["Up one folder, 1 of 7", "Kits, folder, 2 of 7", "Voices, folder, 3 of 7",
+                                           "2 b.wav, 4 of 7", "10 b.wav, 5 of 7", "boom.wav, 6 of 7", "LOUD.WAV, 7 of 7"]
