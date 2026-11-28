@@ -1522,6 +1522,7 @@ typedef struct MediaTrack MediaTrack;
 typedef struct {
   void *(*ctx)(const clap_host_t *, int);
   double (*value)(MediaTrack *, const char *);
+  bool (*setvalue)(MediaTrack *, const char *, double);
   void (*insert)(int, bool);
   MediaTrack *(*get)(void *, int);
   void (*del)(MediaTrack *);
@@ -1577,6 +1578,7 @@ static int explode(Plug *P, char *msg, int cap) {
   if (!R || !R->GetFunc) { snprintf(msg, (size_t)cap, "Explode to tracks works only in REAPER"); return 0; }
   r.ctx = (void *(*)(const clap_host_t *, int))R->GetFunc("clap_get_reaper_context");
   r.value = (double (*)(MediaTrack *, const char *))R->GetFunc("GetMediaTrackInfo_Value");
+  r.setvalue = (bool (*)(MediaTrack *, const char *, double))R->GetFunc("SetMediaTrackInfo_Value");
   r.insert = (void (*)(int, bool))R->GetFunc("InsertTrackAtIndex");
   r.get = (MediaTrack *(*)(void *, int))R->GetFunc("GetTrack");
   r.del = (void (*)(MediaTrack *))R->GetFunc("DeleteTrack");
@@ -1589,7 +1591,7 @@ static int explode(Plug *P, char *msg, int cap) {
   r.refresh = (void (*)(int))R->GetFunc("PreventUIRefresh");
   r.adjust = (void (*)(bool))R->GetFunc("TrackList_AdjustWindows");
   me = r.ctx ? (MediaTrack *)r.ctx(P->host, 1) : NULL;
-  if (!me || !r.value || !r.insert || !r.get || !r.del || !r.str || !r.addfx || !r.send || !r.sendval ||
+  if (!me || !r.value || !r.setvalue || !r.insert || !r.get || !r.del || !r.str || !r.addfx || !r.send || !r.sendval ||
       !r.undo_begin || !r.undo_end) {
     snprintf(msg, (size_t)cap, me ? "Explode to tracks can't reach REAPER's track functions"
                                   : "Explode to tracks needs REAPER 6.80 or later");
@@ -1613,6 +1615,7 @@ static int explode(Plug *P, char *msg, int cap) {
     made[k++] = t;
     track_name(P, i, name, sizeof name);
     r.str(t, "P_NAME", name, true);
+    r.setvalue(t, "I_RECINPUT", 4096 | (63 << 5));   /* its input: MIDI, every device and channel (not a microphone) */
     g_handoff = texts[i]; g_handoff_taken = 0;
     fx = r.addfx(t, "CLAPi: Samplosis", false, -1);
     if (fx < 0 && !g_handoff_taken) fx = r.addfx(t, "CLAP: Samplosis", false, -1);

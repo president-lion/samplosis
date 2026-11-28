@@ -94,6 +94,7 @@ static void *r_ctx(const clap_host_t *h, int sel) { (void)h; return sel == 1 && 
 static int r_count(void *proj) { (void)proj; return ntracks; }
 static void *r_get(void *proj, int i) { (void)proj; return i >= 0 && i < ntracks ? tracks[i] : NULL; }
 static double r_value(void *t, const char *parm) { return !strcmp(parm, "IP_TRACKNUMBER") ? r_index(t) + 1 : 0; }
+static bool r_setvalue(void *t, const char *parm, double v) { printf("reaper: set %d %s %g\n", r_index(t), parm, v); return true; }
 static void r_insert(int idx, bool defaults) {
   Track *t = calloc(1, sizeof *t);
   (void)defaults;
@@ -154,7 +155,7 @@ static void r_adjust(bool minor) { (void)minor; }
 static void *r_func(const char *name) {
   static const struct { const char *n; void *f; } F[] = {
     {"clap_get_reaper_context", (void *)r_ctx}, {"CountTracks", (void *)r_count}, {"GetTrack", (void *)r_get},
-    {"GetMediaTrackInfo_Value", (void *)r_value}, {"InsertTrackAtIndex", (void *)r_insert},
+    {"GetMediaTrackInfo_Value", (void *)r_value}, {"SetMediaTrackInfo_Value", (void *)r_setvalue}, {"InsertTrackAtIndex", (void *)r_insert},
     {"DeleteTrack", (void *)r_delete}, {"GetSetMediaTrackInfo_String", (void *)r_string},
     {"TrackFX_AddByName", (void *)r_addfx}, {"CreateTrackSend", (void *)r_send},
     {"SetTrackSendInfo_Value", (void *)r_sendval}, {"Undo_BeginBlock2", (void *)r_undo_begin},

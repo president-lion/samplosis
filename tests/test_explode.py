@@ -22,10 +22,10 @@ def test_explode_makes_a_track_for_each_sample(P, tmp_path):
     r = [x for x in reaper(out) if x != "insert 0"]          # the stand-in's own track, Kit
     key = lambda s: [x for x in r if x.startswith("track %d state: sample " % s)][0].split(" key=")[1].split()[0]
     assert r == ["undo begin",
-                 "insert 1", "name 1 low C3", "fx 1 CLAPi: Samplosis -1",
+                 "insert 1", "name 1 low C3", "set 1 I_RECINPUT 6112", "fx 1 CLAPi: Samplosis -1",
                  "track 1 state: plays sampler", 'track 1 state: sample "%s" key=%s keys=C-1..B3 mode=sample' % (a, key(1)),
                  "track 1 state: root C3", "track 1 state: release 30 ms", "send 0 to 1", "send 0 0 0 I_SRCCHAN -1",
-                 "insert 2", "name 2 high C5", "fx 2 CLAPi: Samplosis -1",
+                 "insert 2", "name 2 high C5", "set 2 I_RECINPUT 6112", "fx 2 CLAPi: Samplosis -1",
                  "track 2 state: plays sampler",
                  'track 2 state: sample "%s" key=%s keys=C4..G9 velocity=20..100 mode=sample' % (b, key(2)),
                  "track 2 state: root C5", "track 2 state: release 30 ms", "send 0 to 2", "send 0 0 0 I_SRCCHAN -1",
