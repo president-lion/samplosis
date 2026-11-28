@@ -84,6 +84,7 @@ void smp_plug_zone_remove(Plug *P, int i);
 int smp_plug_zone_picked(Plug *P, int i);          /* picked in the list: what range changes and Remove act on */
 void smp_plug_zone_pick(Plug *P, int i, int on);
 void smp_plug_zone_remove_picked(Plug *P);
+int smp_plug_explode(Plug *P, char *msg, int cap);   /* REAPER: each sample onto a new track; how many (0: msg says why) */
 /* Enter on the Sampler's File combo box: the selected sample goes back to restore (the file it had when the box got
    the focus, if trying files there changed it) and add joins the list as a new sample, selected and picked
    (selection stays on the restored one). Loads now, on this thread (they are in the cache: both were loaded just

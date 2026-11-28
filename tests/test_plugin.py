@@ -530,7 +530,8 @@ def test_plugin_params(P):
 # ---- the window, driven by messages through host.exe's gui command ----
 MAIN_ORDER = [
     ("Tab", "Player"), ("Edit", "Sample"), ("ComboBox", "File"),
-    ("ListBox", "Samples"), ("Button", "Add samples"), ("Button", "Remove sample"), ("Slider", "Start key"),
+    ("ListBox", "Samples"), ("Button", "Add samples"), ("Button", "Remove sample"), ("Button", "Explode to tracks"),
+    ("Slider", "Start key"),
     ("Slider", "End key"), ("Edit", "Velocity"),
     ("ComboBox", "Keep length"), ("ComboBox", "Mode"),
     ("Slider", "Root note"), ("Slider", "Transpose"), ("Slider", "Fine tune"), ("Slider", "Volume"), ("Slider", "Pan"),

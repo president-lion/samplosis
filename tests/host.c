@@ -78,10 +78,102 @@ static void hp_flush(const clap_host_t *h) { (void)h; flushes++; }
 static const clap_host_params_t host_params = {hp_rescan, hp_clear, hp_flush};
 static void hs_dirty(const clap_host_t *h) { (void)h; dirties++; }
 static const clap_host_state_t host_state = {hs_dirty};
+/* A stand-in for REAPER's API (SAMPLOSIS_TEST_REAPER set: "1", or "old" for a REAPER before 6.80, without
+   clap_get_reaper_context): a project of tracks, the plugin's own first ("Kit"). Each call prints "reaper: ...";
+   TrackFX_AddByName makes a new instance of the plugin on that track (with the same host) and prints its saved
+   state's plays, sample, root and release lines as "reaper: track <n> state: <line>". */
+typedef struct { int caller_version; HWND hwnd_main; int (*Register)(const char *, void *); void *(*GetFunc)(const char *); } RprInfo;
+typedef struct { char name[256]; } Track;
+static Track *tracks[300]; static int ntracks;
+static const clap_plugin_factory_t *g_fac;
+static const clap_plugin_t *extra[300]; static int nextra;
+static int r_index(void *t) { int i; for (i = 0; i < ntracks; i++) if (tracks[i] == t) return i; return -1; }
+static void *r_ctx(const clap_host_t *h, int sel) { (void)h; return sel == 1 && ntracks ? tracks[0] : NULL; }
+static int r_count(void *proj) { (void)proj; return ntracks; }
+static void *r_get(void *proj, int i) { (void)proj; return i >= 0 && i < ntracks ? tracks[i] : NULL; }
+static double r_value(void *t, const char *parm) { return !strcmp(parm, "IP_TRACKNUMBER") ? r_index(t) + 1 : 0; }
+static void r_insert(int idx, bool defaults) {
+  Track *t = calloc(1, sizeof *t);
+  (void)defaults;
+  if (idx < 0 || idx > ntracks) idx = ntracks;
+  memmove(&tracks[idx + 1], &tracks[idx], sizeof tracks[0] * (size_t)(ntracks - idx));
+  tracks[idx] = t; ntracks++;
+  printf("reaper: insert %d\n", idx);
+}
+static void r_delete(void *t) {
+  int i = r_index(t);
+  if (i < 0) return;
+  printf("reaper: delete %d\n", i);
+  free(tracks[i]);
+  memmove(&tracks[i], &tracks[i + 1], sizeof tracks[0] * (size_t)(ntracks - i - 1)); ntracks--;
+}
+static bool r_string(void *t, const char *parm, char *v, bool set) {
+  Track *tr = t;
+  if (!tr || strcmp(parm, "P_NAME")) return false;
+  if (set) { snprintf(tr->name, sizeof tr->name, "%s", v); printf("reaper: name %d %s\n", r_index(t), v); }
+  else strcpy(v, tr->name);
+  return true;
+}
+typedef struct { char *buf; size_t len, pos, cap; } Mem;
+static int64_t os_write(const clap_ostream_t *s, const void *in, uint64_t n);
+static clap_host_t host;
+static int r_addfx(void *t, const char *name, bool rec, int inst) {
+  const clap_plugin_t *q; int i = r_index(t);
+  printf("reaper: fx %d %s%s %d\n", i, name, rec ? " (input)" : "", inst);
+  if (strcmp(name, "CLAPi: Samplosis") || !g_fac || nextra >= 300) return -1;
+  q = g_fac->create_plugin(g_fac, &host, g_fac->get_plugin_descriptor(g_fac, 0)->id);
+  if (!q) return -1;
+  if (!q->init(q)) { q->destroy(q); return -1; }
+  extra[nextra++] = q;
+  {
+    const clap_plugin_state_t *st = q->get_extension(q, CLAP_EXT_STATE);
+    Mem m = {0}; clap_ostream_t os = {&m, os_write};
+    char *l;
+    st->save(q, &os);
+    for (l = m.buf; l && *l; ) {
+      char *e = strchr(l, '\n');
+      if (e) *e = 0;
+      if (!strncmp(l, "plays ", 6) || !strncmp(l, "sample ", 7) || !strncmp(l, "root ", 5) || !strncmp(l, "release ", 8))
+        printf("reaper: track %d state: %s\n", i, l);
+      l = e ? e + 1 : NULL;
+    }
+    free(m.buf);
+  }
+  return 0;
+}
+static int r_send(void *from, void *to) { printf("reaper: send %d to %d\n", r_index(from), r_index(to)); return 0; }
+static bool r_sendval(void *t, int cat, int k, const char *parm, double v) {
+  printf("reaper: send %d %d %d %s %g\n", r_index(t), cat, k, parm, v); return true;
+}
+static void r_undo_begin(void *proj) { (void)proj; printf("reaper: undo begin\n"); }
+static void r_undo_end(void *proj, const char *what, int flags) { (void)proj; printf("reaper: undo end %s %d\n", what, flags); }
+static void r_refresh(int n) { (void)n; }
+static void r_adjust(bool minor) { (void)minor; }
+static void *r_func(const char *name) {
+  static const struct { const char *n; void *f; } F[] = {
+    {"clap_get_reaper_context", (void *)r_ctx}, {"CountTracks", (void *)r_count}, {"GetTrack", (void *)r_get},
+    {"GetMediaTrackInfo_Value", (void *)r_value}, {"InsertTrackAtIndex", (void *)r_insert},
+    {"DeleteTrack", (void *)r_delete}, {"GetSetMediaTrackInfo_String", (void *)r_string},
+    {"TrackFX_AddByName", (void *)r_addfx}, {"CreateTrackSend", (void *)r_send},
+    {"SetTrackSendInfo_Value", (void *)r_sendval}, {"Undo_BeginBlock2", (void *)r_undo_begin},
+    {"Undo_EndBlock2", (void *)r_undo_end}, {"PreventUIRefresh", (void *)r_refresh},
+    {"TrackList_AdjustWindows", (void *)r_adjust}};
+  const char *v = getenv("SAMPLOSIS_TEST_REAPER");
+  int i;
+  if (v && !strcmp(v, "old") && !strcmp(name, "clap_get_reaper_context")) return NULL;
+  for (i = 0; i < (int)(sizeof F / sizeof F[0]); i++) if (!strcmp(F[i].n, name)) return F[i].f;
+  return NULL;
+}
+static RprInfo reaper_info = {0x20E, NULL, NULL, r_func};
+
 static const void *h_ext(const clap_host_t *h, const char *id) {
   (void)h;
   if (!strcmp(id, CLAP_EXT_PARAMS)) return &host_params;
   if (!strcmp(id, CLAP_EXT_STATE)) return &host_state;
+  if (!strcmp(id, "cockos.reaper_extension") && getenv("SAMPLOSIS_TEST_REAPER")) {
+    if (!ntracks) { r_insert(0, true); strcpy(tracks[0]->name, "Kit"); }
+    return &reaper_info;
+  }
   return NULL;
 }
 static void h_restart(const clap_host_t *h) { (void)h; }
@@ -102,7 +194,6 @@ static char *read_file(const char *path, size_t *len) {
 }
 
 /* streams over a buffer; reads come in small pieces, as a host may give them */
-typedef struct { char *buf; size_t len, pos, cap; } Mem;
 static int64_t is_read(const clap_istream_t *s, void *out, uint64_t n) {
   Mem *m = s->ctx; size_t k = m->len - m->pos;
   if (n > 1000) n = 1000;
@@ -721,6 +812,7 @@ int main(int argc, char **argv) {
   if (!entry || !entry->init(argv[1])) { printf("error: no clap_entry\n"); return 1; }
   fac = entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
   if (!fac || fac->get_plugin_count(fac) != 1) { printf("error: no factory\n"); return 1; }
+  g_fac = fac;
   p = fac->create_plugin(fac, &host, fac->get_plugin_descriptor(fac, 0)->id);
   if (!p || !p->init(p)) { printf("error: the plugin didn't start\n"); return 1; }
   if (!strcmp(argv[2], "state")) r = cmd_state(p, argv[3]);
@@ -729,6 +821,7 @@ int main(int argc, char **argv) {
     r = cmd_play(p, argv[3], argv[4], argv[5], argc > 6 ? atof(argv[6]) : 48000.0, argc > 7 && !strcmp(argv[7], "all"));
   else { printf("unknown command %s\n", argv[2]); r = 2; }
   if (!plugin_gone) p->destroy(p);
+  while (nextra) extra[--nextra]->destroy(extra[nextra]);   /* the instances Explode to tracks made */
   entry->deinit();
   free(evs);
   return r;

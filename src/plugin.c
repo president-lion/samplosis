@@ -316,6 +316,10 @@ static int apply_text(Plug *P, const char *text) {
   return 1;
 }
 
+/* Explode to tracks hands each new instance its state here: REAPER makes the instance (and calls init) inside
+   TrackFX_AddByName, on the main thread, so the one being made takes it in p_init. 1 taken, -1 refused. */
+static const char *g_handoff; static int g_handoff_taken;
+
 /* ---- life cycle ---- */
 static bool p_init(const clap_plugin_t *p) {
   Plug *P = p->plugin_data;
@@ -327,6 +331,11 @@ static bool p_init(const clap_plugin_t *p) {
   P->e = smp_multi_new(P->rate, 4096);
   P->s = smp_synth_new(P->rate, SF_BLOCK);
   snprintf(P->status, sizeof P->status, P->e && P->s ? "No sample loaded" : "Not working: the sound engine couldn't start");
+  if (g_handoff && !g_handoff_taken && P->e && P->s) {   /* made by Explode to tracks: its sample */
+    const char *t = g_handoff;
+    g_handoff = NULL;
+    g_handoff_taken = apply_text(P, t) ? 1 : -1;
+  }
   return P->e != NULL && P->s != NULL;
 }
 
@@ -1504,3 +1513,123 @@ static bool e_init(const char *path) { (void)path; smp_update_cleanup(NULL); ret
 static void e_deinit(void) {}
 static const void *e_factory(const char *id) { return strcmp(id, CLAP_PLUGIN_FACTORY_ID) ? NULL : &factory; }
 CLAP_EXPORT const clap_plugin_entry_t clap_entry = {CLAP_VERSION_INIT, e_init, e_deinit, e_factory};
+
+/* ---- Explode to tracks (REAPER only): each sample onto a new track below this one, in a Samplosis of its own ----
+   REAPER gives CLAP plugins its API through the "cockos.reaper_extension" host extension (a reaper_plugin_info_t),
+   and since 6.80 the plugin's own track through clap_get_reaper_context(host, 1). */
+typedef struct { int caller_version; HWND hwnd_main; int (*Register)(const char *, void *); void *(*GetFunc)(const char *); } RprInfo;
+typedef struct MediaTrack MediaTrack;
+typedef struct {
+  void *(*ctx)(const clap_host_t *, int);
+  double (*value)(MediaTrack *, const char *);
+  void (*insert)(int, bool);
+  MediaTrack *(*get)(void *, int);
+  void (*del)(MediaTrack *);
+  bool (*str)(MediaTrack *, const char *, char *, bool);
+  int (*addfx)(MediaTrack *, const char *, bool, int);
+  int (*send)(MediaTrack *, MediaTrack *);
+  bool (*sendval)(MediaTrack *, int, int, const char *, double);
+  void (*undo_begin)(void *);
+  void (*undo_end)(void *, const char *, int);
+  void (*refresh)(int);
+  void (*adjust)(bool);
+} Rpr;
+
+/* sample i's own state: the sampler's text with only its sample line, the root line its root */
+static char *one_sample_text(Plug *P, int i) {
+  char *all = engine_text(P->e), *out, *q, root[16];
+  int k = -1; size_t n = 0;
+  if (!all || !(out = malloc(strlen(all) + 64))) { free(all); return NULL; }
+  smp_note_name(smp_multi_root(P->e, i), root, sizeof root);
+  n += (size_t)sprintf(out, "plays sampler\n");
+  for (q = all; q && *q; ) {
+    char *e = strchr(q, '\n'); size_t L = e ? (size_t)(e - q + 1) : strlen(q);
+    if (!strncmp(q, "sample ", 7)) { if (++k == i) { memcpy(out + n, q, L); n += L; } }
+    else if (!strncmp(q, "root ", 5)) n += (size_t)sprintf(out + n, "root %s\n", root);
+    else { memcpy(out + n, q, L); n += L; }
+    q = e ? e + 1 : NULL;
+  }
+  out[n] = 0;
+  free(all);
+  return out;
+}
+
+/* the new track's name: the sample's file name without its extension */
+static void track_name(Plug *P, int i, char *out, int cap) {
+  char path[1100]; char *dot;
+  smp_multi_path(P->e, i, path, sizeof path);
+  snprintf(out, (size_t)cap, "%s", base_name(path));
+  if ((dot = strrchr(out, '.')) && dot > out) *dot = 0;
+}
+
+static int explode(Plug *P, char *msg, int cap);
+/* how many samples went to new tracks (this list then empties); 0 with msg saying why nothing changed. The status
+   says msg for a while either way. */
+int smp_plug_explode(Plug *P, char *msg, int cap) {
+  int n = explode(P, msg, cap);
+  tell(P, msg);
+  return n;
+}
+static int explode(Plug *P, char *msg, int cap) {
+  const RprInfo *R = P->host && P->host->get_extension ? P->host->get_extension(P->host, "cockos.reaper_extension") : NULL;
+  Rpr r; MediaTrack *me, *made[SMP_MULTI_MAX]; int n = P->e ? smp_multi_count(P->e) : 0, at, i, k = 0, ok = 1;
+  char *texts[SMP_MULTI_MAX] = {0};
+  if (!R || !R->GetFunc) { snprintf(msg, (size_t)cap, "Explode to tracks works only in REAPER"); return 0; }
+  r.ctx = (void *(*)(const clap_host_t *, int))R->GetFunc("clap_get_reaper_context");
+  r.value = (double (*)(MediaTrack *, const char *))R->GetFunc("GetMediaTrackInfo_Value");
+  r.insert = (void (*)(int, bool))R->GetFunc("InsertTrackAtIndex");
+  r.get = (MediaTrack *(*)(void *, int))R->GetFunc("GetTrack");
+  r.del = (void (*)(MediaTrack *))R->GetFunc("DeleteTrack");
+  r.str = (bool (*)(MediaTrack *, const char *, char *, bool))R->GetFunc("GetSetMediaTrackInfo_String");
+  r.addfx = (int (*)(MediaTrack *, const char *, bool, int))R->GetFunc("TrackFX_AddByName");
+  r.send = (int (*)(MediaTrack *, MediaTrack *))R->GetFunc("CreateTrackSend");
+  r.sendval = (bool (*)(MediaTrack *, int, int, const char *, double))R->GetFunc("SetTrackSendInfo_Value");
+  r.undo_begin = (void (*)(void *))R->GetFunc("Undo_BeginBlock2");
+  r.undo_end = (void (*)(void *, const char *, int))R->GetFunc("Undo_EndBlock2");
+  r.refresh = (void (*)(int))R->GetFunc("PreventUIRefresh");
+  r.adjust = (void (*)(bool))R->GetFunc("TrackList_AdjustWindows");
+  me = r.ctx ? (MediaTrack *)r.ctx(P->host, 1) : NULL;
+  if (!me || !r.value || !r.insert || !r.get || !r.del || !r.str || !r.addfx || !r.send || !r.sendval ||
+      !r.undo_begin || !r.undo_end) {
+    snprintf(msg, (size_t)cap, me ? "Explode to tracks can't reach REAPER's track functions"
+                                  : "Explode to tracks needs REAPER 6.80 or later");
+    return 0;
+  }
+  if (!n) { snprintf(msg, (size_t)cap, "No samples to explode"); return 0; }
+  for (i = 0; i < n; i++)
+    if (!(texts[i] = one_sample_text(P, i))) {
+      while (i--) free(texts[i]);
+      snprintf(msg, (size_t)cap, "out of memory");
+      return 0;
+    }
+  at = (int)r.value(me, "IP_TRACKNUMBER");   /* 1 for the first track: the new ones go from the index after it */
+  if (at < 0) at = 0;
+  r.undo_begin(NULL);
+  if (r.refresh) r.refresh(1);
+  for (i = 0; i < n && ok; i++) {
+    char name[300]; MediaTrack *t; int fx, s;
+    r.insert(at + i, true);
+    if (!(t = r.get(NULL, at + i))) { ok = 0; break; }
+    made[k++] = t;
+    track_name(P, i, name, sizeof name);
+    r.str(t, "P_NAME", name, true);
+    g_handoff = texts[i]; g_handoff_taken = 0;
+    fx = r.addfx(t, "CLAPi: Samplosis", false, -1);
+    if (fx < 0 && !g_handoff_taken) fx = r.addfx(t, "CLAP: Samplosis", false, -1);
+    g_handoff = NULL;
+    if (fx < 0 || g_handoff_taken != 1) { ok = 0; break; }
+    if ((s = r.send(me, t)) >= 0) r.sendval(me, 0, s, "I_SRCCHAN", -1);   /* MIDI only: no audio */
+  }
+  if (!ok) while (k--) r.del(made[k]);      /* nothing half done */
+  else {
+    smp_multi_clear(P->e);
+    smp_plug_zone_remove(P, -1);           /* the status, the host and the project told */
+  }
+  if (r.refresh) r.refresh(-1);
+  if (r.adjust) r.adjust(false);
+  r.undo_end(NULL, "Explode Samplosis samples to tracks", -1);
+  for (i = 0; i < n; i++) free(texts[i]);
+  if (!ok) { snprintf(msg, (size_t)cap, "Explode to tracks failed: REAPER didn't make Samplosis on a new track"); return 0; }
+  snprintf(msg, (size_t)cap, "Exploded %d sample%s to new tracks", n, n == 1 ? "" : "s");
+  return n;
+}

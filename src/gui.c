@@ -65,7 +65,7 @@ enum { ID_VAL = 100,                          /* + parameter id: its slider or c
        ID_STRETCHER, ID_KEEPTONE, ID_DECLICK, ID_DIR, ID_DIRBROWSE, ID_LIMIT, ID_USED, ID_CLEAR, ID_BACK,
        ID_TABS, ID_FONT, ID_SFBROWSE, ID_SFFILE, ID_SFMODE, ID_SFPRESET, ID_SFCHANNEL, ID_SFSTATUS,
        ID_SFSETTINGS, ID_RAWRATE, ID_RAWCH, ID_RAWFMT, ID_RAWEND, ID_FFMPEG, ID_FFBROWSE,
-       ID_ZLIST, ID_ZADD, ID_ZREMOVE, ID_ZLO, ID_ZHI, ID_ZVEL, ID_UPDATE, ID_UPDSTATUS,
+       ID_ZLIST, ID_ZADD, ID_ZREMOVE, ID_ZEXPLODE, ID_ZLO, ID_ZHI, ID_ZVEL, ID_UPDATE, ID_UPDSTATUS,
        ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRCANCEL,
        ID_EDIT = 300,                        /* + slider number: the edit box that stands in for it */
        ID_CHAN = 400,                         /* + channel - 1: its preset combo box */
@@ -141,7 +141,7 @@ typedef struct Gui {
   wchar_t br_typed[64]; int br_typed_n; ULONGLONG br_typed_at;   /* a name being typed */
   HWND upd, updstatus;                        /* Settings: Update Samplosis and what it found */
   long upd_seen; bool upd_wait;               /* the checks finished when last shown; this window started one */
-  HWND zlist, zadd, zremove, zvel;
+  HWND zlist, zadd, zremove, zexplode, zvel;
   Slider *zlo, *zhi;
   uint64_t zlist_key;                         /* what the list shows now (its lines and count), to rebuild on change */
   char file_base[1100];                       /* the selected sample's file when the Sampler's File box got the focus:
@@ -716,6 +716,13 @@ static void vel_apply(Gui *g) {
   snprintf(v, sizeof v, "%d,%d", lo, hi);
   set_text(g->zvel, v);
   zones_show(g);
+}
+/* Explode to tracks: the result in the Status box, where the focus goes so it is read */
+static void zone_explode(Gui *g) {
+  char msg[300];
+  if (!smp_plug_explode(g->P, msg, sizeof msg)) beep();
+  refresh(g);                                  /* the list, and the status (the plugin's says msg) */
+  SetFocus(g->status);
 }
 static void zone_remove(Gui *g) {
   if (smp_plug_zone_selected(g->P) < 0) { beep(); return; }
@@ -1616,6 +1623,7 @@ static void click(Gui *g, int id) {
     case ID_BRCANCEL: br_leave(g, g->zadd); break;
     case ID_BRPREVIEW: br_save(g); br_preview(g); break;
     case ID_ZREMOVE: zone_remove(g); break;
+    case ID_ZEXPLODE: zone_explode(g); break;
     case ID_SFBROWSE: browse_file(g, 1); break;
     case ID_SETTINGS: case ID_SFSETTINGS: show_page(g, PG_SETTINGS, NULL); break;
     case ID_BACK:                             /* to the main page that plays, on its Settings button */
@@ -1895,9 +1903,10 @@ static bool build(Gui *g, HWND parent) {
   /* the samples: the list, three rows high, with Add samples and Remove sample beside it, Velocity under them;
      Start key and End key below (Tab: the list, the buttons, Start key, End key, Velocity) */
   g->zlist = labelled(g, PG_SAMPLER, "Samples", L"LISTBOX", T | LBS_NOTIFY | LBS_EXTENDEDSEL | WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT,
-                      8, y, 120, 400, 3 * ROW - 6, ID_ZLIST);
-  g->zadd = ctl(g, PG_SAMPLER, L"BUTTON", L"Add samples", T | BS_PUSHBUTTON, 548, y, 160, 26, ID_ZADD);
-  g->zremove = ctl(g, PG_SAMPLER, L"BUTTON", L"Remove sample", T | BS_PUSHBUTTON, 548, y + ROW, 160, 26, ID_ZREMOVE);
+                      8, y, 120, 340, 3 * ROW - 6, ID_ZLIST);
+  g->zadd = ctl(g, PG_SAMPLER, L"BUTTON", L"Add samples", T | BS_PUSHBUTTON, 476, y, 136, 26, ID_ZADD);
+  g->zremove = ctl(g, PG_SAMPLER, L"BUTTON", L"Remove sample", T | BS_PUSHBUTTON, 476, y + ROW, 136, 26, ID_ZREMOVE);
+  g->zexplode = ctl(g, PG_SAMPLER, L"BUTTON", L"Explode to tracks", T | BS_PUSHBUTTON, 616, y, 136, 26, ID_ZEXPLODE);
   g->zlo = slider(g, PG_SAMPLER, "Start key", SL_ZLO, 8, y + 3 * ROW, 120, 236, ID_ZLO);
   g->zhi = slider(g, PG_SAMPLER, "End key", SL_ZHI, 384, y + 3 * ROW, 160, 200, ID_ZHI);
   g->zvel = labelled(g, PG_SAMPLER, "Velocity", L"EDIT", T | ES_AUTOHSCROLL, 548, y + 2 * ROW, 60, 96, 24, ID_ZVEL);
