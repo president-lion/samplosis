@@ -864,7 +864,11 @@ static int take_samples(Plug *P, SmpSample **ss, int n, int how, int index) {
     char path[1100]; int named = 0, notes, layers; SmpSettings set;
     smp_settings_get(&set);
     if (set.no_map) named = -1;
-    for (i = first; i < first + took && named >= 0; i++) { smp_multi_path(P->e, i, path, sizeof path); named |= smp_note_from_filename(path) >= 0; }
+    for (i = first; i < first + took && named >= 0; i++) {   /* a new one whose root its name gave */
+      const SmpSample *s = smp_multi_sample(P->e, i);
+      smp_multi_path(P->e, i, path, sizeof path);
+      named |= s ? s->root_from == 0 : smp_note_from_filename(path) >= 0;
+    }
     if (named > 0 && (notes = smp_multi_map_by_name(P->e, &layers)) > 0) {
       size_t len = strlen(P->status);
       if (layers > 1) snprintf(P->status + len, sizeof P->status - len, ", mapped to %d note%s in up to %d velocity layers",

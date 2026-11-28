@@ -322,7 +322,8 @@ SMP_API int smp_multi_map_by_name(SmpMulti *m, int *layers) {
   if (layers) *layers = 0;
   if (!m) return 0;
   for (i = 0; i < m->n; i++) {
-    note[i] = smp_note_from_filename(m->z[i]->path);
+    const SmpSample *s = smp_multi_sample(m, i);   /* a root its name gave (the octave maybe the audio's) */
+    note[i] = s ? (s->root_from == 0 ? s->root : -1) : smp_note_from_filename(m->z[i]->path);
     dyn[i] = smp_dynamic_from_filename(m->z[i]->path);
     if (!dyn[i]) dyn[i] = 5;
     if (note[i] >= 0) {                  /* the distinct notes, kept sorted */

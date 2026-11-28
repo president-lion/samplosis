@@ -178,6 +178,41 @@ SMP_API int smp_dynamic_from_filename(const char *path) {
   return note ? dyn : 0;
 }
 
+/* a word that is a note's letter, maybe with # or b and any digits after ("A#", "A#2", "Bb", "C3", "Ab3P" too):
+   its note in the octave, 0 (C) to 11 (B); -1 when it isn't one */
+static int token_class(const char *s, const char *e) {
+  static const int PC[7] = {9, 11, 0, 2, 4, 5, 7};
+  int c = toupper((unsigned char)*s), pc;
+  if (e <= s || c < 'A' || c > 'G') return -1;
+  if (token_note(s, e) >= 0) return token_note(s, e) % 12;
+  pc = PC[c - 'A'];
+  s++;
+  if (s < e && *s == '#') { pc++; s++; }
+  else if (s < e && *s == 'b') { pc--; s++; }
+  while (s < e && isdigit((unsigned char)*s)) s++;
+  return s == e ? (pc + 12) % 12 : -1;
+}
+
+SMP_API int smp_note_class_from_filename(const char *path) {
+  const char *base = path, *dot = NULL, *p;
+  size_t len, i = 0;
+  int found = -1;
+  if (!path) return -1;
+  for (p = path; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+  len = strlen(base);
+  for (p = base; *p; p++) if (*p == '.') dot = p;
+  if (dot && dot > base && strlen(dot) <= 6) len = (size_t)(dot - base);
+  while (i < len) {
+    size_t j;
+    while (i < len && is_sep(base[i])) i++;
+    j = i;
+    while (j < len && !is_sep(base[j])) j++;
+    if (j > i) { int c = token_class(base + i, base + j); if (c >= 0) found = c; }
+    i = j;
+  }
+  return found;
+}
+
 /* ---- values in words ---- */
 static const char *const MODE_NAMES[] = {"sample", "note", "free"};
 static const char *const LOOP_NAMES[] = {"off", "forward", "pingpong"};

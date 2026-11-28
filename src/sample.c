@@ -43,24 +43,29 @@ static void sidecar_path(uint64_t key, wchar_t *out, int cap) {
   swprintf(out, cap, L"%s\\%016llx.txt", dir, (unsigned long long)key);
 }
 
-/* the sidecar: "root r from f by b" (by, what decoded the file, came later: 0 when it isn't there) */
-static int sidecar_read(uint64_t key, int *root, int *from, int *by) {
+/* the sidecar: "root r from f by b pitch p pick k" (by, what decoded the file, pitch, the pitch detected as a MIDI
+   note or -1 for none, and pick, the note the name's letter was heard at or -1 for none, came later: by 0, pitch and
+   pick -2, not measured, when they aren't there) */
+static int sidecar_read(uint64_t key, int *root, int *from, int *by, double *pitch, int *pick) {
   wchar_t p[1200]; FILE *f; int ok;
   sidecar_path(key, p, 1200);
   f = _wfopen(p, L"rb");
   if (!f) return 0;
-  *by = 0;
-  ok = fscanf(f, "root %d from %d by %d", root, from, by) >= 2;
+  *by = 0; *pitch = -2; *pick = -2;
+  ok = fscanf(f, "root %d from %d by %d pitch %lf pick %d", root, from, by, pitch, pick) >= 2;
   fclose(f);
   if (*by < SMP_DEC_BUILTIN || *by > SMP_DEC_FFMPEG) *by = 0;
   return ok;
 }
 
-static void sidecar_write(uint64_t key, int root, int from, int by) {
+static void sidecar_write(uint64_t key, int root, int from, int by, double pitch, int pick) {
   wchar_t p[1200]; FILE *f;
   sidecar_path(key, p, 1200);
   f = _wfopen(p, L"wb");
-  if (f) { fprintf(f, "root %d from %d by %d\n", root, from, by); fclose(f); }
+  if (f) {
+    fprintf(f, "root %d from %d by %d pitch %.3f pick %d\n", root, from, by, pitch < -1 ? -1.0 : pitch, pick < -1 ? -1 : pick);
+    fclose(f);
+  }
 }
 
 static int root_of(double m) {
@@ -86,29 +91,46 @@ static SmpSample *make(const char *path, uint64_t key, SmpEntry *e) {
   return s;
 }
 
-/* detect from the first 3 seconds of a cached entry */
-static double detect_entry(SmpEntry *e, int rate) {
+/* the mono mix of a cached entry's first 3 seconds (malloc'd, *got frames), or NULL */
+static float *entry_mono(SmpEntry *e, int rate, long *got) {
   uint64_t n = smp_entry_frames(e), want = (uint64_t)rate * 3;
-  float *lr, *m; double r = -1; long got, i;
+  float *lr, *m; long i;
+  *got = 0;
   if (n > want) n = want;
   lr = malloc(sizeof(float) * 2 * (size_t)n); m = malloc(sizeof(float) * (size_t)n);
-  if (lr && m) {
-    got = smp_entry_read(e, 0, lr, (long)n);
-    for (i = 0; i < got; i++) m[i] = 0.5f * (lr[2 * i] + lr[2 * i + 1]);
-    r = smp_detect_pitch(m, got, rate);
-  }
-  free(lr); free(m);
-  return r;
+  if (!lr || !m) { free(lr); free(m); return NULL; }
+  *got = smp_entry_read(e, 0, lr, (long)n);
+  for (i = 0; i < *got; i++) m[i] = 0.5f * (lr[2 * i] + lr[2 * i + 1]);
+  free(lr);
+  return m;
 }
 
-/* detected: fractional MIDI note from the decode, or -2 when not measured (then the sidecar, then the cache, is used) */
-static void find_root(SmpSample *s, const char *path, int use_sidecar, double detected) {
-  int n = smp_note_from_filename(path), r, f, by, side = use_sidecar && sidecar_read(s->src_key, &r, &f, &by);
+/* detected: fractional MIDI note from the decode, or -2 when not measured (then the sidecar's, then the cache's is
+   used). A name's note (its letter, with or without an octave): the one of that letter, near the pitch detected (or
+   the name's octave), the sound is heard repeating at (smp_pitch_pick_note), as packs count octaves their own way
+   ("A2" may be the A above A3) and a plucked string can fool the detector by an octave or a fifth. Not heard: the
+   name's note if it gives an octave; a letter alone ("Snare A") then isn't a note. *pitch and *pick get what was
+   measured, for the sidecar. */
+static void find_root(SmpSample *s, const char *path, int use_sidecar, double detected, double *pitch, int *pick) {
+  int n = smp_note_from_filename(path), pc = n >= 0 ? n % 12 : smp_note_class_from_filename(path), r = 60, f = 2, by;
+  int k = -2; double sp = -2; float *m = NULL; long got = 0;
+  int side = use_sidecar && sidecar_read(s->src_key, &r, &f, &by, &sp, &k);
   if (side) s->by = by;                         /* what decoded it, noted at the first load */
-  if (n >= 0) { s->root = n; s->root_from = 0; return; }
-  if (side) { s->root = r; s->root_from = f; return; }
-  if (detected < -1.5) detected = detect_entry(s->fwd, s->rate);
-  s->root = root_of(detected); s->root_from = detected < 0 ? 2 : 1;
+  if (detected < -1.5) detected = sp;           /* the pitch noted at the first load */
+  if ((detected < -1.5 && (pc >= 0 || !side)) || (pc >= 0 && k < -1)) m = entry_mono(s->fwd, s->rate, &got);
+  if (detected < -1.5 && (pc >= 0 || !side)) detected = m ? smp_detect_pitch(m, got, s->rate) : -1;
+  if (pc >= 0 && k < -1) {                      /* not noted (a first load, or an older sidecar): heard now */
+    double guess = detected >= 0 ? detected : n;
+    k = m && guess >= 0 ? smp_pitch_pick_note(m, got, s->rate, pc, guess) : -1;
+    if (side) sidecar_write(s->src_key, r, f, s->by, detected, k);
+  }
+  free(m);
+  if (pc >= 0 && k >= 0) { s->root = k; s->root_from = 0; }
+  else if (n >= 0) { s->root = n; s->root_from = 0; }
+  else if (side && sp < -1.5) { s->root = r; s->root_from = f; }   /* an older sidecar's, as it said */
+  else { s->root = root_of(detected); s->root_from = detected < 0 ? 2 : 1; }
+  if (pitch) *pitch = detected;
+  if (pick) *pick = pc >= 0 ? k : -1;
 }
 
 SmpSample *smp_sample_load(const char *path, char *err, int cap) {
@@ -127,7 +149,7 @@ SmpSample *smp_sample_load_ex(const char *path, int (*cancel)(void *), void (*st
   if (e) {
     s = make(path, key, e);
     if (!s) { snprintf(err, (size_t)cap, "out of memory"); return NULL; }
-    find_root(s, path, 1, -2);
+    find_root(s, path, 1, -2, NULL, NULL);
     return s;
   }
   {
@@ -140,7 +162,7 @@ SmpSample *smp_sample_load_ex(const char *path, int (*cancel)(void *), void (*st
     {
       const float *L = x, *R = ch > 1 ? x + n : x;
       for (i = 0; i < n; i++) { lr[2 * i] = L[i]; lr[2 * i + 1] = R[i]; }
-      if (smp_note_from_filename(path) < 0) {      /* pitch on the mono mix of the first 3 s, mixed in place in x */
+      {                                            /* pitch on the mono mix of the first 3 s, mixed in place in x */
         long m = (long)((int64_t)rate * 3 < n ? (int64_t)rate * 3 : n);
         for (i = 0; i < m; i++) x[i] = 0.5f * (lr[2 * i] + lr[2 * i + 1]);
         detected = smp_detect_pitch(x, m, rate);
@@ -157,18 +179,17 @@ SmpSample *smp_sample_load_ex(const char *path, int (*cancel)(void *), void (*st
   s = make(path, key, e);
   if (!s) { snprintf(err, (size_t)cap, "out of memory"); return NULL; }
   s->by = (int)by;
-  find_root(s, path, 0, detected);
-  sidecar_write(key, s->root, s->root_from, s->by);
+  { int pick; find_root(s, path, 0, detected, &detected, &pick); sidecar_write(key, s->root, s->root_from, s->by, detected, pick); }
   return s;
 }
 
 SmpSample *smp_sample_load_known(const char *path, uint64_t src_key, int root, char *err, int cap) {
-  SmpEntry *e = smp_cache_open(src_key); SmpSample *s; int r, f, by = 0;
+  SmpEntry *e = smp_cache_open(src_key); SmpSample *s; int r, f, by = 0, pick; double pitch;
   if (!e) { snprintf(err, (size_t)cap, "%s is gone and its copy isn't in the cache", path ? path : "(no file)"); return NULL; }
   s = make(path ? path : "", src_key, e);
   if (!s) { snprintf(err, (size_t)cap, "out of memory"); return NULL; }
   s->root = root < 0 ? 0 : root > 127 ? 127 : root;
-  s->root_from = sidecar_read(src_key, &r, &f, &by) && r == s->root ? f : 2;
+  s->root_from = sidecar_read(src_key, &r, &f, &by, &pitch, &pick) && r == s->root ? f : 2;
   s->by = by;
   return s;
 }

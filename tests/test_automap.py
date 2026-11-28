@@ -63,3 +63,22 @@ def test_unchecked_box_leaves_added_samples_alone(P, tmp_path, settings_file):
     st = [ln for ln in out.splitlines() if ln.startswith("status: ")][-1]
     assert st == "status: Ready: 5 samples", st
     assert "browse_map_keys off" in open(settings_file, encoding="utf-8").read().splitlines()
+
+
+def test_note_names_without_octaves_take_the_octave_from_the_audio(P, tmp_path):
+    """Packs that name the note but count octaves their own way ("Viola_A" is A3, "Viola_A2" the A above): the name
+    gives the note, the audio's pitch its octave. A letter the audio doesn't agree with ("Snare A" at 300 Hz) isn't
+    a note."""
+    d = tmp_path / "viola"
+    d.mkdir()
+    for n, hz in (("Viola_A", 220), ("Viola_A2", 440), ("Viola_C", 130.81), ("Viola_C2", 261.63), ("Snare A", 300)):
+        tone(d, n + ".wav", hz)
+    out = gui(P, tmp_path, "keep_length off\n", browse_add(d) + ["list Samples", "status"])
+    assert [x.split(",")[0] for x in got(out, "list")[0][1:]] == ["Snare A.wav", "Viola_A.wav", "Viola_A2.wav",
+                                                                  "Viola_C.wav", "Viola_C2.wav"]
+    r = rows(out)
+    assert r[0].endswith("keys C-1 to G9, velocity 1 to 127"), r                   # not named: every key
+    assert r[1:] == ["root A3, keys A3 to A3, velocity 1 to 127", "root A4, keys A4 to A4, velocity 1 to 127",
+                     "root C3, keys C3 to C3, velocity 1 to 127", "root C4, keys C4 to C4, velocity 1 to 127"]
+    st = [ln for ln in out.splitlines() if ln.startswith("status: ")][-1]
+    assert st == "status: Ready: 5 samples, mapped to 4 notes", st

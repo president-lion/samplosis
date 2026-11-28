@@ -121,6 +121,11 @@ def lib(settings_file):
     dll.smp_note_from_filename.argtypes = [ctypes.c_char_p]
     dll.smp_dynamic_from_filename.restype = ctypes.c_int
     dll.smp_dynamic_from_filename.argtypes = [ctypes.c_char_p]
+    dll.smp_note_class_from_filename.restype = ctypes.c_int
+    dll.smp_note_class_from_filename.argtypes = [ctypes.c_char_p]
+    dll.smp_pitch_pick_note.restype = ctypes.c_int
+    dll.smp_pitch_pick_note.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_long, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_double]
     dll.smp_detect_pitch.restype = ctypes.c_double
     dll.smp_detect_pitch.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_long, ctypes.c_int]
     dll.smp_value_text.restype = ctypes.c_int

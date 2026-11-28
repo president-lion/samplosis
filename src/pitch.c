@@ -42,6 +42,40 @@ static double yin_frame(const float *x, int rate, double *d, double *c, int tmax
   return -1;
 }
 
+/* how alike x[0..N) is to itself tau samples on (normalized autocorrelation, tau fractional; e: x's energy) */
+static double alike(const float *x, long N, double tau, double e) {
+  long t0 = (long)tau, i; double f = tau - t0, a = 0;
+  for (i = 0; i + t0 + 1 < N; i++) a += (double)x[i] * ((1 - f) * x[i + t0] + f * x[i + t0 + 1]);
+  return a / e;
+}
+
+/* Of the notes of class pc (0 C to 11 B) from 19 semitones below guess to 12 above (a detector's octave and
+   twelfth mistakes either way), the one the sound repeats at best, from 20 ms after its loudest point over 0.2 s;
+   -1 when none repeats well: below 0.5, or below 0.8 of how well it repeats at guess itself (a tone that is
+   plainly another note) */
+SMP_API int smp_pitch_pick_note(const float *mono, long n, int rate, int pc, double guess) {
+  long i, peak = 0, s, N; double e = 0, best, ref; int m, note = -1;
+  float big = 0;
+  if (!mono || n <= 0 || rate <= 0 || pc < 0 || pc > 11 || guess < 0) return -1;
+  for (i = 0; i < n; i++) if (fabsf(mono[i]) > big) { big = fabsf(mono[i]); peak = i; }
+  s = peak + rate / 50;
+  N = rate / 5 < n - s ? rate / 5 : n - s;
+  if (N < 1024) return -1;
+  for (i = 0; i < N; i++) e += (double)mono[s + i] * mono[s + i];
+  if (e <= 1e-12) return -1;
+  ref = rate / (440.0 * pow(2.0, (guess - 69) / 12.0));
+  ref = ref >= 2 && ref <= N / 2 ? alike(mono + s, N, ref, e) : 0;
+  best = ref * 0.8 > 0.5 ? ref * 0.8 : 0.5;
+  for (m = 0; m < 128; m++) {
+    double tau, a;
+    if (m % 12 != pc || m < guess - 19 || m > guess + 12) continue;
+    tau = rate / (440.0 * pow(2.0, (m - 69) / 12.0));
+    if (tau < 2 || tau > N / 2) continue;
+    if ((a = alike(mono + s, N, tau, e)) > best) { best = a; note = m; }
+  }
+  return note;
+}
+
 SMP_API double smp_detect_pitch(const float *mono, long n, int rate) {
   if (!mono || n <= 0 || rate <= 0) return -1;
   long lim = n < 3L * rate ? n : 3L * rate;

@@ -53,6 +53,10 @@ SMP_API int smp_note_parse(const char *s);                  /* C-1 = 0, C4 = 60;
 SMP_API void smp_note_name(int n, char *out, int cap);      /* sharps: 61 = "C#4" */
 SMP_API int smp_note_from_filename(const char *path);       /* last note-like token of the base name, or -1 ("Ab3P"
                                     counts: a note, then a dynamic) */
+SMP_API int smp_pitch_pick_note(const float *mono, long n, int rate, int pc, double guess);   /* pitch.c: of
+                                    class pc's notes near guess, the one the sound repeats at; -1 none */
+SMP_API int smp_note_class_from_filename(const char *path);  /* the last word naming a note, with or without an octave
+                                    ("Viola_A#", "A#2", "Bb"): 0 (C) to 11 (B), or -1 */
 SMP_API int smp_dynamic_from_filename(const char *path);    /* a name with a note: its dynamic, ppp pp p mp mf f ff fff as
                                     1 to 8 ("Ab3P", "C4_mf", "Ab3 FFF"); 0 none or no note */
 SMP_API double smp_detect_pitch(const float *mono, long n, int rate); /* fractional MIDI note, or -1 */
@@ -119,7 +123,8 @@ typedef struct SmpSample {
   char path[1024]; char name[256];      /* name: the file's base name */
   uint64_t src_key, rev_key;            /* rev_key is made on first use */
   int rate; uint64_t frames;
-  int root;                             /* from the file name, else detected, else 60 */
+  int root;                             /* from the file name (its note; the octave the audio's pitch if it agrees,
+                                           else the name's), else detected, else 60 */
   int root_from;                        /* 0 name, 1 detected, 2 default */
   SmpEntry *fwd, *rev;                  /* rev NULL until needed */
   int by;                               /* what decoded it (SmpDecBy in decode.h): 0 built in, 1 a library,
