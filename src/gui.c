@@ -1879,6 +1879,38 @@ static HWND param_box(Gui *g, int page, int id, int x, int y, int lw, int cw) {
 #define W_HEIGHT_F (8 + 23 * ROW + 26 + 8)   /* the SoundFont page with every knob: Settings 23 rows down */
 #define W_HEIGHT (W_HEIGHT_S > W_HEIGHT_F ? W_HEIGHT_S : W_HEIGHT_F)
 
+/* REAPER's own shortcuts come before a plugin window's keys: Ctrl+A there selects all items, so a list here never
+   saw it. An "accelerator" hook (REAPER's API, through the cockos.reaper_extension host extension) hands the lists
+   their Ctrl keys (Ctrl+A, Ctrl+Up, Ctrl+Down, Ctrl+Space) while one of them has the focus; every other key is
+   left to REAPER, as before. One hook for every open window. */
+typedef struct { int caller_version; HWND hwnd_main; int (*Register)(const char *, void *); void *(*GetFunc)(const char *); } RprInfo;
+typedef struct Accel { int (*translate)(MSG *, struct Accel *); bool is_local; void *user; } Accel;
+static HWND accel_wins[64]; static int naccel;
+static int (*accel_register)(const char *, void *);
+static int accel_key(MSG *m, Accel *a) {
+  wchar_t c[32] = L""; int i;
+  (void)a;
+  if (m->message != WM_KEYDOWN && m->message != WM_KEYUP && m->message != WM_CHAR) return 0;
+  for (i = 0; i < naccel; i++) if (accel_wins[i] && IsChild(accel_wins[i], m->hwnd)) break;
+  if (i == naccel || GetKeyState(VK_CONTROL) >= 0) return 0;
+  if (!GetClassNameW(m->hwnd, c, 32) || _wcsicmp(c, L"ListBox")) return 0;
+  if (m->message == WM_CHAR) return m->wParam == 1 || m->wParam == ' ' ? -1 : 0;   /* Ctrl+A's and Ctrl+Space's */
+  return m->wParam == 'A' || m->wParam == VK_UP || m->wParam == VK_DOWN || m->wParam == VK_SPACE ? -1 : 0;   /* to the list */
+}
+static Accel accel = {accel_key, true, NULL};
+static void accel_add(Gui *g) {
+  const RprInfo *R = g->P && g->P->host && g->P->host->get_extension
+                     ? g->P->host->get_extension(g->P->host, "cockos.reaper_extension") : NULL;
+  if (!R || !R->Register || naccel >= 64) return;
+  if (!naccel && R->Register("accelerator", &accel)) accel_register = R->Register;
+  if (accel_register) accel_wins[naccel++] = g->win;
+}
+static void accel_remove(HWND w) {
+  int i;
+  for (i = 0; i < naccel; i++) if (accel_wins[i] == w) { accel_wins[i] = accel_wins[--naccel]; break; }
+  if (!naccel && accel_register) { accel_register("-accelerator", &accel); accel_register = NULL; }
+}
+
 static bool build(Gui *g, HWND parent) {
   HINSTANCE hi = module();
   WNDCLASSW wc; NONCLIENTMETRICSW nm; const DWORD T = WS_TABSTOP; int id, k, y;
@@ -1893,6 +1925,7 @@ static bool build(Gui *g, HWND parent) {
                            0, 0, W_WIDTH, W_HEIGHT, parent, NULL, hi, NULL);
   if (!g->win) return false;
   SetWindowLongPtrW(g->win, GWLP_USERDATA, (LONG_PTR)g);
+  accel_add(g);                                /* in REAPER: the lists get their Ctrl keys */
   memset(&nm, 0, sizeof nm); nm.cbSize = sizeof nm;
   SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
   g->font = CreateFontIndirectW(&nm.lfMessageFont);
@@ -2092,6 +2125,7 @@ void smp_gui_close(Plug *P) {
       g->aps->lpVtbl->ClearHwndProps(g->aps, g->tabs, (DWORD)OBJID_CLIENT, CHILDID_SELF, props, 1);
     }
     if (g->drop_registered) RevokeDragDrop(g->win);
+    accel_remove(g->win);
     DestroyWindow(g->win); g->win = NULL;
   }
   if (!g->modal) gui_free(g);                 /* else the dialog's caller frees it when the dialog returns */

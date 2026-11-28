@@ -38,6 +38,8 @@
      dropdown <open|close>   open or close the focused combo box's list (CB_SHOWDROPDOWN)
      load <state.txt>      the host loads another state while the window is open ("load: ok")
      list <name>             a combo box's entries: "list: <name> | <entry> | <entry> ..."
+     accel <a|up|down|space|enter> [ctrl]   "accel: N", what the plugin's REAPER accelerator hook returns for that
+                             key down on the focused control (-1: to the control, 0: REAPER's), or "accel: none"
      events                  "events: N", the focus and selection events list boxes raised since the last
                              "events" (the first one starts counting: "events: 0")
      counts                  "counts: beeps N | request_flush N | mark_dirty N"
@@ -167,7 +169,14 @@ static void *r_func(const char *name) {
   for (i = 0; i < (int)(sizeof F / sizeof F[0]); i++) if (!strcmp(F[i].n, name)) return F[i].f;
   return NULL;
 }
-static RprInfo reaper_info = {0x20E, NULL, NULL, r_func};
+typedef struct Accel { int (*translate)(MSG *, struct Accel *); bool is_local; void *user; } Accel;
+static Accel *accel;                         /* the plugin's "accelerator" hook, while it is registered */
+static int r_register(const char *name, void *info) {
+  if (!strcmp(name, "accelerator")) { accel = info; printf("reaper: register accelerator\n"); return 1; }
+  if (!strcmp(name, "-accelerator")) { if (accel == info) accel = NULL; printf("reaper: unregister accelerator\n"); return 1; }
+  return 0;
+}
+static RprInfo reaper_info = {0x20E, NULL, r_register, r_func};
 
 static const void *h_ext(const clap_host_t *h, const char *id) {
   (void)h;
@@ -756,6 +765,15 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
       GlobalUnlock(hg);
       SendMessageW(plugwin, WM_DROPFILES, (WPARAM)hg, 0);   /* the window calls DragFinish, which frees it */
       pump(100); settle(p, 0);
+    } else if (!strcmp(a, "accel")) {   /* what the accelerator hook says of a key down on the focused control */
+      char k[32] = ""; MSG msg; BYTE ks[256];
+      sscanf(arg, "%31s", k);
+      memset(&msg, 0, sizeof msg);
+      msg.hwnd = GetFocus(); msg.message = WM_KEYDOWN;
+      msg.wParam = !strcmp(k, "a") ? 'A' : !strcmp(k, "up") ? VK_UP : !strcmp(k, "down") ? VK_DOWN : !strcmp(k, "space") ? VK_SPACE : VK_RETURN;
+      GetKeyboardState(ks); ks[VK_CONTROL] = strstr(arg, "ctrl") ? 0x80 : 0; SetKeyboardState(ks);
+      if (accel) printf("accel: %d\n", accel->translate(&msg, accel)); else printf("accel: none\n");
+      ks[VK_CONTROL] = 0; SetKeyboardState(ks);
     } else if (!strcmp(a, "events")) {   /* the list boxes' focus and selection events since the last "events" */
       static HWINEVENTHOOK hk;
       if (!hk) hk = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTIONWITHIN, NULL, on_event,

@@ -160,3 +160,17 @@ def test_browser_items_say_where_they_are(P, tmp_path):
     assert got_raw(out, "focus")[-1][2] == "Kits, folder, 2 of 7"
     assert got_raw(out, "list")[0][1:] == ["Up one folder, 1 of 7", "Kits, folder, 2 of 7", "Voices, folder, 3 of 7",
                                            "2 b.wav, 4 of 7", "10 b.wav, 5 of 7", "boom.wav, 6 of 7", "LOUD.WAV, 7 of 7"]
+
+
+def test_lists_get_their_ctrl_keys_in_reaper(P, tmp_path):
+    """REAPER takes Ctrl+A for itself before a plugin's window sees it; the plugin's accelerator hook hands the
+    lists their Ctrl keys while one has the focus, and leaves every other key to REAPER."""
+    import os
+    m = music(tmp_path)
+    out = gui(P, tmp_path, "keep_length off\n", opened(m) + [
+        "accel a ctrl", "accel up ctrl", "accel down ctrl", "accel space ctrl", "accel a", "accel enter ctrl",
+        "focus Folder", "accel a ctrl", "focus Cancel", "key enter", "focus Samples", "accel a ctrl"],
+        env=dict(os.environ, SAMPLOSIS_TEST_REAPER="1"))
+    assert [x[0] for x in got(out, "accel")] == ["-1", "-1", "-1", "-1", "0", "0", "0", "-1"]
+    r = [ln for ln in out.splitlines() if "accelerator" in ln]
+    assert r == ["reaper: register accelerator", "reaper: unregister accelerator"]   # closed with the window
