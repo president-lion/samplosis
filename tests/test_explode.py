@@ -7,7 +7,7 @@ from test_plugin import P, got, gui, two_samples  # noqa: F401 (P: a fixture)
 
 
 def reaper(out):
-    return [ln[len("reaper: "):] for ln in out.splitlines() if ln.startswith("reaper: ")]
+    return [ln[len("reaper: "):] for ln in out.splitlines() if ln.startswith("reaper: ") and "accelerator" not in ln]   # the window's key hook: test_browser
 
 
 def explode(P, tmp_path, env):
