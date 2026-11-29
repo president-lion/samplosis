@@ -66,7 +66,7 @@ enum { ID_VAL = 100,                          /* + parameter id: its slider or c
        ID_TABS, ID_FONT, ID_SFBROWSE, ID_SFFILE, ID_SFMODE, ID_SFPRESET, ID_SFCHANNEL, ID_SFSTATUS,
        ID_SFSETTINGS, ID_RAWRATE, ID_RAWCH, ID_RAWFMT, ID_RAWEND, ID_FFMPEG, ID_FFBROWSE,
        ID_ZLIST, ID_ZADD, ID_ZREMOVE, ID_ZEXPLODE, ID_ZLO, ID_ZHI, ID_ZVEL, ID_UPDATE, ID_UPDSTATUS,
-       ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRMAP, ID_BRCANCEL,
+       ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRMAP, ID_BRCANCEL, ID_KEYPAN,
        ID_EDIT = 300,                        /* + slider number: the edit box that stands in for it */
        ID_CHAN = 400,                         /* + channel - 1: its preset combo box */
        ID_OUT = 420,                          /* + channel - 1: its output combo box */
@@ -102,7 +102,7 @@ typedef struct Gui {
   Slider sl[SMP_NALLPARAMS + 1 + NKNOB + 2]; int nsl;
   Slider *sl_of[SMP_NALLPARAMS];              /* a parameter's slider, or NULL (a choice) */
   IAccPropServices *aps;                      /* the words a screen reader reads for a slider; NULL: numbers */
-  HWND stretcher, keeptone, declick, dir, dirbrowse, used, clear, back;
+  HWND stretcher, keeptone, declick, keypan, dir, dirbrowse, used, clear, back;
   Slider *limit;
   char dir_shown[1024], used_text[700];
   HWND rawrate, rawch, rawfmt, rawend, ffmpeg, ffbrowse;  /* how raw files read; where FFmpeg is */
@@ -424,6 +424,8 @@ static void show_settings(Gui *g) {
   sel(g->stretcher, s.stretcher);
   sel(g->keeptone, s.keep_tone);
   sel(g->declick, s.no_declick ? 0 : 1);
+  if ((SendMessageW(g->keypan, BM_GETCHECK, 0, 0) == BST_CHECKED) != (s.key_pan != 0))
+    SendMessageW(g->keypan, BM_SETCHECK, s.key_pan ? BST_CHECKED : BST_UNCHECKED, 0);
   sel(g->rawrate, rate_index(s.raw_rate));
   sel(g->rawch, s.raw_channels == 1 ? 0 : 1);
   sel(g->rawfmt, s.raw_format);
@@ -485,6 +487,13 @@ static void choose(Gui *g, int id, int k) {
     if (smp_plug_sample_path(g->P, path, sizeof path) == 1 && smp_is_raw_name(path))
       say_note(g, "Raw settings apply the next time a raw file loads");
   }
+}
+static void set_keypan(Gui *g) {              /* the Pan notes by key check box */
+  SmpSettings s;
+  smp_settings_get(&s);
+  s.key_pan = SendMessageW(g->keypan, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  if (smp_settings_set(&s)) beep();
+  show_settings(g);
 }
 static void clear_cache(Gui *g) {             /* every file not in use */
   smp_cache_trim(0);
@@ -1639,6 +1648,7 @@ static void click(Gui *g, int id) {
     case ID_BRCANCEL: br_leave(g, g->zadd); break;
     case ID_BRPREVIEW: br_save(g); br_preview(g); break;
     case ID_BRMAP: br_save(g); break;
+    case ID_KEYPAN: set_keypan(g); break;
     case ID_ZREMOVE: zone_remove(g); break;
     case ID_ZEXPLODE: zone_explode(g); break;
     case ID_SFBROWSE: browse_file(g, 1); break;
@@ -2056,6 +2066,9 @@ static bool build(Gui *g, HWND parent) {
   g->declick = labelled(g, 1, "Declick", L"COMBOBOX", T | CBS_DROPDOWNLIST | WS_VSCROLL, 8, y, 140, 260, 200, ID_DECLICK);
   cb_add(g->declick, "Off");
   cb_add(g->declick, "On");
+  y += ROW;
+  g->keypan = ctl(g, 1, L"BUTTON", L"Pan notes by key, as if in front of the instrument", T | BS_AUTOCHECKBOX, 152, y,
+                  420, 24, ID_KEYPAN);
   y += ROW;
   g->dir = labelled(g, 1, "Cache folder", L"EDIT", T | ES_AUTOHSCROLL, 8, y, 140, 470, 24, ID_DIR);
   SendMessageW(g->dir, EM_SETLIMITTEXT, 1000, 0);

@@ -439,7 +439,8 @@ static __inline int fetch(const SmpVoice *v, int64_t idx, int64_t avail, float *
 }
 
 static void render_voice(SmpEngine *e, SmpVoice *v, const Snap *P, float *l, float *r, int a, int b,
-                         double gl, double gr) {
+                         double vol, int keypan) {
+  double pan = P->p[SMP_P_PAN] / 100.0, th, gl, gr;
   double base = pow(2.0, voice_semis(e, v, P) * LOG2_12) * smp_entry_rate(v->src) / e->rate *
                 (v->kl ? 1.0 : P->p[SMP_P_SPEED] / 100.0);    /* a keep-length copy has speed in it already */
   double ratio = v->gl_left > 0 ? base * pow(2.0, v->gl * LOG2_12) : base,
@@ -448,6 +449,10 @@ static void render_voice(SmpEngine *e, SmpVoice *v, const Snap *P, float *l, flo
   double dcn = SMP_DECLICK * e->rate;                    /* a declick fade, in output samples */
   int64_t avail = 0;
   int i;
+  /* pan by key: a pitched sample (its root not the default) in a mode that follows the key */
+  if (keypan && v->smp && v->smp->root_from != 2 && (int)floor(P->p[SMP_P_MODE] + 0.5) != 0) pan += smp_key_pan(v->key);
+  th = ((pan < -1 ? -1 : pan > 1 ? 1 : pan) + 1) * 0.78539816339744831;   /* equal power, unity at center */
+  gl = cos(th) * 1.4142135623730951 * vol; gr = sin(th) * 1.4142135623730951 * vol;
   if (!v->whole) {
     LONG64 f = v->filled;
     if (SMP_TAGOF(f) == (v->gen & 0xFFFFFF)) avail = SMP_VALOF(f);
@@ -520,11 +525,9 @@ static void render_voice(SmpEngine *e, SmpVoice *v, const Snap *P, float *l, flo
 
 static void render(SmpEngine *e, const Snap *P, float *l, float *r, int a, int b) {
   double vol = P->p[SMP_P_VOLUME] <= -60 ? 0 : db2a(P->p[SMP_P_VOLUME]);
-  double th = (P->p[SMP_P_PAN] / 100.0 + 1) * 0.78539816339744831;   /* equal power, unity at center */
-  double gl = cos(th) * 1.4142135623730951 * vol, gr = sin(th) * 1.4142135623730951 * vol;
-  int i;
+  int i, kp = smp_key_pan_on();
   if (b <= a) return;
-  for (i = 0; i < SMP_MAXV; i++) if (e->v[i].live) render_voice(e, &e->v[i], P, l, r, a, b, gl, gr);
+  for (i = 0; i < SMP_MAXV; i++) if (e->v[i].live) render_voice(e, &e->v[i], P, l, r, a, b, vol, kp);
 }
 
 SMP_API void smp_engine_process(SmpEngine *e, float *l, float *r, int n) {

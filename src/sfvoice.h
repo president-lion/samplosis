@@ -18,6 +18,7 @@ typedef struct SmpSfChan {
   uint8_t cc[128];
   int bend /* 0..16383, 8192 is the centre */, bend_range_cents, pressure, poly[128];
   int fine_cents, coarse_semis;          /* RPN 1 and RPN 2 */
+  int keypan;                            /* 1: pan by key (the setting on, and the channel isn't playing drums) */
 } SmpSfChan;
 
 /* samples between control updates (envelopes, LFOs, modulators, filter coefficients) */

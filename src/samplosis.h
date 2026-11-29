@@ -79,6 +79,8 @@ typedef struct {
   int browse_preview;                                 /* 1: Preview while browsing is checked (off by default) */
   int no_map;                                         /* 1: "Set start and end keys from file names" unchecked
                                                          (checked by default): added samples aren't mapped */
+  int key_pan;                                        /* 1: pan notes by key, as if in front of the instrument (off
+                                                         by default; drums aren't panned) */
 } SmpSettings;
 SMP_API void smp_settings_get(SmpSettings *s);        /* defaults when the file is missing; reloads when it changes */
 SMP_API int smp_settings_set(const SmpSettings *s);   /* 0 when saved */
@@ -86,6 +88,10 @@ int smp_raw_rates(const int **list);                  /* the rates raw_rate may 
 /* Declick, as last read from the settings (any thread, no lock): the Sampler fades a note in over 2 ms when its first
    frame isn't near silence, and out over its last 2 ms when it ends (no loop) on a frame that isn't. */
 int smp_declick_on(void);
+/* Pan by key, as last read from the settings (any thread, no lock), and the pan it adds to a note on key: -0.6 (left)
+   to 0.6 (right), middle C centred, (key - 60) / 40 * 0.6 */
+SMP_API int smp_key_pan_on(void);
+SMP_API double smp_key_pan(int key);
 
 /* disk cache of decoded audio: <16 hex>.smpc, 32 byte header then float32 stereo interleaved */
 typedef struct SmpEntry SmpEntry;

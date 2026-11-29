@@ -60,6 +60,7 @@ Settings are stored locally in `%APPDATA%\Samplosis\settings.txt`.
 * **Cache Folder:** Where decoded audio, reversed files, and stretched pitch-copies live. You can clear this safely at any time; it will just rebuild what it needs.
 * **Stretcher Engine:** Choose between **Signalsmith Stretch** (fast, default) and **Rubber Band** (higher quality, slower).
 * **Declick:** Automatically applies 2-ms micro-fades to sample starts, ends, and imperfect loop points to prevent digital audio pops.
+* **Pan Notes by Key:** Off by default. When checked, every instrument sounds as if you're sitting in front of it: low notes lean left, high notes lean right, and middle C stays in the centre. It works in the Sampler and with SoundFonts, SFZ, DLS, Decent Sampler and EXS instruments, on top of the instrument's own pan. Drum kits are left alone (drum banks, MIDI channel 10, and sounds whose pitch doesn't follow the key), as are samples with no pitch.
 * **FFmpeg Path:** Optional. If pointed to an FFmpeg installation, Samplosis unlocks extra esoteric audio codecs and damaged file recovery.
 
 ---

@@ -32,7 +32,8 @@ class SmpSettings(ctypes.Structure):
                 ("raw_format", ctypes.c_int), ("raw_endian", ctypes.c_int),   # raw_format 0 s16, 1 s24, 2 s32, 3 f32, 4 u8; raw_endian 0 little, 1 big
                 ("no_declick", ctypes.c_int),
                 ("browse_dir", ctypes.c_char * 1024), ("browse_preview", ctypes.c_int),
-                ("no_map", ctypes.c_int)]                 # 0: declick on (the default), 1: off
+                ("no_map", ctypes.c_int),               # 1: added samples are not mapped by name
+                ("key_pan", ctypes.c_int)]                # 1: pan notes by key
 
 
 class SmpSfMod(ctypes.Structure):

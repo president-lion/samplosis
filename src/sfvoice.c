@@ -362,7 +362,10 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
   }
   if (v->lgain) v->atten_gain *= *v->lgain > 0 ? *v->lgain : 0;    /* a Decent Sampler knob's layer gain */
   {
-    double th = (clampd(g[G_PAN], -500, 500) + 500) / 1000.0 * (PI / 2);   /* constant power, -3 dB each at 0 */
+    double pan = g[G_PAN], th;
+    if (c->keypan && r->gen[G_SCALE] != 0) pan += 500 * smp_key_pan(v->key);   /* by key: not a region that
+                                                                             doesn't follow the key (a drum) */
+    th = (clampd(pan, -500, 500) + 500) / 1000.0 * (PI / 2);   /* constant power, -3 dB each at 0 */
     v->pan_l = cos(th); v->pan_r = sin(th);
     if (v->pan_r < 1e-12) v->pan_r = 0;
     if (v->pan_l < 1e-12) v->pan_l = 0;

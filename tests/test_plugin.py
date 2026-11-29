@@ -678,7 +678,7 @@ def test_gui_settings_page(P, tmp_path, settings_file):
         fake.parent.mkdir()
         fake.write_bytes(b"MZ")
         out = gui(P, tmp_path, text, ["focus Settings", "key enter", "key down", "key down", "key tab", "key down",
-                                      "key tab", "key up", "key down",
+                                      "key tab", "key up", "key down", "key tab", "key space",
                                       "key tab", "key tab", "key tab", "key enter", "type 5", "key enter",
                                       "key up", "key down",
                                       # the raw settings and FFmpeg, after Cache size limit
@@ -697,6 +697,9 @@ def test_gui_settings_page(P, tmp_path, settings_file):
         assert f[1] == f[2] == ["ComboBox", "Stretcher", "Rubber Band, slower"]   # Down stops at the last
         assert f[3] == ["ComboBox", "Keep the tone", "Off"] and f[4] == ["ComboBox", "Keep the tone", "On"]
         assert f[5] == ["ComboBox", "Declick", "On"] and f[6][2] == "Off" and f[7][2] == "On"
+        kp = f[8:10]                                       # Pan notes by key: Tab to it, Space checks it
+        del f[8:10]
+        assert [x[:2] for x in kp] == [["Button", "Pan notes by key, as if in front of the instrument"]] * 2, kp
         assert f[8][:3] == ["Edit", "Cache folder", str(tmp_path / "cache")]
         assert f[9][:2] == ["Button", "Browse folder"]
         assert f[10] == ["Slider", "Cache size limit", "10 GB"]
@@ -729,7 +732,7 @@ def test_gui_settings_page(P, tmp_path, settings_file):
             saved = fh.read()
         assert "raw_rate 192000\n" in saved and "raw_channels 1\n" in saved and "raw_endian big\n" in saved
         assert ("ffmpeg_path %s\n" % fake) in saved
-        assert "cache_limit_gb 5\n" in saved and "stretcher rubberband\n" in saved and "keep_tone on\n" in saved and "declick on\n" in saved
+        assert "cache_limit_gb 5\n" in saved and "stretcher rubberband\n" in saved and "keep_tone on\n" in saved and "declick on\n" in saved and "key_pan on\n" in saved
     finally:
         with open(settings_file, "w") as fh:
             fh.write(before)

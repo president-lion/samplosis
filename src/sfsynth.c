@@ -131,6 +131,8 @@ typedef struct {
   uint8_t ksost[128];             /* the sostenuto pedal caught the key */
   int sw_last;                    /* the last keyswitch pressed, -1 none */
   int prev_key;                   /* the previous note-on's key, -1 none */
+  int drum;                       /* the channel plays drums (a drum bank asked for, or its preset's bank): not
+                                     panned by key */
 } Chan;
 
 /* Round-robin counters: n per channel (by the channel preset's set ids) and n event stamps, in one allocation.
@@ -428,26 +430,32 @@ static int lookup(const SmpFont *f, int bank, int program, int drum) {
   return p;
 }
 
-/* the preset channel c should play now, or -1 */
-static int want_preset(const SmpSynth *s, int c) {
+/* the preset channel c should play now, or -1; *drum: it asks for drums */
+static int want_preset(const SmpSynth *s, int c, int *drum) {
   const SmpFont *f = s->cur; const Chan *h = &s->ch[c]; int bank;
+  *drum = 0;
   if (!f) return -1;
   if (s->cfg.mode == MODE_ONE) {
     if (!listens(s, c)) return -1;
-    return lookup(f, s->cfg.bank, s->cfg.program, s->cfg.bank >= 127);
+    *drum = s->cfg.bank >= 127;
+    return lookup(f, s->cfg.bank, s->cfg.program, *drum);
   }
   if (s->cfg.pin[c] >= 0) {
     bank = s->cfg.pin[c] / 128;
-    return lookup(f, bank, s->cfg.pin[c] % 128, bank >= 127);
+    *drum = bank >= 127;
+    return lookup(f, bank, s->cfg.pin[c] % 128, *drum);
   }
   bank = h->bank;
   if (c == 9 && bank != 127 && bank != 128) bank = 128;   /* channel 10: drums unless a drum bank came in */
-  return lookup(f, bank, h->program, bank >= 127);
+  *drum = bank >= 127;
+  return lookup(f, bank, h->program, *drum);
 }
 
 /* use the channel's new preset and release the old one (smp_sf_use; safe on the audio thread) */
 static void resolve(SmpSynth *s, int c) {
-  Chan *h = &s->ch[c]; int p = want_preset(s, c);
+  Chan *h = &s->ch[c]; int drum, p = want_preset(s, c, &drum), b = 0, pr = 0;
+  if (p >= 0 && smp_sf_preset_info(s->cur, p, &b, &pr, NULL, 0) && b >= 127) drum = 1;   /* a kit, however reached */
+  h->drum = drum;
   if (p == h->preset) return;
   if (p >= 0) smp_sf_use(s->cur, p, 1);
   if (h->preset >= 0) smp_sf_use(s->cur, h->preset, -1);
@@ -628,6 +636,7 @@ static void start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion
   s->last_reg = r; s->last_slot = i; s->last_vid = t->vid;
   t->st = V_PENDING;
   t->since = GetTickCount64();
+  s->ch[c].c.keypan = smp_key_pan_on() && !s->ch[c].drum;
   if (try_start(s, i)) return;
   /* not loaded yet (the font is still loading): the loader fetches or decodes this sample next, ahead of the rest,
      so a note played while a big instrument loads sounds a moment late instead of not at all */
@@ -1338,7 +1347,7 @@ static void block_start(SmpSynth *s, int n) {
   }
   if (s->nks && s->kseen != s->kgen) { s->kseen = s->kgen; knob_apply(s); }   /* the window or the state moved one */
   if (s->dormant) {                             /* only what the channels would play, without using it */
-    if (changed) for (i = 0; i < NCH; i++) InterlockedExchange(&s->chan_preset[i], want_preset(s, i));
+    if (changed) { int dz; for (i = 0; i < NCH; i++) InterlockedExchange(&s->chan_preset[i], want_preset(s, i, &dz)); }
   } else if (changed) resolve_all(s);
   if (s->used_state == U_HELD && s->used_armed && InterlockedExchangeAdd(&s->used_left, -n) - n <= 0)
     used_release(s, U_AUDIO);
