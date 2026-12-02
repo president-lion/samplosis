@@ -2,6 +2,7 @@
 samples (16-bit or 24-bit WAV, some with a smpl loop, and FLAC) into tmp_path, opens it through smp_sf_open, and
 checks the regions' generators and conditions, and how notes sound (smp_sf_test_note, or the player for the region
 conditions)."""
+from conftest import EXE
 import ctypes
 import math
 import os
@@ -184,6 +185,59 @@ def test_sfz_inheritance_and_define_include(lib, tmp_path):
         assert all(x.gen[38] == -1200 for x in r)                      # 0.5 s release in timecents
         assert lib.smp_sf_problem(f) == b""
         assert ignored(lib, f)[0] == 0
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_sfz_directives_mid_line(lib, tmp_path):
+    """#define and #include may sit anywhere in a line, as sforzando and sfizz read them (the Headroom Piano and
+    Maestro Concert Grand write '<region> #define $KEY 60 lokey=59 #include "x.txt"'): a define's value ends where an
+    opcode's would (the next name=, header or directive), so it can still hold spaces, and what follows on the line
+    sees it; a # that starts no directive stays in a value."""
+    os.makedirs(tmp_path / "Data")
+    write_wav(tmp_path / "s60.wav", sine(RATE // 2, 261.63))
+    write_wav(tmp_path / "s64.wav", sine(RATE // 2, 329.63))
+    write_wav(tmp_path / "two words.wav", sine(RATE // 2, 440.0))
+    write_wav(tmp_path / "a #1.wav", sine(RATE // 2, 440.0))
+    write_sfz(tmp_path / "Data" / "smp.txt", "sample=s$KEY.$EXT\npitch_keycenter=$KEY\n")
+    path = write_sfz(tmp_path / "mid.sfz", """#define $EXT wav
+<group> #define $LO 1 lovel=$LO hivel=127
+<region> #define $KEY 60 lokey=59 hikey=61 #include "Data/smp.txt"
+<region> #define $KEY 64 lokey=62 hikey=66 #include "Data/smp.txt" volume=-6
+#define $FILE two words.wav
+<region> sample=$FILE key=70
+<region> sample=a #1.wav key=72
+""")
+    f = opened(lib, path)
+    try:
+        r = regions(lib, f, 0)
+        assert [(x.lokey, x.hikey) for x in r] == [(59, 61), (62, 66), (70, 70), (72, 72)]
+        assert [x.gen[58] for x in r] == [60, 64, 70, 72]
+        assert all((x.lovel, x.hivel) == (1, 127) for x in r)
+        assert r[1].gen[48] == 150                                      # the opcode after the #include still counts
+        assert len({x.sample for x in r}) == 4
+        lo, _ = note(lib, f, 60)
+        hi, _ = note(lib, f, 64)
+        assert abs(peak_hz(lo[2000:20000, 0], OUT) - 261.63) < 2
+        assert abs(peak_hz(hi[2000:20000, 0], OUT) - 329.63) < 2
+        assert lib.smp_sf_problem(f) == b""
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_sfz_include_relative_to_root(lib, tmp_path):
+    """An #include in an included file is looked for from the root .sfz's folder first, as sforzando and sfizz do
+    (Data/group.txt including "Data/region.txt"), then from the including file's own folder."""
+    os.makedirs(tmp_path / "Data")
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    write_sfz(tmp_path / "Data" / "region.txt", "<region> key=60 sample=a.wav\n")
+    write_sfz(tmp_path / "Data" / "local.txt", "<region> key=62 sample=a.wav\n")
+    write_sfz(tmp_path / "Data" / "group.txt", '<group> lovel=1\n#include "Data/region.txt"\n#include "local.txt"\n')
+    path = write_sfz(tmp_path / "root.sfz", '#include "Data/group.txt"\n')
+    f = opened(lib, path)
+    try:
+        r = regions(lib, f, 0)
+        assert [(x.lokey, x.lovel) for x in r] == [(60, 1), (62, 1)]
     finally:
         lib.smp_sf_close(f)
 
@@ -487,7 +541,7 @@ def test_sfz_unknown_opcodes_counted(lib, tmp_path):
     f = opened(lib, path)
     try:
         assert len(regions(lib, f, 0)) == 2
-        assert ignored(lib, f) == (5, "eq1_freq")      # eq1_freq, eq1_gain, foo_bar, bar_baz, <weird>
+        assert ignored(lib, f) == (3, "foo_bar")       # foo_bar, bar_baz, <weird> (the EQ is played since 2026-11-20)
     finally:
         lib.smp_sf_close(f)
 
@@ -804,7 +858,7 @@ def test_sfz_close_stops_member_decode(lib, tmp_path):
     d = fake_ffmpeg(tmp_path, "hang")
     (tmp_path / "x.tta").write_bytes(b"not anything" * 100)
     path = write_sfz(tmp_path / "h.sfz", "<region> sample=x.tta key=60\n")
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     try:
         f = opened(lib, path)
         lib.smp_sf_use(f, 0, 1)
@@ -870,7 +924,7 @@ def test_sfz_long_decode_doesnt_hold_up_other_fonts(lib, tmp_path):
     slow = write_sfz(tmp_path / "slow.sfz", "<region> sample=x.tta key=60\n")
     write_wav(tmp_path / "b.wav", sine(RATE * 2, 440.0))
     quick = write_sfz(tmp_path / "quick.sfz", "<region> sample=b.wav key=60\n")
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     try:
         fa = opened(lib, slow)
         lib.smp_sf_use(fa, 0, 1)

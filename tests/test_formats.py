@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from conftest import ROOT, SmpSettings, write_wav
+from conftest import EXE, ROOT, SmpSettings, write_wav
 from test_cache import point_cache
 from test_plugin import P  # noqa: F401 (the fixture)
 from test_sample import load, whole
@@ -25,9 +25,19 @@ def two_tones(frames, rate=44100):
     return np.stack([0.5 * np.sin(2 * np.pi * 220 * t), 0.3 * np.sin(2 * np.pi * 331 * t)], axis=1).astype(np.float32)
 
 
+_ENCODERS = None
+
+
 def ffmpeg(*args):
-    subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + [str(a) for a in args],
-                   check=True, timeout=60)
+    global _ENCODERS
+    args = [str(a) for a in args]
+    if "libvorbis" in args:                      # an FFmpeg without libvorbis (Homebrew's): its own Vorbis encoder
+        if _ENCODERS is None:
+            _ENCODERS = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+        if " libvorbis " not in _ENCODERS:
+            i = args.index("libvorbis")
+            args[i:i + 1] = ["vorbis", "-strict", "-2", "-ac", "2"]
+    subprocess.run([FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + args, check=True, timeout=60)
 
 
 def settings(lib, **kw):
@@ -142,7 +152,7 @@ def test_ffmpeg_found(lib, tmp_path):
         settings(lib, ffmpeg_path=str(tmp_path / "gone.exe"))      # not there: searched for instead
         if FFMPEG:
             assert lib.smp_ffmpeg_find(out, 1100) == 1
-            assert os.path.basename(out.value.decode()).lower() == "ffmpeg.exe" and os.path.exists(out.value.decode())
+            assert os.path.basename(out.value.decode()).lower() == f"ffmpeg{EXE}" and os.path.exists(out.value.decode())
     finally:
         settings(lib, ffmpeg_path="")
 
@@ -168,11 +178,12 @@ def try_load(lib, path):
 
 
 def test_caf_malformed(lib, tmp_path):
-    # our CAF reader alone (FFmpeg, the last stage, is off: it reads some of these)
+    # our CAF reader alone (FFmpeg, the last stage, is off: it reads some of these; and on the Mac Core Audio, the
+    # system stage, which reads CAF too)
     point_cache(lib, tmp_path / "cache")
     lib.smp_test_only_decode_flags.restype = None
     lib.smp_test_only_decode_flags.argtypes = [ctypes.c_long]
-    lib.smp_test_only_decode_flags(256)
+    lib.smp_test_only_decode_flags(256 | (0 if sys.platform == "win32" else 8))
     try:
         caf_malformed(lib, tmp_path)
     finally:
@@ -480,6 +491,11 @@ def lying_headers(tmp_path):
 
 CHILD = r"""
 import ctypes, sys, time, psutil
+def peak():                                       # Windows: the peak commit; the Mac: the peak resident size (bytes)
+    if sys.platform == "win32":
+        return p.memory_info().peak_pagefile
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 dll = ctypes.CDLL(sys.argv[1])
 f = dll.smp_decode_memory
 f.restype = ctypes.POINTER(ctypes.c_float)
@@ -489,13 +505,13 @@ dll.smp_free.argtypes = [ctypes.c_void_p]
 p = psutil.Process()
 for path in sys.argv[2:]:
     b = open(path, "rb").read()
-    before = p.memory_info().peak_pagefile
+    before = peak()
     ch, n, r = ctypes.c_int(), ctypes.c_long(), ctypes.c_int()
     err = ctypes.create_string_buffer(300)
     t = time.perf_counter()
     x = f(b, len(b), ctypes.byref(ch), ctypes.byref(n), ctypes.byref(r), err, 300)
     secs = time.perf_counter() - t
-    grew = p.memory_info().peak_pagefile - before
+    grew = peak() - before
     print("%s|%d|%d|%d|%.3f|%s" % (path, bool(x), n.value if x else 0, grew, secs, err.value.decode()))
     if x:
         dll.smp_free(x)
@@ -657,7 +673,10 @@ def test_wma(lib, tmp_path):
     point_cache(lib, tmp_path / "cache")
     f, src = windows_file(tmp_path, "tone.wma", ["-c:a", "wmav2", "-b:a", "192k"])
     assert f.read_bytes()[:4] == bytes.fromhex("3026b275")      # the ASF header GUID
-    check_tones(lib, f, src, 44100)
+    if sys.platform == "win32":
+        check_tones(lib, f, src, 44100)
+    else:                                        # Core Audio has no WMA: FFmpeg's decoder (0.953 on one side, as alone)
+        check_tones(lib, f, src, 44100, by=BY_FFMPEG, corr_min=0.95)
 
 
 @need_ffmpeg
@@ -780,7 +799,8 @@ def test_status_says_windows(P, tmp_path):
     f = tmp_path / "tone A3.m4a"
     ffmpeg("-i", w, "-c:a", "aac", f)
     y, d, r = P.play(P.script(str(f)), "on 57 100 0\noff 57 4800", 9600)
-    assert d["status"] == "Ready: tone A3.m4a (decoded by Windows)", d["status"]
+    tag = "Windows" if sys.platform == "win32" else "macOS"
+    assert d["status"] == f"Ready: tone A3.m4a (decoded by {tag})", d["status"]
     assert np.max(np.abs(y)) > 0.01
 
 
@@ -809,6 +829,7 @@ def mf_flags(lib, f):
 
 
 @need_ffmpeg
+@pytest.mark.skipif(sys.platform != "win32", reason="Media Foundation's own helper thread, deadlines and buffers")
 def test_windows_deadline(lib, tmp_path):
     # a stuck Windows decoder (the helper sleeps 3 s; the deadline is 0.5 s): the load returns quickly with a plain
     # reason, and the helper finishes later on its own without harm
@@ -835,6 +856,7 @@ def test_windows_deadline(lib, tmp_path):
 
 
 @need_ffmpeg
+@pytest.mark.skipif(sys.platform != "win32", reason="Media Foundation's own helper thread, deadlines and buffers")
 def test_windows_buffer_fails(lib, tmp_path):
     # a sample whose buffer can't be read is a read error: nothing before it gives "damaged"; some before it keeps
     # exactly that much (no hole that shifts what follows)
@@ -884,6 +906,7 @@ def test_windows_missing(lib, tmp_path):
 
 
 @need_ffmpeg
+@pytest.mark.skipif(sys.platform != "win32", reason="Media Foundation's own helper thread, deadlines and buffers")
 def test_windows_from_sta_thread(lib, tmp_path):
     # a caller whose thread is already a single-threaded apartment (a window's thread)
     import threading
@@ -1032,6 +1055,7 @@ print("unloaded", not k32.GetModuleHandleW(name))
 
 
 @need_ffmpeg
+@pytest.mark.skipif(sys.platform != "win32", reason="Media Foundation's own helper thread, deadlines and buffers")
 def test_windows_helper_outlives_unload(tmp_path):
     # a host that unloads the plugin while an abandoned helper is still stuck in Windows: the helper holds the DLL
     # until it ends, then lets go, and nothing crashes
@@ -1048,6 +1072,7 @@ def test_windows_helper_outlives_unload(tmp_path):
 
 
 @need_ffmpeg
+@pytest.mark.skipif(sys.platform != "win32", reason="Media Foundation's own helper thread, deadlines and buffers")
 def test_windows_busy(lib, tmp_path):
     # another helper stuck starting Media Foundation: this load gives up quickly with a plain reason
     point_cache(lib, tmp_path / "cache")
@@ -1098,8 +1123,8 @@ def fake_ffmpeg(tmp_path, mode):
     """A folder named mode holding the fake as ffmpeg.exe and ffprobe.exe (the folder's name says how it behaves)."""
     d = tmp_path / mode
     d.mkdir()
-    for n in ("ffmpeg.exe", "ffprobe.exe"):
-        shutil.copyfile(FAKEFF, d / n)
+    for n in (f"ffmpeg{EXE}", f"ffprobe{EXE}"):
+        shutil.copy(FAKEFF, d / n)
     return d
 
 
@@ -1107,6 +1132,15 @@ def pids_running(folder):
     """(running, all) of the processes the fake started from folder"""
     p = folder / "pids.txt"
     pids = [int(x) for x in p.read_text().split()] if p.exists() else []
+    if sys.platform != "win32":                  # the Mac: alive and not a zombie waiting to be reaped
+        import psutil
+        running = 0
+        for pid in pids:
+            try:
+                running += psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                pass
+        return running, len(pids)
     k32 = ctypes.WinDLL("kernel32")
     k32.OpenProcess.restype = ctypes.c_void_p
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -1179,7 +1213,7 @@ def test_ffmpeg_timeout(lib, tmp_path):
     d = fake_ffmpeg(tmp_path, "hang")
     f = tmp_path / "stuck.tta"
     f.write_bytes(b"not anything" * 100)
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     mf_flags(lib, FF_STALL_SHORT)
     try:
         t = time.perf_counter()
@@ -1199,7 +1233,7 @@ def test_ffmpeg_garbage(lib, tmp_path):
     d = fake_ffmpeg(tmp_path, "garbage")
     f = tmp_path / "bad.tta"
     f.write_bytes(b"not anything" * 100)
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     try:
         s, err = load(lib, f)
     finally:
@@ -1246,7 +1280,7 @@ def test_ffprobe_hangs(lib, tmp_path):
     d = fake_ffmpeg(tmp_path, "probehang")
     f = tmp_path / "stuck.tta"
     f.write_bytes(b"not anything" * 100)
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     mf_flags(lib, FF_STALL_SHORT)
     try:
         t = time.perf_counter()
@@ -1264,15 +1298,15 @@ def test_ffprobe_missing(lib, tmp_path):
     point_cache(lib, tmp_path / "cache")
     d = tmp_path / "fail"
     d.mkdir()
-    shutil.copyfile(FAKEFF, d / "ffmpeg.exe")
+    shutil.copy(FAKEFF, d / f"ffmpeg{EXE}")
     f = tmp_path / "x.tta"
     f.write_bytes(b"not anything" * 100)
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     try:
         s, err = load(lib, f)
     finally:
         settings(lib, ffmpeg_path="")
-    assert not s and err == "FFmpeg's ffprobe.exe isn't beside ffmpeg.exe, and it's needed", err
+    assert not s and err == f"FFmpeg's ffprobe{EXE} isn't beside ffmpeg{EXE}, and it's needed", err
 
 
 def test_ffmpeg_ends_while_pipe_held(lib, tmp_path):
@@ -1282,7 +1316,7 @@ def test_ffmpeg_ends_while_pipe_held(lib, tmp_path):
     d = fake_ffmpeg(tmp_path, "orphan")
     f = tmp_path / "x.tta"
     f.write_bytes(b"not anything" * 100)
-    settings(lib, ffmpeg_path=str(d / "ffmpeg.exe"))
+    settings(lib, ffmpeg_path=str(d / f"ffmpeg{EXE}"))
     try:
         t = time.perf_counter()
         s, err = load(lib, f)

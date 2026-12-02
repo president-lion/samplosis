@@ -9,7 +9,7 @@
 #include <string.h>
 #include "engine_int.h"
 
-SMP_API const char *smp_version(void) { return "0.1.0"; }
+SMP_API const char *smp_version(void) { return SMP_VERSION; }
 
 #define LOG2_12 (1.0 / 12.0)
 #define ENV_FLOOR 1e-4                    /* -80 dB: where release ends */
@@ -119,10 +119,11 @@ SMP_API void smp_engine_collect(SmpEngine *e) {
   if (!e) return;
   while (i < e->nret) {
     SmpRetired *r = &e->ret[i];
-    SmpStartHead *h0 = e->sh[0], *h1 = e->sh[1];
+    SmpStartHead *h0 = e->sh[0], *h1 = e->sh[1], *t0 = e->lt[0], *t1 = e->lt[1];
     if (r->phase == 0 && e->epoch >= r->a0 + 2 && !voice_uses(e, r->s)) { r->s0 = e->spass; r->w0 = e->wpass; r->phase = 1; }
     if (r->phase == 1 && e->spass >= r->s0 + 2 && e->wpass >= r->w0 + 2 &&
-        !(h0 && h0->s == r->s) && !(h1 && h1->s == r->s) && e->r_using != r->s) {
+        !(h0 && h0->s == r->s) && !(h1 && h1->s == r->s) && !(t0 && t0->s == r->s) && !(t1 && t1->s == r->s) &&
+        e->r_using != r->s) {
       smp_sample_free(r->s);
       e->ret[i] = e->ret[--e->nret];
       continue;
@@ -239,6 +240,15 @@ static SmpKl *kl_pick(SmpEngine *e, const Snap *P, SmpSample *s, int rev, int ke
       if (!sh || sh->at != rs) return NULL;              /* resample until it's there */
     }
   }
+  if (P->p[SMP_P_LOOP] >= 0.5 && P->p[SMP_P_LOOP] < 1.5 && P->p[SMP_P_OBEY_NOTE_OFF] >= 0.5) {
+    const SmpStartHead *lt = k->lt;                      /* a forward loop: the copy's tail, so the wrap doesn't pop */
+    if (!lt || lt->at != rls || lt->end != re) {
+      InterlockedExchange(&k->want_lt, 1);
+      SetEvent(e->work);
+      if (e->offline) { smp_worker_wait_idle(e); lt = k->lt; }
+      if (!lt || lt->at != rls || lt->end != re) return NULL;   /* resample until it's there: no pop meanwhile */
+    }
+  }
   return k;
 }
 
@@ -275,6 +285,16 @@ static SmpVoice *carried(SmpEngine *e) {             /* Voices at 1, legato: the
   return NULL;
 }
 static int mono_legato(const Snap *P) { return P->p[SMP_P_GLIDE_MODE] >= 0.5 && (int)P->p[SMP_P_VOICES] == 1; }
+
+static void lt_take(SmpVoice *v, const SmpStartHead *h) {
+  v->ltw = 0;
+  if (h->n > 0) v->lt = h; else v->ldip = h->dip;
+}
+/* the voice's sample, region and loop as declick's loop fix (e->lt) was built for, or NULL */
+static const SmpStartHead *lt_for(const SmpEngine *e, const SmpVoice *v) {
+  const SmpStartHead *h = e->lt[v->ltd];
+  return h && h->s == v->smp && h->src == v->src && h->at == v->rls && h->end == v->re ? h : NULL;
+}
 
 static void note_on(SmpEngine *e, const Snap *P, int key, int vel) {
   SmpSample *s = e->cur; SmpEntry *src, *rev; SmpVoice *v = NULL; SmpKl *k; int self;
@@ -321,6 +341,11 @@ static void note_on(SmpEngine *e, const Snap *P, int key, int vel) {
   v->whole = smp_entry_whole(src);
   v->path_len = re - rs;
   v->sh = NULL; v->hp = v->head + 2 * rs; v->v0 = 0;
+  v->lt = NULL;
+  if (k && loop == 1) {                                  /* kl_pick saw it ready for this loop */
+    const SmpStartHead *lt = k->lt;
+    if (lt && lt->at == rls && lt->end == re && lt->n > 0) v->lt = lt;
+  }
   if (v->whole) v->v0 = SMP_NOFILL;
   else {
     SmpStartHead *sh = k ? k->sh : e->sh[rev ? 1 : 0];
@@ -331,6 +356,24 @@ static void note_on(SmpEngine *e, const Snap *P, int key, int vel) {
   v->src_semis = k ? k->semis : 0;
   v->kl = k || self;
   v->key = key; v->pos = 0; v->fading = 0; v->underrun = 0; v->ug = 1;
+  /* declick: a first frame that isn't near silence fades in (one not read yet counts as not) */
+  v->dc = smp_declick_on(); v->dce = 0; v->din = 1; v->ldip = 0; v->ltw = 0; v->ltd = rev ? 1 : 0;
+  if (v->dc) {
+    const float *f0 = v->whole || v->v0 > 0 ? v->hp : NULL;
+    if (!f0 || fabsf(f0[0]) > SMP_DECLICK_FLOOR || fabsf(f0[1]) > SMP_DECLICK_FLOOR) v->din = 0;
+    if (loop == 1 && !k) {                               /* the loop's end against its start (the worker looks) */
+      const SmpStartHead *h; v->smp = s; h = lt_for(e, v);
+      if (!h) {
+        InterlockedExchange(&e->want_lt[v->ltd], 1);
+        SetEvent(e->work);
+        if (e->offline) { smp_worker_wait_idle(e); h = lt_for(e, v); }
+      }
+      if (h) lt_take(v, h); else v->ltw = 1;              /* taken up before the first wrap, when it's ready */
+    } else if (loop == 1 && k) {                         /* a copy's loop with no room to crossfade: dip */
+      const SmpStartHead *lt = k->lt;
+      if (lt && lt->at == rls && lt->end == re && lt->n == 0) v->ldip = lt->dip;
+    }
+  }
   vdb = -P->p[SMP_P_VELOCITY_SENS] / 100.0 * 40.0 * (127 - (vel > 127 ? 127 : vel)) / 126.0;
   if (vdb < P->p[SMP_P_MIN_VOLUME]) vdb = P->p[SMP_P_MIN_VOLUME];
   v->vgain = db2a(vdb);
@@ -379,6 +422,11 @@ static double voice_semis(const SmpEngine *e, const SmpVoice *v, const Snap *P) 
 static __inline int fetch(const SmpVoice *v, int64_t idx, int64_t avail, float *L, float *R) {
   const float *f;
   if (idx < 0 || (!v->loop && idx >= v->path_len)) { *L = *R = 0; return 0; }
+  if (v->lt) {                                           /* the loop's last frames: its crossfaded tail */
+    int64_t first = v->re - v->rs, at = idx < first ? v->rs + idx : v->rls + (idx - first) % (v->re - v->rls);
+    int64_t z = at - (v->re - v->lt->n);
+    if (z >= 0) { f = v->lt->lr + 2 * z; *L = f[0]; *R = f[1]; return 1; }
+  }
   if (v->whole) {
     int64_t at, run; int dir;
     if (!smp_path_run(v->rs, v->re, v->rls, v->loop, idx, &at, &dir, &run)) { *L = *R = 0; return 0; }
@@ -391,19 +439,32 @@ static __inline int fetch(const SmpVoice *v, int64_t idx, int64_t avail, float *
 }
 
 static void render_voice(SmpEngine *e, SmpVoice *v, const Snap *P, float *l, float *r, int a, int b,
-                         double gl, double gr) {
+                         double vol, int keypan) {
+  double pan = P->p[SMP_P_PAN] / 100.0, th, gl, gr;
   double base = pow(2.0, voice_semis(e, v, P) * LOG2_12) * smp_entry_rate(v->src) / e->rate *
                 (v->kl ? 1.0 : P->p[SMP_P_SPEED] / 100.0);    /* a keep-length copy has speed in it already */
   double ratio = v->gl_left > 0 ? base * pow(2.0, v->gl * LOG2_12) : base,
          gmul = v->gl_left > 0 ? pow(2.0, v->gl_step * LOG2_12) : 1;   /* a glide: the ratio's change per sample */
   double sus = db2a(P->p[SMP_P_SUSTAIN]), la = SMP_UFADE * ratio;   /* la: path frames SMP_UFADE samples ahead */
+  double dcn = SMP_DECLICK * e->rate;                    /* a declick fade, in output samples */
   int64_t avail = 0;
   int i;
+  /* pan by key: a pitched sample (its root not the default) in a mode that follows the key */
+  if (keypan && v->smp && v->smp->root_from != 2 && (int)floor(P->p[SMP_P_MODE] + 0.5) != 0) pan += smp_key_pan(v->key);
+  th = ((pan < -1 ? -1 : pan > 1 ? 1 : pan) + 1) * 0.78539816339744831;   /* equal power, unity at center */
+  gl = cos(th) * 1.4142135623730951 * vol; gr = sin(th) * 1.4142135623730951 * vol;
   if (!v->whole) {
     LONG64 f = v->filled;
     if (SMP_TAGOF(f) == (v->gen & 0xFFFFFF)) avail = SMP_VALOF(f);
   }
   if (v->stage == 2) v->env = sus;
+  if (v->ltw) {                                          /* declick's loop fix came after the note-on: take it up */
+    const SmpStartHead *h = lt_for(e, v);                /* unless the note is already in the part it changes */
+    int64_t at, run; int dir;
+    if (h && smp_path_run(v->rs, v->re, v->rls, 1, (int64_t)v->pos, &at, &dir, &run) &&
+        (double)run > (double)(h->n + 4) + 2 * dcn * ratio + (b - a) * ratio)
+      lt_take(v, h);
+  }
   for (i = a; i < b; i++) {
     int64_t i0 = (int64_t)floor(v->pos);
     float x0l, x0r, x1l, x1r, x2l, x2r, x3l, x3r;
@@ -424,9 +485,30 @@ static void render_voice(SmpEngine *e, SmpVoice *v, const Snap *P, float *l, flo
       float yl = ((c3l * tf + c2l) * tf + c1l) * tf + x1l, yr = ((c3r * tf + c2r) * tf + c1r) * tf + x1r;
       g = v->env * v->vgain * v->ug;
       if (v->fading) g *= v->fade;
+      if (v->din < 1) g *= v->din;
+      if (v->dc && !v->loop) {                           /* declick: the last 2 ms of a note that ends on a loud frame */
+        double left = ((double)v->path_len - v->pos) / ratio;
+        if (left < dcn) {
+          if (!v->dce) {
+            float el, er; int got = fetch(v, v->path_len - 1, avail, &el, &er);
+            v->dce = got <= 0 || fabsf(el) > SMP_DECLICK_FLOOR || fabsf(er) > SMP_DECLICK_FLOOR ? 1 : 2;
+          }
+          if (v->dce == 1) g *= left > 0 ? left / dcn : 0;
+        }
+      }
+      if (v->ldip) {                                     /* declick: down to silence at each wrap and back up */
+        double first = (double)(v->path_len), L = (double)(v->re - v->rls), to, since = 1e300, m;
+        if (L > 4 * dcn * ratio) {
+          if (v->pos < first) to = first - v->pos;
+          else { double w = fmod(v->pos - first, L); to = L - w; since = w; }
+          m = (to < since ? to : since) / ratio;
+          if (m < dcn) g *= m / dcn;
+        }
+      }
       l[i] += (float)(yl * g * gl); r[i] += (float)(yr * g * gr);
     }
     v->pos += ratio;
+    if (v->din < 1 && (v->din += 1.0 / dcn) > 1) v->din = 1;
     if (v->gl_left > 0) {
       if (--v->gl_left == 0) { v->gl = 0; ratio = base; }
       else { v->gl += v->gl_step; ratio *= gmul; }
@@ -443,18 +525,26 @@ static void render_voice(SmpEngine *e, SmpVoice *v, const Snap *P, float *l, flo
 
 static void render(SmpEngine *e, const Snap *P, float *l, float *r, int a, int b) {
   double vol = P->p[SMP_P_VOLUME] <= -60 ? 0 : db2a(P->p[SMP_P_VOLUME]);
-  double th = (P->p[SMP_P_PAN] / 100.0 + 1) * 0.78539816339744831;   /* equal power, unity at center */
-  double gl = cos(th) * 1.4142135623730951 * vol, gr = sin(th) * 1.4142135623730951 * vol;
-  int i;
+  int i, kp = smp_key_pan_on();
   if (b <= a) return;
-  for (i = 0; i < SMP_MAXV; i++) if (e->v[i].live) render_voice(e, &e->v[i], P, l, r, a, b, gl, gr);
+  for (i = 0; i < SMP_MAXV; i++) if (e->v[i].live) render_voice(e, &e->v[i], P, l, r, a, b, vol, kp);
 }
 
 SMP_API void smp_engine_process(SmpEngine *e, float *l, float *r, int n) {
+  if (n > 0) { memset(l, 0, sizeof(float) * (size_t)n); memset(r, 0, sizeof(float) * (size_t)n); }
+  smp_engine_process_mix(e, l, r, n);
+}
+
+/* adds the block into l and r. An engine with no voice sounding, no event queued and no new sample only counts the
+   block (its retirements go on), so many silent engines cost next to nothing (multi.c) */
+void smp_engine_process_mix(SmpEngine *e, float *l, float *r, int n) {
   Snap P; int i, j, pos = 0;
   SmpSample *s = e->sample;
   if (n <= 0) { e->nev = 0; return; }
-  memset(l, 0, sizeof(float) * (size_t)n); memset(r, 0, sizeof(float) * (size_t)n);
+  if (!e->nev && s == e->cur) {
+    for (i = 0; i < SMP_MAXV; i++) if (e->v[i].live || e->v[i].underrun) break;
+    if (i == SMP_MAXV) { InterlockedIncrement64(&e->epoch); return; }
+  }
   if (s != e->cur) {                                     /* a new sample: fade out the old one's voices */
     for (i = 0; i < SMP_MAXV; i++) if (e->v[i].live && e->v[i].smp != s) fade_out(e, &e->v[i]);
     e->cur = s;

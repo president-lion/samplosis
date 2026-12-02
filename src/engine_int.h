@@ -13,6 +13,8 @@
 #define SMP_MAXEV 1024
 #define SMP_NOFILL INT64_MAX             /* v0 of a voice that needs no ring (whole entry) */
 #define SMP_UFADE 64                     /* samples of fade out and in around a ring underrun */
+#define SMP_DECLICK 0.002                /* seconds of a declick fade (Settings: declick) */
+#define SMP_DECLICK_FLOOR 0.001f         /* -60 dB: a first or last frame this quiet needs no fade */
 
 /* a counter packed with a voice generation: (gen & 0xFFFFFF) << 40 | frames */
 #define SMP_TAG(g) (((LONG64)((g) & 0xFFFFFF)) << 40)
@@ -20,8 +22,15 @@
 #define SMP_VALOF(x) ((x) & ((1LL << 40) - 1))
 
 /* a pre-read copy of the first frames of the region from the current start point (start past the entry's head),
-   made by the worker thread and published by atomic pointer */
-typedef struct SmpStartHead { SmpSample *s; SmpEntry *src; int64_t at, n; float *lr; } SmpStartHead;
+   made by the worker thread and published by atomic pointer. The same struct holds a keep-length copy's loop tail
+   (SmpKl.lt): its loop's last n frames, crossfaded into the n frames before the loop start (at: the loop start, end:
+   the loop's end), so the loop meets itself; n 0 when the loop is too short to crossfade */
+typedef struct SmpStartHead { SmpSample *s; SmpEntry *src; int64_t at, n, end; float *lr; int dip; } SmpStartHead;
+/* The same struct, for declick (the source's forward loop, e->lt): n frames of crossfaded tail when the loop's end
+   doesn't meet its start and there is room before the loop start; else n 0 and dip 1 when it doesn't meet (no room:
+   the note fades out and back in around each wrap), dip 0 when it does (nothing to do). A keep-length copy's tail
+   (SmpKl.lt) has dip 1 when there's no room to crossfade: used only with declick on. */
+#define SMP_LOOP_XFADE 0.085                    /* seconds of a loop tail's crossfade, at most */
 #define SMP_MAXSHRET 64
 
 /* A keep-length copy, published in the engine's table by atomic pointer (slot = shift + 127). It is identified by
@@ -38,6 +47,10 @@ typedef struct SmpKl {
   int semis, rev;                         /* rev: rendered from the reversed copy */
   SmpStartHead *volatile sh;             /* written by the worker, read by the audio thread */
   volatile LONG want_sh;                 /* the audio thread asks the worker for a start head */
+  /* A forward loop played from a copy: the pitch moved but the loop points didn't, so the loop no longer meets
+     itself and would pop at every wrap. Its tail (built by the worker for the loop as it is) crossfades the end. */
+  SmpStartHead *volatile lt;
+  volatile LONG want_lt;
 } SmpKl;
 typedef struct { SmpKl *k; LONG64 a0, s0, w0; int phase; } SmpKlRet;
 #define SMP_RQ 16
@@ -60,12 +73,16 @@ typedef struct SmpVoice {
   const float *head; uint64_t head_frames;
   const float *hp;                       /* path frames below v0 come from here: the head or a start head */
   const SmpStartHead *volatile sh;       /* the start head in use, if any (its retirement check reads this) */
+  const SmpStartHead *volatile lt;       /* a loop tail in use (forward loop), or NULL */
+  int ldip, ltw, ltd;                    /* declick: dip around each wrap; waiting for e->lt[ltd] */
   double src_semis;                      /* semitones already in src (0 when resampling) */
   int kl;                                /* src is a keep-length copy (or the source standing in for shift 0):
                                             speed is already in it, so it doesn't scale the rate */
   double pos, vgain, env, k, att_inc, fade, fade_step;
   double ug;                             /* underrun gain: fades out before the ring runs dry, back in after */
   double gl, gl_step; int64_t gl_left;   /* glide: semitones still to go (to 0), per sample, samples left */
+  int dc, dce;                           /* declick on for this note; its end: 0 not looked at yet, 1 fades, 2 clean */
+  double din;                            /* declick fade in: 0 to 1 (1 when the first frame was near silence) */
   int64_t left, path_len;
   uint64_t order;
 
@@ -102,6 +119,8 @@ struct SmpEngine {
   HANDLE work, widle, worker;           /* low-priority worker: reversed copies and start heads */
   volatile LONG64 wpass;                 /* passes the worker has finished */
   SmpStartHead *volatile sh[2];          /* forward, reversed */
+  SmpStartHead *volatile lt[2];          /* declick's loop fix for the source, forward and reversed */
+  volatile LONG want_lt[2];              /* the audio thread asks the worker for it */
   struct { SmpStartHead *h; LONG64 a0; } shret[SMP_MAXSHRET]; int nshret;   /* worker only */
   int offline;                           /* set only inside smp_engine_render_test: note-ons may wait for the streamer */
   CRITICAL_SECTION rev_cs;               /* main and streamer, around smp_sample_reversed */
@@ -123,6 +142,7 @@ struct SmpEngine {
 };
 
 double smp_eng_param(const SmpEngine *e, int id);
+void smp_engine_process_mix(SmpEngine *e, float *l, float *r, int n);   /* audio thread: adds the block into l, r */
 int smp_stream_start(SmpEngine *e);
 void smp_stream_stop(SmpEngine *e);
 void smp_stream_wait_idle(SmpEngine *e);  /* offline helper: returns after a full streamer pass has run */

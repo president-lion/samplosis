@@ -531,6 +531,7 @@ def compressed_tail(data):
     return 1
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the last-resort guard is Windows' structured exceptions")
 def test_gig_crash_flag_parse(lib, tmp_path):
     """A crash caught by the last-resort guard (made on purpose inside the parse) refuses that file and every later
     one in the process, with the plain reason."""
@@ -541,6 +542,7 @@ def test_gig_crash_flag_parse(lib, tmp_path):
     assert got["guards"] == 1
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the last-resort guard is Windows' structured exceptions")
 def test_gig_crash_flag_decode(lib, tmp_path):
     """The same for a crash while the loader opens libgig to decode a compressed wave: the font says the reason as
     its problem, and the next open is refused."""

@@ -128,7 +128,205 @@ static void add_mods(double *sum, const SmpSfMod *list, int n, const ModCtx *m, 
   }
 }
 
+static double xf_in(int x, int lo, int hi);
+static double xf_out(int x, int lo, int hi);
+
 /* the modulators of both lists, then what the generators work out to */
+/* A biquad of the second filter's kinds (SMP_FIL_*) at hz with q_db of resonance, from RBJ's cookbook as the
+   first filter's: SFZ's reading, so the passband stays at unity and the peak is q_db above it. */
+static void x_filter(int kind, double hz, double q_db, double rate, double *c) {
+  double w, cs, alpha, a0, peak, q;
+  hz = clampd(hz, 5, 0.45 * rate);
+  w = 2 * PI * hz / rate;
+  if (kind == SMP_FIL_LP1 || kind == SMP_FIL_HP1) {
+    double k = tan(w / 2), n = 1 / (1 + k);
+    if (kind == SMP_FIL_LP1) { c[0] = k * n; c[1] = k * n; } else { c[0] = n; c[1] = -n; }
+    c[2] = 0; c[3] = (k - 1) * n; c[4] = 0;
+    return;
+  }
+  peak = pow(10.0, clampd(q_db, 0, 96) / 20.0);
+  q = sqrt((peak * peak + peak * sqrt(peak * peak - 1)) / 2);
+  cs = cos(w); alpha = sin(w) / (2 * q); a0 = 1 + alpha;
+  switch (kind) {
+    case SMP_FIL_HP: c[0] = (1 + cs) / 2 / a0; c[1] = -(1 + cs) / a0; c[2] = c[0]; break;
+    case SMP_FIL_BP: c[0] = alpha / a0; c[1] = 0; c[2] = -alpha / a0; break;
+    case SMP_FIL_BR: c[0] = 1 / a0; c[1] = -2 * cs / a0; c[2] = c[0]; break;
+    default: c[0] = (1 - cs) / 2 / a0; c[1] = (1 - cs) / a0; c[2] = c[0]; break;
+  }
+  c[3] = -2 * cs / a0; c[4] = (1 - alpha) / a0;
+}
+
+/* An EQ band: RBJ's peaking EQ, gain dB at hz over bw octaves (0 dB is a straight wire) */
+static void x_peak(double hz, double bw, double gain, double rate, double *c) {
+  double A, w, sn, cs, alpha, a0;
+  if (gain == 0) { c[0] = 1; c[1] = c[2] = c[3] = c[4] = 0; return; }
+  hz = clampd(hz, 5, 0.45 * rate); bw = clampd(bw, 0.001, 4); gain = clampd(gain, -96, 24);
+  A = pow(10.0, gain / 40); w = 2 * PI * hz / rate; sn = sin(w); cs = cos(w);
+  alpha = sn * sinh(log(2.0) / 2 * bw * w / sn);
+  a0 = 1 + alpha / A;
+  c[0] = (1 + alpha * A) / a0; c[1] = -2 * cs / a0; c[2] = (1 - alpha * A) / a0;
+  c[3] = -2 * cs / a0; c[4] = (1 - alpha / A) / a0;
+}
+
+/* the second filter's and the EQ's targets at the controllers' values now (see SmpSfxDsp) */
+static void x_targets(SmpSfVoice *v, const SmpSfChan *c) {
+  const SmpSfxDsp *x = v->reg->cond.xdsp;
+  double val[SMP_XM_EQGAIN + 3], vel = v->vel / 127.0;
+  int i, b, n = 0;
+  memset(val, 0, sizeof val);
+  val[SMP_XM_RESO2] = x->resonance2;
+  for (b = 0; b < 3; b++) {
+    val[SMP_XM_EQFREQ + b] = x->eq[b].freq + x->eq[b].vel2freq * vel;
+    val[SMP_XM_EQBW + b] = x->eq[b].bw;
+    val[SMP_XM_EQGAIN + b] = x->eq[b].gain + x->eq[b].vel2gain * vel;
+  }
+  for (i = 0; i < x->nmod; i++) {
+    int cv = c->cc[x->mod[i].cc & 127];
+    double f = x->mod[i].curve >= 0 ? x->curves[x->mod[i].curve][cv] : cv / 127.0;
+    val[x->mod[i].target] += x->mod[i].amount * f;
+  }
+  if (x->fil2_on) {
+    double cents = val[SMP_XM_CUTOFF2] + x->fil2_keytrack * (v->pkey - x->fil2_keycenter) + x->fil2_veltrack * vel;
+    v->x2cents = cents; v->x2reso = val[SMP_XM_RESO2];
+    x_filter(x->fil2_type, x->cutoff2 * pow(2.0, cents / 1200.0), val[SMP_XM_RESO2], v->rate, v->xt[n++]);
+  }
+  for (b = 0; b < 3; b++)
+    if (x->eq_on[b]) x_peak(val[SMP_XM_EQFREQ + b], val[SMP_XM_EQBW + b], val[SMP_XM_EQGAIN + b], v->rate, v->xt[n++]);
+  v->xn = n;
+}
+
+/* ---- SFZ's flex envelopes (SmpSfFlexEg) ---- */
+
+/* a segment's shape at x (0..1) through its curve: SFZ's 4 (x^2) and 5 (sqrt x); anything else is a straight line */
+static double fx_shape(int curve, double x) { return curve == 4 ? x * x : curve == 5 ? sqrt(x) : x; }
+
+/* an LFO's wave at phase x (0..1), SFZ's lfoN_wave numbers */
+static double lfo_wave(int w, double x) {
+  switch (w) {
+    case 0: return x < 0.25 ? 4 * x : x < 0.75 ? 2 - 4 * x : 4 * x - 4;   /* triangle, from 0 rising */
+    case 2: return x < 0.75 ? 1 : -1;
+    case 3: return x < 0.5 ? 1 : -1;
+    case 4: return x < 0.25 ? 1 : -1;
+    case 5: return x < 0.125 ? 1 : -1;
+    case 6: return 2 * x - 1;
+    case 7: return 1 - 2 * x;
+    default: return sin(2 * PI * x);
+  }
+}
+
+/* an LFO (kind 1) n samples on: t its phase, from the samples since note-on, len[0] its delay and len[1] its fade
+   (samples), len[2] its rate now (Hz, fx_depths) */
+static void flfo_step(SmpSfVoice *v, int k, double n) {
+  const SmpSfFlexEg *g = &v->reg->cond.flex[k];
+  double f = v->fx[k].len[2], amt;
+  if (g->fsrc >= 0 && g->fsrc < v->nfx) f += g->famount * v->fx[g->fsrc].val;
+  v->fx[k].from += n;
+  if (v->fx[k].from <= v->fx[k].len[0]) { v->fx[k].val = 0; return; }
+  if (f > 0) v->fx[k].t += f * n / v->rate;
+  v->fx[k].t -= floor(v->fx[k].t);
+  amt = v->fx[k].len[1] > 0 ? (v->fx[k].from - v->fx[k].len[0]) / v->fx[k].len[1] : 1;
+  v->fx[k].val = lfo_wave(g->wave, v->fx[k].t) * (amt < 1 ? amt : 1);
+}
+
+/* each envelope n samples on: along its segment toward point pt, from point to point; at the sustain point it holds
+   until the release (smp_sfv_off moves it past), and past the last point it stays at the last level */
+static void fx_step(SmpSfVoice *v, double n) {
+  int k;
+  for (k = 0; k < v->nfx; k++) {
+    const SmpSfFlexEg *g = &v->reg->cond.flex[k];
+    double m = n;
+    if (g->kind) { if (g->kind == 1) flfo_step(v, k, n); continue; }   /* an LFO; a controller (kind 2) is set by fx_depths */
+    while (m > 0 && v->fx[k].pt < g->npts && !v->fx[k].held) {
+      int pt = v->fx[k].pt;
+      double len = v->fx[k].len[pt], to = g->level[pt];
+      if (v->lmod && g->dsmod && pt == g->sustain) to = v->lmod[(g->dsmod - 1) * SF_MP_N + SF_MP_SUSTAIN];
+      if (len > 0 && v->fx[k].t + m < len) {
+        v->fx[k].t += m; m = 0;
+        v->fx[k].val = v->fx[k].from + (to - v->fx[k].from) * fx_shape(g->curve[pt], v->fx[k].t / len);
+        break;
+      }
+      m -= len > v->fx[k].t ? len - v->fx[k].t : 0;
+      v->fx[k].val = v->fx[k].from = to; v->fx[k].t = 0;
+      if (pt == g->sustain && !v->released) v->fx[k].held = 1;   /* at the sustain point: wait for the release */
+      else v->fx[k].pt = pt + 1;
+    }
+  }
+}
+
+/* the depths at the controllers' values now (at every derive) */
+static void fx_depths(SmpSfVoice *v, const SmpSfChan *c) {
+  int k, j;
+  for (k = 0; k < v->nfx; k++) {
+    const SmpSfFlexEg *g = &v->reg->cond.flex[k];
+    for (j = 0; j < 4; j++) v->fx[k].depth[j] = g->depth[j];
+    v->fx[k].depth2 = g->depth2;
+    for (j = 0; j < g->ndm; j++) {          /* CC140 is ARIA's key delta (semitones from the last note), 141 its size */
+      int n = g->dm[j].cc;
+      double x = n < 128 ? c->cc[n] / 127.0 : n == 140 ? v->keydelta : abs(v->keydelta);
+      v->fx[k].depth[g->dm[j].target & 3] += g->dm[j].amount * x;
+    }
+    if (g->kind == 1) {                 /* an LFO's rate, live */
+      double f = g->freq;
+      for (j = 0; j < g->nlm; j++) if (g->lm[j].what == SMP_LFO_FREQ) f += g->lm[j].amount * c->cc[g->lm[j].cc & 127] / 127.0;
+      if (v->lmod && g->dsmod) f = v->lmod[(g->dsmod - 1) * SF_MP_N + SF_MP_FREQ];
+      v->fx[k].len[2] = f;
+    }
+    if (g->kind == 2) v->fx[k].val = c->cc[g->cc & 127] / 127.0;   /* a controller as the source */
+    if (v->lmod && g->dsmod) {          /* a Decent Sampler modulator: on or off, and its amount, live */
+      double s = v->lmod[(g->dsmod - 1) * SF_MP_N + SF_MP_ENABLED];
+      for (j = 0; j < 4; j++) v->fx[k].depth[j] *= s;
+      v->fx[k].depth2 *= s;
+    }
+  }
+}
+
+/* at note-on: every envelope at its start (point 0, from 0), each point's length from its time and the controllers on
+   it as they are now */
+static void fx_start(SmpSfVoice *v, const SmpSfChan *c) {
+  int k, j;
+  v->nfx = v->reg->cond.flex ? v->reg->cond.nflex : 0;
+  if (v->nfx > SMP_FLEX_MAX) v->nfx = SMP_FLEX_MAX;
+  for (k = 0; k < v->nfx; k++) {
+    const SmpSfFlexEg *g = &v->reg->cond.flex[k];
+    if (g->kind == 2) { v->fx[k].val = 0; continue; }   /* a controller: its value at every update */
+    if (g->kind == 1) {                 /* an LFO: its delay, fade and phase at note-on */
+      double dl = g->delay, fd = g->fade, ph = g->phase;
+      for (j = 0; j < g->nlm; j++) {
+        double a = g->lm[j].amount * c->cc[g->lm[j].cc & 127] / 127.0;
+        if (g->lm[j].what == SMP_LFO_DELAY) dl += a; else if (g->lm[j].what == SMP_LFO_FADE) fd += a;
+        else if (g->lm[j].what == SMP_LFO_PHASE) ph += a;
+      }
+      v->fx[k].len[0] = dl > 0 ? dl * v->rate : 0; v->fx[k].len[1] = fd > 0 ? fd * v->rate : 0;
+      v->fx[k].t = ph - floor(ph); v->fx[k].from = 0; v->fx[k].val = 0; v->fx[k].len[2] = g->freq;
+      continue;
+    }
+    for (j = 0; j < g->npts && j < SMP_FLEX_PTS; j++) v->fx[k].len[j] = g->time[j];
+    for (j = 0; j < g->ntm; j++)
+      if (g->tm[j].pt < SMP_FLEX_PTS) v->fx[k].len[g->tm[j].pt] += g->tm[j].amount * c->cc[g->tm[j].cc & 127] / 127.0;
+    if (v->lmod && g->dsmod && g->npts >= 4) {   /* Decent Sampler's envelope (sfds.c): attack, decay, release */
+      const float *m = v->lmod + (g->dsmod - 1) * SF_MP_N;
+      v->fx[k].len[1] = m[SF_MP_ATTACK]; v->fx[k].len[2] = m[SF_MP_DECAY]; v->fx[k].len[3] = m[SF_MP_RELEASE];
+    }
+    for (j = 0; j < SMP_FLEX_PTS; j++) v->fx[k].len[j] = v->fx[k].len[j] > 0 ? v->fx[k].len[j] * v->rate : 0;
+  }
+}
+
+/* their sum on pitch (cents), cutoff (cents), volume (dB) and amplitude (a factor) */
+static void fx_sum(const SmpSfVoice *v, double *pitch, double *cutoff, double *cutoff2, double *gain) {
+  int k;
+  double db = 0, amp = 1;
+  *pitch = *cutoff = *cutoff2 = 0;
+  for (k = 0; k < v->nfx; k++) {
+    double x = v->fx[k].val;
+    *pitch += x * v->fx[k].depth[SMP_FX_PITCH];
+    *cutoff += x * v->fx[k].depth[SMP_FX_CUTOFF];
+    *cutoff2 += x * v->fx[k].depth2;
+    db += x * v->fx[k].depth[SMP_FX_VOLUME];
+    amp *= 1 + x * v->fx[k].depth[SMP_FX_AMPLITUDE] / 100;
+  }
+  *gain = (amp > 0 ? amp : 0) * (db != 0 ? pow(10.0, clampd(db, -144, 24) / 20) : 1);
+}
+
 static void derive(SmpSfVoice *v, const SmpSfChan *c) {
   const SmpSfRegion *r = v->reg;
   ModCtx m;
@@ -148,11 +346,26 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
               g[G_PITCH] + v->chan_tune + 100.0 * v->transpose + v->rnd_cents + (v->lcents ? *v->lcents : 0);
   v->ratio_k = v->srate / rate;
 
-  /* gain: initialAttenuation times the EMU factor, plus the modulators' attenuation (velocity, CC7, CC11) */
-  v->atten_gain = pow(10.0, -clampd(ATTEN_FACTOR * r->gen[G_ATTEN] + v->mod[G_ATTEN], 0, 1440) / 200.0) * v->cond_gain;
+  /* gain: initialAttenuation times the EMU factor, plus the modulators' attenuation (velocity, CC7, CC11). SF2
+     stops at 0 (no boost); SFZ's gain_ccN may raise a voice above unity (gain_cc11=12 is +12 dB at CC11 127, as
+     sfizz plays it), up to 24 dB */
+  v->atten_gain = pow(10.0, -clampd(ATTEN_FACTOR * r->gen[G_ATTEN] + v->mod[G_ATTEN],
+                                    v->font && v->font->is_sfz ? -240 : 0, 1440) / 200.0) * v->cond_gain;
+  if (r->cond.xfcc_n) {                       /* SFZ's controller crossfades, at the controllers' values now */
+    double x = 1; int i2;
+    for (i2 = 0; i2 < r->cond.xfcc_n && i2 < 4; i2++) {
+      int val = c->cc[r->cond.xfcc[i2].cc & 127];
+      x *= r->cond.xfcc[i2].out ? xf_out(val, r->cond.xfcc[i2].lo, r->cond.xfcc[i2].hi)
+                                : xf_in(val, r->cond.xfcc[i2].lo, r->cond.xfcc[i2].hi);
+    }
+    v->atten_gain *= r->cond.xf_cccurve == 1 ? x : sqrt(x);
+  }
   if (v->lgain) v->atten_gain *= *v->lgain > 0 ? *v->lgain : 0;    /* a Decent Sampler knob's layer gain */
   {
-    double th = (clampd(g[G_PAN], -500, 500) + 500) / 1000.0 * (PI / 2);   /* constant power, -3 dB each at 0 */
+    double pan = g[G_PAN], th;
+    if (c->keypan && r->gen[G_SCALE] != 0) pan += 500 * smp_key_pan(v->key);   /* by key: not a region that
+                                                                             doesn't follow the key (a drum) */
+    th = (clampd(pan, -500, 500) + 500) / 1000.0 * (PI / 2);   /* constant power, -3 dB each at 0 */
     v->pan_l = cos(th); v->pan_r = sin(th);
     if (v->pan_r < 1e-12) v->pan_r = 0;
     if (v->pan_l < 1e-12) v->pan_l = 0;
@@ -167,6 +380,8 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
      the DC is -5 dB and the peak +5 dB. (FluidSynth reads it differently, Q cB less 3.01 dB as a linear Q with
      1/sqrt(Q) gain: 7.2 dB of resonance at Q 100 and +1.5 dB at Q 0. The spec's text is clear, so it is followed.) */
   q_db = clampd(g[G_Q], 0, 960) / 10.0;
+  if (v->lx && !isnan(v->lx[1])) q_db = clampd(v->lx[1], 0, 96);   /* a Decent Sampler group filter's, live */
+  v->q_db1 = q_db;
   peak = pow(10.0, q_db / 20.0);
   v->q_lin = sqrt((peak * peak + peak * sqrt(peak * peak - 1)) / 2);
   v->q_gain = r->cond.fil_unity ? 1.0 : 1.0 / sqrt(peak);   /* SFZ: the passband stays at unity, the peak at +Q */
@@ -187,12 +402,25 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
   v->v_decay = tc_samples(g[G_DECAY_VOLENV] + k * g[G_KEY_VOLENV_DECAY], -12000, 8000, rate);
   v->v_sus_db = -clampd(g[G_SUSTAIN_VOLENV], 0, 1440) / 10.0;
   v->v_release = tc_samples(g[G_RELEASE_VOLENV], -7200, 8000, rate);
+  if (v->lx) {                    /* a Decent Sampler knob on the group's envelope, live */
+    if (!isnan(v->lx[4])) v->v_attack = clampd(v->lx[4], 0.0001, 100) * rate;
+    if (!isnan(v->lx[5])) v->v_decay = clampd(v->lx[5], 0.0001, 100) * rate;
+    if (!isnan(v->lx[6])) v->v_sus_db = v->lx[6] > 1e-7 ? (v->lx[6] < 1 ? 20 * log10(v->lx[6]) : 0) : -144;
+    if (!isnan(v->lx[7])) v->v_release = clampd(v->lx[7], 0.0156, 100) * rate;
+  }
   v->m_delay = tc_samples(g[G_DELAY_MODENV], -12000, 5000, rate);
   v->m_attack = tc_samples(g[G_ATTACK_MODENV], -12000, 8000, rate);
   v->m_hold = tc_samples(g[G_HOLD_MODENV] + k * g[G_KEY_MODENV_HOLD], -12000, 5000, rate);
   v->m_decay = tc_samples(g[G_DECAY_MODENV] + k * g[G_KEY_MODENV_DECAY], -12000, 8000, rate);
   v->m_sus = 1 - clampd(g[G_SUSTAIN_MODENV], 0, 1000) / 1000.0;
   v->m_release = tc_samples(g[G_RELEASE_MODENV], -12000, 8000, rate);
+  if (r->cond.xdsp) x_targets(v, c);
+  if (v->nfx) fx_depths(v, c);
+  v->x2live = 0;
+  if (r->cond.xdsp && r->cond.xdsp->fil2_on) {   /* the second filter follows a knob or an envelope, at every update */
+    if (v->lx) v->x2live = 1;
+    for (k = 0; k < v->nfx; k++) if (v->fx[k].depth2 != 0) v->x2live = 1;
+  }
 }
 
 /* ---- envelopes and LFOs, stepped n samples at a time ---- */
@@ -310,7 +538,7 @@ static double menv_out(const SmpSfEnv *e) { return e->stage == E_ATTACK ? curve(
 static void filter_target(const SmpSfVoice *v, double fc_cents, double *c) {
   double hz, w, cs, alpha, a0;
   int kind = v->reg->cond.fil_type;
-  if ((kind == SMP_FIL_LP || kind == SMP_FIL_LP1) && fc_cents >= 13500 && (kind == SMP_FIL_LP1 || v->g[G_Q] <= 0)) {
+  if ((kind == SMP_FIL_LP || kind == SMP_FIL_LP1) && fc_cents >= 13500 && (kind == SMP_FIL_LP1 || v->q_db1 <= 0)) {
     c[0] = 1; c[1] = c[2] = c[3] = c[4] = 0;
     return;
   }
@@ -352,12 +580,13 @@ static void filter_target(const SmpSfVoice *v, double fc_cents, double *c) {
 
 static void control(SmpSfVoice *v) {
   const double inv = 1.0 / SMP_SFV_CTL, *g = v->g;
-  double amp, cents, ratio, gain, c[5], me;
+  double amp, cents, ratio, gain, c[5], me, fx_cut = 0, fx_cut2 = 0;
   int wire;
   venv_step(v, SMP_SFV_CTL);
   menv_step(v, SMP_SFV_CTL);
   lfo_step(&v->modlfo, SMP_SFV_CTL);
   lfo_step(&v->viblfo, SMP_SFV_CTL);
+  if (v->nfx) fx_step(v, SMP_SFV_CTL);
   if (v->venv.stage == E_DONE) v->ending = 1;    /* this stretch fades to 0, then the voice ends */
 
   me = menv_out(&v->menv);
@@ -366,8 +595,20 @@ static void control(SmpSfVoice *v) {
   ratio = pow(2.0, cents / 1200.0) * v->ratio_k;
   amp = venv_amp(&v->venv);
   gain = amp * v->atten_gain * pow(10.0, v->modlfo.val * g[G_MODLFO_VOL] / 200.0);
+  if (v->nfx) {                   /* the flex envelopes on pitch, cutoff and level */
+    double fp, fc, fc2, fg;
+    fx_sum(v, &fp, &fc, &fc2, &fg);
+    ratio *= pow(2.0, fp / 1200.0); gain *= fg; fx_cut = fc; fx_cut2 = fc2;
+  }
+  if (v->lx) fx_cut += v->lx[0];  /* a Decent Sampler group filter's frequency, live */
+  if (v->x2live && v->xn > 0) {   /* the second filter's target, now */
+    const SmpSfxDsp *x = v->reg->cond.xdsp;
+    double q2 = v->lx && !isnan(v->lx[3]) ? v->lx[3] : v->x2reso;
+    x_filter(x->fil2_type, x->cutoff2 * pow(2.0, (v->x2cents + fx_cut2 + (v->lx ? v->lx[2] : 0)) / 1200.0), q2, v->rate,
+             v->xt[0]);
+  }
   v->level = amp * v->atten_gain;
-  filter_target(v, g[G_FC] + me * g[G_MODENV_FC] + v->modlfo.val * g[G_MODLFO_FC], c);
+  filter_target(v, g[G_FC] + me * g[G_MODENV_FC] + v->modlfo.val * g[G_MODLFO_FC] + fx_cut, c);
   wire = c[0] == 1 && c[1] == 0 && c[2] == 0 && c[3] == 0 && c[4] == 0;
   if (wire && fabs(v->b0 - 1) < 1e-9 && fabs(v->b1) < 1e-9 && fabs(v->b2) < 1e-9 && fabs(v->a1) < 1e-9 &&
       fabs(v->a2) < 1e-9) {       /* stepped back to a wire: snap to it exactly, so the filter can switch off */
@@ -379,6 +620,14 @@ static void control(SmpSfVoice *v) {
     v->ratio = ratio;
     v->b0 = c[0]; v->b1 = c[1]; v->b2 = c[2]; v->a1 = c[3]; v->a2 = c[4];
     v->gl = v->gr = v->grev = v->gcho = 0;
+    memcpy(v->xc, v->xt, sizeof v->xc);
+  }
+  {                               /* the second filter and EQ: steps toward their targets; no denormals in their state */
+    int k, j;
+    for (k = 0; k < v->xn; k++) {
+      for (j = 0; j < 5; j++) v->xdc[k][j] = (v->xt[k][j] - v->xc[k][j]) * inv;
+      for (j = 0; j < 4; j++) if (fabs(v->xs[k][j]) < 1e-20) v->xs[k][j] = 0;
+    }
   }
   v->d_ratio = (ratio - v->ratio) * inv;
   v->d_gl = (gain * v->pan_l - v->gl) * inv;
@@ -520,6 +769,7 @@ int smp_sfv_start(SmpSfVoice *v, SmpFont *f, const SmpSfRegion *r, int key, int 
   if (r->cond.end_frame) end = r->cond.end_frame;                /* SFZ's end, as a frame of the sample */
   lps = (int64_t)ls + gen[G_LOOPSTART] + 32768 * (int64_t)gen[G_LOOPSTARTCOARSE];
   lpe = (int64_t)le + gen[G_LOOPEND] + 32768 * (int64_t)gen[G_LOOPENDCOARSE];
+  if (r->cond.offset_random) start += (int64_t)(rnd01() * (r->cond.offset_random + 1.0));   /* SFZ's offset_random */
   if (start < 0) start = 0;
   if (start > (int64_t)frames - 1) start = (int64_t)frames - 1;
   if (end > (int64_t)frames) end = frames;
@@ -547,8 +797,14 @@ int smp_sfv_start(SmpSfVoice *v, SmpFont *f, const SmpSfRegion *r, int key, int 
     if (d->amp_random != 0) db += d->amp_random * rnd01();
     if (db != 0) v->cond_gain *= pow(10.0, db / 20);
     if (d->pitch_random > 0) v->rnd_cents = d->pitch_random * (2 * rnd01() - 1);
-    if (d->delay > 0 || d->delay_random > 0) v->wait = (int64_t)((d->delay + d->delay_random * rnd01()) * rate + 0.5);
+    {                                   /* delay_ccN: seconds at the controller's 127, at note-on */
+      double dl = d->delay; int j;
+      for (j = 0; j < d->ndelay_cc && j < 2; j++) dl += d->delay_cc[j].amount * c->cc[d->delay_cc[j].cc & 127] / 127.0;
+      if (dl < 0) dl = 0;
+      if (dl > 0 || d->delay_random > 0) v->wait = (int64_t)((dl + d->delay_random * rnd01()) * rate + 0.5);
+    }
   }
+  fx_start(v, c);
   derive(v, c);
   if (v->streaming && st) stream_start(v, st, slot, vw.stream);   /* after derive: its pitch gives the speed */
   v->venv.stage = E_DELAY; v->menv.stage = E_DELAY;
@@ -574,6 +830,14 @@ void smp_sfv_off(SmpSfVoice *v) {
   if (v->menv.stage != E_DONE) {
     if (v->menv.stage == E_DELAY) v->menv.val = 0;
     v->menv.stage = E_RELEASE;
+  }
+  {                                   /* the flex envelopes: on from their sustain point, from where they are */
+    int k;
+    for (k = 0; k < v->nfx; k++) {
+      int s = v->reg->cond.flex[k].sustain;
+      if (v->reg->cond.flex[k].kind != 0) continue;   /* an LFO (or a controller) runs on */
+      if (v->fx[k].held || v->fx[k].pt <= s) { v->fx[k].held = 0; v->fx[k].pt = s + 1; v->fx[k].from = v->fx[k].val; v->fx[k].t = 0; }
+    }
   }
   if (v->mode == 3 && v->looping) {          /* loop until release, then on to the end */
     v->looping = 0;
@@ -609,6 +873,14 @@ void smp_sfv_kill(SmpSfVoice *v, double fade_ms) {
 
 void smp_sfv_update(SmpSfVoice *v, const SmpSfChan *c) {
   if (!v->live || !c) return;
+  derive(v, c);
+}
+
+void smp_sfv_set_layer(SmpSfVoice *v, const float *lgain, const float *lcents, const float *lx, const float *lmod,
+                       const SmpSfChan *c) {
+  if (!v->live || !c) return;
+  v->lgain = lgain; v->lcents = lcents; v->lx = lx; v->lmod = lmod;
+  if (lmod && v->nfx) fx_start(v, c);   /* the modulators' times as the knobs have them */
   derive(v, c);
 }
 
@@ -685,6 +957,19 @@ static void read_avail(SmpSfVoice *v) {
   }
 }
 
+/* the second filter and EQ bands on one sample (after the first filter) */
+static __inline double x_run(SmpSfVoice *v, double y) {
+  int k;
+  for (k = 0; k < v->xn; k++) {
+    double *c = v->xc[k], *s = v->xs[k];
+    const double *d = v->xdc[k];
+    double o = c[0] * y + c[1] * s[0] + c[2] * s[1] - c[3] * s[2] - c[4] * s[3];
+    s[1] = s[0]; s[0] = y; s[3] = s[2]; s[2] = o; y = o;
+    c[0] += d[0]; c[1] += d[1]; c[2] += d[2]; c[3] += d[3]; c[4] += d[4];
+  }
+  return y;
+}
+
 /* m samples of the current stretch; 0 when the voice must end. FRAME(v, i) gives frame i. The int16 one is the
    stage 2 code exactly, so a sample held whole sounds bit for bit as it did. */
 #define RUN_BODY(FRAME)                                                                                          \
@@ -701,6 +986,7 @@ static void read_avail(SmpSfVoice *v) {
       y = o;                                                                                                     \
       v->b0 += v->d_b0; v->b1 += v->d_b1; v->b2 += v->d_b2; v->a1 += v->d_a1; v->a2 += v->d_a2;                  \
     }                                                                                                            \
+    if (v->xn) y = x_run(v, y);                                                                                  \
     l[i] += (float)(y * v->gl * f);                                                                              \
     r[i] += (float)(y * v->gr * f);                                                                              \
     if (rev) rev[i] += (float)(y * v->grev * f);                                                                 \
@@ -787,6 +1073,7 @@ static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho,
         y = o;
         v->b0 += v->d_b0; v->b1 += v->d_b1; v->b2 += v->d_b2; v->a1 += v->d_a1; v->a2 += v->d_a2;
       }
+      if (v->xn) y = x_run(v, y);
       y *= v->ug;
       l[i] += (float)(y * v->gl * f);
       r[i] += (float)(y * v->gr * f);

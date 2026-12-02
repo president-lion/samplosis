@@ -1,5 +1,6 @@
 """Keep length: a pitch-shifted copy per key (Signalsmith Stretch or Rubber Band R3), rendered in the background."""
 import ctypes
+import sys
 import math
 import time
 
@@ -7,7 +8,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from conftest import SmpSample, write_wav
+from conftest import BAD_DIR, SmpSample, write_wav
 from test_cache import point_cache
 from test_engine import (FP, KEEP_LENGTH, MODE, NOTE_HI, NOTE_LO, SPEED, detect, midi, play_live)
 
@@ -263,11 +264,11 @@ def test_bad_cache_dir_falls_back_engine(lib, tmp_path):
     setup(lib)
     point_cache(lib, tmp_path / "cache")
     s = load(lib, tmp_path, decaying(220, 2.0, tau=5.0), "tone A3.wav")
-    point_cache(lib, "Q:\\nope")
+    point_cache(lib, BAD_DIR)
     e = KL(lib, tmp_path, s, 57, 69)
     e.wait(5000)
     r, ready, total, why = e.status()
-    assert r == 0 and "Q:\\nope" in why, (r, ready, total, why)
+    assert r == 0 and BAD_DIR in why, (r, ready, total, why)
     y = e.render("on 69 127 0", 2.5)
     assert abs(detect(lib, y[int(0.05 * e.host_rate):int(0.5 * e.host_rate)], e.host_rate) - midi(440)) < 0.1
     assert abs(length_secs(y, e.host_rate) - 1.0) < 0.02    # resampled
@@ -382,11 +383,12 @@ def test_stretcher_exceptions_caught(lib, tmp_path, stretcher):
     lib.smp_debug_render_flags.argtypes = [ctypes.c_long]
     point_cache(lib, tmp_path / "cache", stretcher=1)
     s = load(lib, tmp_path, pluck(196, 0.1), "short G3.wav")
-    lib.smp_debug_render_flags(2)                       # past the 4-octave limit: Rubber Band itself throws at -127
-    try:
-        assert lib.smp_render_shift(s, 0, -127, 1.0) == 1
-    finally:
-        lib.smp_debug_render_flags(0)
+    if sys.platform == "win32":                         # the Mac grants the huge buffers: no throw, just a very long render
+        lib.smp_debug_render_flags(2)                   # past the 4-octave limit: Rubber Band itself throws at -127
+        try:
+            assert lib.smp_render_shift(s, 0, -127, 1.0) == 1
+        finally:
+            lib.smp_debug_render_flags(0)
     lib.smp_sample_free(s)
     point_cache(lib, tmp_path / "cache", stretcher=stretcher)
     data = decaying(220, 1.0, tau=5.0)
@@ -565,3 +567,57 @@ def test_free_while_other_engines_render(lib, tmp_path):
     busy.free()
     point_cache(lib, tmp_path / "cache")
     assert took < 0.5, took
+
+
+def test_declick_loop_from_the_start_with_keep_length(lib, tmp_path):
+    """A loop from the first frame, played off its root from a keep-length copy: nothing before the loop start to
+    crossfade with, so with declick the note dips around each wrap; without it, it clicks."""
+    setup(lib)
+    n = np.arange(40025)                                   # ends at a peak: the wrap to frame 0 jumps
+    data = (0.5 * np.sin(2 * np.pi * n / 100)).astype(np.float32)
+    worst = {}
+    for on in (True, False):
+        d = tmp_path / ("on" if on else "off")
+        d.mkdir()
+        point_cache(lib, d / "cache", declick=on)
+        s = load(lib, d, data, "tone A4.wav")
+        e = KL(lib, d, s, 72, 72, host_rate=44100)
+        e.set(18, 1)                                       # loop forward, from 0 %
+        e.wait()
+        y = e.render("on 72 127 0\noff 72 170000", 4.0)
+        x = y[2000:165000]
+        ideal = np.percentile(np.abs(x), 99.9) * 2 * np.pi * 441 * 2 ** (3 / 12) / 44100
+        worst[on] = np.abs(np.diff(x)).max() / ideal
+        assert lib.smp_engine_underruns(e.e) == 0
+        e.free()
+    point_cache(lib, tmp_path / "cache")
+    assert worst[False] > 5, worst
+    assert worst[True] < 1.5, worst
+
+
+def test_loop_wrap_doesnt_pop_with_keep_length(lib, tmp_path):
+    """A seamless loop (a 441 Hz sine, its loop exactly 200 periods) played off its root with keep length: the copy's
+    loop no longer meets itself (the period moved, the loop points didn't), so its end crossfades into the frames
+    before the loop start. Before, every wrap jumped by up to 16 times the sine's own steepest step."""
+    setup(lib)
+    point_cache(lib, tmp_path / "cache")
+    n = np.arange(40000)
+    s = load(lib, tmp_path, (0.5 * np.sin(2 * np.pi * n / 100)).astype(np.float32), "tone A4.wav")
+    e = KL(lib, tmp_path, s, 66, 76, host_rate=44100)
+    e.set(18, 1)                                       # loop forward
+    e.set(19, 50)                                      # from 50 %: frame 20000
+    e.wait()
+    for key in (70, 72, 66, 76):
+        y = e.render("on %d 127 0\noff %d 190000" % (key, key), 4.4)
+        x = y[2000:185000]
+        f = 441 * 2 ** ((key - 69) / 12)
+        ideal = np.percentile(np.abs(x), 99.9) * 2 * np.pi * f / 44100
+        assert np.abs(np.diff(x)).max() < 1.5 * ideal, key
+    e.set(18, 0)                                       # the same note without the loop: the copy itself
+    plain = e.render("on 72 127 0\noff 72 190000", 1.0)
+    e.set(18, 1)
+    looped = e.render("on 72 127 0\noff 72 190000", 1.0)
+    cut = 40000 - int(0.085 * 44100) - 10              # up to the crossfade: the copy, not a resampled note
+    assert np.abs(looped[:cut] - plain[:cut]).max() < 1e-5
+    assert lib.smp_engine_underruns(e.e) == 0
+    e.free()

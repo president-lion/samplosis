@@ -22,6 +22,9 @@ class Counters(ctypes.Structure):
 
 
 def peak_commit():
+    if sys.platform != "win32":                  # the Mac: the peak resident size (bytes there), what grew
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     c = Counters()
     c.cb = ctypes.sizeof(c)
     k = ctypes.windll.kernel32

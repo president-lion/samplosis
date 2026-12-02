@@ -3,6 +3,8 @@ through smp_synth_render_test from a small font written by sf2make."""
 import ctypes
 import itertools
 import os
+import tempfile
+import sys
 import threading
 import time
 
@@ -848,7 +850,8 @@ def test_no_stuck_notes_with_effects(lib, S):
 
 # ---- streaming (stage 3): samples past their head stream from the font file ----
 
-STREAM_DIR = r"E:\samplepacks\_build\samplosis_stream_test"   # big fonts go here, not to C: (nearly full)
+STREAM_DIR = (r"E:\samplepacks\_build\samplosis_stream_test" if sys.platform == "win32"   # big fonts go here, not to C: (nearly full)
+              else os.path.join(tempfile.gettempdir(), "samplosis_stream_test"))
 
 
 def busy(secs, seed, freq=330.0):

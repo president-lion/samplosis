@@ -16,7 +16,14 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#define SMP_VERSION "0.3.3"                     /* a release's tag is v and this (release.bat) */
 SMP_API const char *smp_version(void);
+/* update.c: the Settings page's Update Samplosis button */
+SMP_API int smp_version_newer(const char *tag, const char *mine);   /* 1 newer, 0 not, -1 tag isn't a version */
+SMP_API int smp_update_run(const char *api_url, const char *target, char *msg, int n);  /* 1 installed, 0 newest, -1 */
+SMP_API void smp_update_cleanup(const char *path);                  /* deletes path.old* (NULL: this DLL's) */
+SMP_API int smp_update_start(void);                                 /* 1 when a check started */
+SMP_API int smp_update_status(char *msg, int n, long *done);        /* 1 while checking */
 
 /* parameter ids (also the REAPER/CLAP parameter ids) */
 enum {
@@ -28,6 +35,14 @@ enum {
   SMP_P_BEND_RANGE = 22, SMP_P_PITCH_HI = 23, SMP_P_REVERSE = 24, SMP_P_KEEP_LENGTH = 25,
   SMP_P_VOICES = 26, SMP_P_PROBABILITY = 27, SMP_P_SPEED = 28, SMP_P_GLIDE = 29, SMP_P_GLIDE_MODE = 30
 };
+/* Each sample's own, not the instrument's: Mode, Pitch at start key and Pitch at end key (free mode), and the
+   key and velocity ranges (Start key, End key, Velocity). The host doesn't see them; the window's Mode and pitch
+   controls set them for the picked samples. The ids stay, so the others keep theirs. */
+static __inline int smp_param_per_sample(int id) {
+  return id == SMP_P_MODE || id == SMP_P_NOTE_LO || id == SMP_P_NOTE_HI || id == SMP_P_PITCH_LO || id == SMP_P_PITCH_HI ||
+         id == SMP_P_VEL_LO || id == SMP_P_VEL_HI;
+}
+#define SMP_NPERSAMPLE 7
 #define SMP_NPARAMS 31           /* the sampler's parameters */
 /* the SoundFont player's parameters follow in the same table */
 enum { SMP_P_SF_VOLUME = 31, SMP_P_SF_VOICES = 32, SMP_P_SF_EFFECTS = 33, SMP_P_SF_TRANSPOSE = 34 };
@@ -43,7 +58,14 @@ SMP_API const SmpParamInfo *smp_param_info(int id); /* NULL when id is out of ra
 
 SMP_API int smp_note_parse(const char *s);                  /* C-1 = 0, C4 = 60; -1 if not a note */
 SMP_API void smp_note_name(int n, char *out, int cap);      /* sharps: 61 = "C#4" */
-SMP_API int smp_note_from_filename(const char *path);       /* last note-like token of the base name, or -1 */
+SMP_API int smp_note_from_filename(const char *path);       /* last note-like token of the base name, or -1 ("Ab3P"
+                                    counts: a note, then a dynamic) */
+SMP_API int smp_pitch_pick_note(const float *mono, long n, int rate, int pc, double guess);   /* pitch.c: of
+                                    class pc's notes near guess, the one the sound repeats at; -1 none */
+SMP_API int smp_note_class_from_filename(const char *path);  /* the last word naming a note, with or without an octave
+                                    ("Viola_A#", "A#2", "Bb"): 0 (C) to 11 (B), or -1 */
+SMP_API int smp_dynamic_from_filename(const char *path);    /* a name with a note: its dynamic, ppp pp p mp mf f ff fff as
+                                    1 to 8 ("Ab3P", "C4_mf", "Ab3 FFF"); 0 none or no note */
 SMP_API double smp_detect_pitch(const float *mono, long n, int rate); /* fractional MIDI note, or -1 */
 SMP_API int smp_value_text(int param, double v, char *out, int cap);  /* returns length written */
 SMP_API int smp_value_parse(int param, const char *s, double *v);    /* 1 ok (clamped to range), 0 fail */
@@ -59,10 +81,24 @@ typedef struct {
   char cache_dir[1024]; double cache_limit_gb; int stretcher, keep_tone;
   char ffmpeg_path[1024];
   int raw_rate, raw_channels, raw_format, raw_endian;
+  int no_declick;                                     /* 0: declick on (the default), 1: off ("declick off") */
+  char browse_dir[1024];                              /* the file browser's last folder, UTF-8 ("" the drives) */
+  int browse_preview;                                 /* 1: Preview while browsing is checked (off by default) */
+  int no_map;                                         /* 1: "Set start and end keys from file names" unchecked
+                                                         (checked by default): added samples aren't mapped */
+  int key_pan;                                        /* 1: pan notes by key, as if in front of the instrument (off
+                                                         by default; drums aren't panned) */
 } SmpSettings;
 SMP_API void smp_settings_get(SmpSettings *s);        /* defaults when the file is missing; reloads when it changes */
 SMP_API int smp_settings_set(const SmpSettings *s);   /* 0 when saved */
 int smp_raw_rates(const int **list);                  /* the rates raw_rate may be, lowest first; returns how many */
+/* Declick, as last read from the settings (any thread, no lock): the Sampler fades a note in over 2 ms when its first
+   frame isn't near silence, and out over its last 2 ms when it ends (no loop) on a frame that isn't. */
+int smp_declick_on(void);
+/* Pan by key, as last read from the settings (any thread, no lock), and the pan it adds to a note on key: -0.6 (left)
+   to 0.6 (right), middle C centred, (key - 60) / 40 * 0.6 */
+SMP_API int smp_key_pan_on(void);
+SMP_API double smp_key_pan(int key);
 
 /* disk cache of decoded audio: <16 hex>.smpc, 32 byte header then float32 stereo interleaved */
 typedef struct SmpEntry SmpEntry;
@@ -100,7 +136,8 @@ typedef struct SmpSample {
   char path[1024]; char name[256];      /* name: the file's base name */
   uint64_t src_key, rev_key;            /* rev_key is made on first use */
   int rate; uint64_t frames;
-  int root;                             /* from the file name, else detected, else 60 */
+  int root;                             /* from the file name (its note; the octave the audio's pitch if it agrees,
+                                           else the name's), else detected, else 60 */
   int root_from;                        /* 0 name, 1 detected, 2 default */
   SmpEntry *fwd, *rev;                  /* rev NULL until needed */
   int by;                               /* what decoded it (SmpDecBy in decode.h): 0 built in, 1 a library,
@@ -161,6 +198,85 @@ SMP_API int smp_script_write(const SmpEngine *e, char *out, int cap);   /* retur
 SMP_API int smp_script_apply(SmpEngine *e, const char *text, char *err, int cap); /* 0 ok; on error nothing changes and
                                     err says "line N: ..." */
 
+/* The Sampler with several samples (multi.c): a list of samples, each with its own key range, velocity range and
+   root note, and the instrument's other parameters shared by them all. Each sample plays in an engine of its own
+   (the engine above, unchanged); a note goes to every one, and each sounds only inside its ranges (and inside the
+   instrument's Lowest and Highest note and velocity, which still apply to all). The output is their sum.
+   Threads as the engine's: main (everything that changes the list, the scripts, collect), audio (note_on/off/bend,
+   process, reset), set_param from any thread. One sample is the selected one: the Root note parameter is its root.
+   A sample whose file couldn't be loaded keeps its place (silent), its path and key, and is written back. */
+#define SMP_MULTI_MAX 128                /* samples in one instrument */
+typedef struct SmpMulti SmpMulti;
+SMP_API SmpMulti *smp_multi_new(double rate, int max_block);
+SMP_API void smp_multi_free(SmpMulti *m);
+SMP_API int smp_multi_count(const SmpMulti *m);
+SMP_API int smp_multi_add(SmpMulti *m, SmpSample *s);      /* takes s (freed on failure); every key and velocity,
+                                    the sample's own root; returns its index, or -1 when the list is full */
+SMP_API int smp_multi_replace(SmpMulti *m, int i, SmpSample *s);   /* takes s: sample i becomes s, keeping its key
+                                    and velocity ranges; its root becomes s's. 0 when i is out of range (s freed) */
+SMP_API void smp_multi_remove(SmpMulti *m, int i);         /* the selected one stays put, or moves to the last */
+SMP_API void smp_multi_clear(SmpMulti *m);
+SMP_API const SmpSample *smp_multi_sample(const SmpMulti *m, int i);   /* NULL when out of range or missing */
+SMP_API int smp_multi_path(const SmpMulti *m, int i, char *out, int cap);   /* 1 loaded, 2 missing, 0 none */
+SMP_API const char *smp_multi_why(const SmpMulti *m, int i);           /* why a missing one didn't load, or "" */
+SMP_API void smp_multi_range(const SmpMulti *m, int i, int *key_lo, int *key_hi, int *vel_lo, int *vel_hi);
+SMP_API int smp_multi_set_range(SmpMulti *m, int i, int key_lo, int key_hi, int vel_lo, int vel_hi);   /* keys 0 to
+                                    127, velocities 1 to 127, each low not above its high; 0 when they aren't */
+/* maps every sample whose file name gives a note ("Ab3P.wav"), when two or more are named so: it plays on that key
+   only (no other key plays it); the samples on one note split velocity 1..127 by their dynamics
+   (ppp..fff, none counting as mf), softest lowest. Returns the notes mapped (0: none); *layers (may be NULL) the
+   most samples on one note */
+SMP_API int smp_multi_map_by_name(SmpMulti *m, int *layers);
+/* a sample that plays some notes in every octave (every D and F, say): a bit per note, bit 0 C to bit 11 B, or 0 for
+   a range of keys (setting a range ends it); smp_multi_range then gives its lowest and highest key */
+SMP_API int smp_multi_key_class(const SmpMulti *m, int i);
+SMP_API int smp_multi_set_key_class(SmpMulti *m, int i, int mask);   /* 0 when mask isn't 1 to 4095 */
+SMP_API int smp_note_class_parse(const char *t);   /* "D F", "C,E,G", "f#", "Bb": their bits; 0 when any isn't a note
+                                    name without an octave. D is D only: D# is typed as D# */
+SMP_API void smp_note_class_name(int mask, char *out, int cap);   /* "D and F", "C, E and G" */
+SMP_API int smp_multi_root(const SmpMulti *m, int i);
+SMP_API void smp_multi_set_root(SmpMulti *m, int i, int root);
+/* a sample's mode (0 sample, 1 note, 2 free) and, in free mode, the semitones at its Start key and End key */
+SMP_API int smp_multi_mode(const SmpMulti *m, int i);
+SMP_API void smp_multi_set_mode(SmpMulti *m, int i, int mode);
+SMP_API void smp_multi_pitch(const SmpMulti *m, int i, double *lo, double *hi);
+SMP_API void smp_multi_set_pitch(SmpMulti *m, int i, double lo, double hi);
+SMP_API int smp_multi_selected(const SmpMulti *m);         /* -1 when there are none */
+SMP_API void smp_multi_select(SmpMulti *m, int i);
+/* the samples picked in the window's list (several may be; the window's changes to keys and velocities go to them
+   all). A load picks the first; removing every picked one picks the selected one */
+SMP_API int smp_multi_picked(const SmpMulti *m, int i);
+SMP_API void smp_multi_pick(SmpMulti *m, int i, int on);
+SMP_API void smp_multi_line(const SmpMulti *m, int i, char *out, int cap);  /* "Guitar C3.wav, root C3, keys C-1 to
+                                    G9, velocity 1 to 127", or "Missing: <path>, ..." */
+SMP_API void smp_multi_set_param(SmpMulti *m, int id, double v);   /* any thread; Root note: the selected sample's */
+SMP_API double smp_multi_get_param(const SmpMulti *m, int id);
+SMP_API void smp_multi_note_on(SmpMulti *m, int key, int vel, int at);
+SMP_API void smp_multi_note_off(SmpMulti *m, int key, int at);
+SMP_API void smp_multi_bend(SmpMulti *m, double semis_fraction, int at);
+SMP_API void smp_multi_process(SmpMulti *m, float *l, float *r, int n);   /* audio thread: writes l and r */
+SMP_API void smp_multi_reset(SmpMulti *m, int now);
+SMP_API void smp_multi_collect(SmpMulti *m, int idle);    /* main thread: frees what nothing can reach any more;
+                                    idle: nothing processes (between deactivate and activate), so it is all free now */
+SMP_API int smp_multi_active_voices(const SmpMulti *m);
+SMP_API long smp_multi_underruns(const SmpMulti *m);
+SMP_API int smp_multi_render_status(SmpMulti *m, int *ready, int *total, char *why, int cap);   /* summed over the
+                                    samples, as smp_engine_render_status */
+SMP_API int smp_multi_wait_renders(SmpMulti *m, int timeout_ms);   /* tests: 0 once every render thread is idle */
+SMP_API void smp_multi_seed(SmpMulti *m, unsigned seed);
+SMP_API void smp_multi_test_offline(SmpMulti *m, int on);   /* tests: note-ons past the head wait for the streamer */
+SMP_API void smp_multi_test_sync(SmpMulti *m);              /* tests: a whole streamer pass of every engine */
+/* tests: as smp_engine_render_test, through every sample */
+SMP_API int smp_multi_render_test(SmpMulti *m, const char *events, long frames, int block, const char *wav_out);
+/* The instrument as text: as smp_script_write, with one sample line per sample, in order. A sample line may carry
+   root=C3, keys=C2..C3 (or keys=C, keys=D,F: those notes in every octave) and velocity=15..80 after its key (each left out at its default: velocity 1..127, every key,
+   and with one sample its root, which the root line then gives, as before). Main thread only. */
+SMP_API int smp_multi_script_write(const SmpMulti *m, char *out, int cap);
+/* 0 ok; on a line that doesn't read, nothing changes and err says "line N: ...". A sample that can't be loaded
+   isn't an error: it stays in the list as missing (smp_multi_path says 2) and *missing counts it (may be NULL).
+   Samples already loaded with the same path and key are kept, not loaded again. */
+SMP_API int smp_multi_script_apply(SmpMulti *m, const char *text, int *missing, char *err, int cap);
+
 /* SoundFonts (sf2.c). Generator ids are the SF2.04 numbers, 0 startAddrsOffset to 58 overridingRootKey. */
 #define SMP_SF_NGEN 60
 typedef struct { uint16_t src, dest; int16_t amount; uint16_t amt_src, trans; } SmpSfMod;  /* as in pmod/imod */
@@ -214,7 +330,72 @@ typedef struct {
   /* added for Decent Sampler's knobs */
   uint16_t layer;               /* the preset's layer (its <group>, 1-based) whose gain and tuning the knobs set at
                                    play time (SfKnobs, sfknob.h); 0: none, the region's own values are all there is */
+  /* added for SFZ's controller crossfades (xfin_loccN, xfin_hiccN, xfout_loccN, xfout_hiccN): worked out whenever
+     the voice's modulators are (at the start and at every controller change), so a held note follows the controller */
+  uint8_t xfcc_n;               /* how many of xfcc are set */
+  struct { uint8_t cc, lo, hi, out; } xfcc[4];   /* out 0 fades in over lo..hi, 1 fades out */
+  uint8_t xf_cccurve;           /* 0 power, 1 gain (xf_cccurve) */
+  /* added for SFZ's second filter and EQ (SmpSfxDsp below); NULL when the region has neither. Lives in the font. */
+  const struct SmpSfxDsp *xdsp;
+  /* added for SFZ's flex envelopes (egN_timeX, egN_levelX, egN_pitch...): nflex of them (SmpSfFlexEg), or none.
+     Lives in the font. */
+  const struct SmpSfFlexEg *flex; uint8_t nflex;
+  /* added for SFZ's offset_random (frames: the start moves on by a random 0..offset_random) and delay_ccN (seconds
+     at the controller's 127, at note-on) */
+  uint32_t offset_random;
+  uint8_t ndelay_cc; struct { uint8_t cc; float amount; } delay_cc[2];
 } SmpSfCond;
+
+/* SFZ's second filter (fil2_type, cutoff2, resonance2) and three EQ bands (eqN_freq, eqN_bw, eqN_gain), run in that
+   order after the first filter, each a biquad. Their controllers (cutoff2_onccN, eqN_gain_onccN...) move them live:
+   a value is its base plus, for each modulation, amount x curve[cc], with curve the controller's 128 points through
+   its curve (X_curveccN, the file's <curve>s too). */
+enum { SMP_XM_CUTOFF2, SMP_XM_RESO2, SMP_XM_EQFREQ /* +band */, SMP_XM_EQBW = SMP_XM_EQFREQ + 3,
+       SMP_XM_EQGAIN = SMP_XM_EQBW + 3 };
+#define SMP_XDSP_MODS 24
+#define SMP_XDSP_CURVES 4
+/* An SFZ flex envelope: points 0..npts-1, each reached timeK seconds after the one before (point 0 from 0 at the
+   start) through its curve (0 linear, 4 x^2, 5 sqrt x; SFZ's curve numbers), with its level (-1..1). It holds at
+   point sustain until the note is released, then goes on through the rest; past the last point it holds there.
+   Its value times depth[] moves pitch (cents), cutoff (cents), volume (dB) and amplitude (percent, added to 100).
+   tm: a controller's seconds on a point's time (egN_timeK_onccN, at note-on); dm: a controller's on a depth
+   (egN_pitch_onccN, live). */
+#define SMP_FLEX_PTS 9
+#define SMP_FLEX_MAX 32
+enum { SMP_FX_PITCH, SMP_FX_CUTOFF, SMP_FX_VOLUME, SMP_FX_AMPLITUDE };
+typedef struct SmpSfFlexEg {
+  uint8_t npts, sustain, ntm, ndm;
+  float time[SMP_FLEX_PTS], level[SMP_FLEX_PTS]; uint8_t curve[SMP_FLEX_PTS];
+  float depth[4];
+  struct { uint8_t cc, pt; float amount; } tm[4];
+  struct { uint8_t cc, target; float amount; } dm[4];
+  /* added for SFZ's LFOs (lfoN_freq, lfoN_wave, lfoN_pitch...), kind 1 (0: the envelope above). An LFO has no
+     points: its value is wave (SFZ's lfoN_wave: 0 triangle, 1 sine, 2 pulse 75%, 3 square, 4 pulse 25%,
+     5 pulse 12.5%, 6 saw up, 7 saw down) at freq Hz from phase (0..1), silent for delay seconds and then
+     fading in over fade. depth and dm as the envelope's. lm: a controller's on freq (live, Hz), delay, fade
+     (seconds) or phase (at note-on), what SMP_LFO_*; fsrc: another one of the region's (its index, -1 none)
+     whose value times famount Hz adds to freq (lfoN_freq_lfoM). */
+  uint8_t kind, wave, nlm; int8_t fsrc;
+  float freq, delay, fade, phase, famount;
+  struct { uint8_t cc, what; float amount; } lm[6];
+  /* added for Decent Sampler's modulators: depth2, cents on the second filter's cutoff (egN_cutoff2, lfoN_cutoff2);
+     dsmod, the preset's modulator (1-based, 0 none) whose values a player keeps live (sfknob.h's SF_MP_*: its scale
+     on the depths, an envelope's attack, decay, sustain and release, an LFO's rate); kind 2 is a controller as the
+     source (cc, its value 0..1), as Decent Sampler's midiCC modulator is */
+  float depth2; uint8_t dsmod, cc;
+} SmpSfFlexEg;
+enum { SMP_LFO_FREQ, SMP_LFO_DELAY, SMP_LFO_FADE, SMP_LFO_PHASE };
+
+typedef struct SmpSfxDsp {
+  uint8_t fil2_on, fil2_type;   /* fil2_type: SMP_FIL_* */
+  float cutoff2, resonance2;    /* Hz, dB */
+  float fil2_keytrack, fil2_veltrack; uint8_t fil2_keycenter;   /* cents per key from the centre; cents at velocity 127 */
+  uint8_t eq_on[3];             /* the bands that can be heard (a gain, or a controller or velocity on it) */
+  struct { float freq, bw, gain, vel2freq, vel2gain; } eq[3];   /* Hz, octaves, dB; Hz and dB at velocity 127 */
+  uint8_t nmod;
+  struct { uint8_t cc, target; int8_t curve; float amount; } mod[SMP_XDSP_MODS];   /* curve: a slot below, -1 linear */
+  float curves[SMP_XDSP_CURVES][128];
+} SmpSfxDsp;
 enum { SMP_FIL_LP = 0, SMP_FIL_HP = 1, SMP_FIL_BP = 2, SMP_FIL_BR = 3,      /* 2-pole lowpass, highpass, bandpass, notch */
        SMP_FIL_LP1 = 4, SMP_FIL_HP1 = 5 };                                  /* 1-pole lowpass and highpass (6 dB an octave) */
 typedef struct {

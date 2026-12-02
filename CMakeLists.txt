@@ -63,7 +63,7 @@ set_source_files_properties(${CO}/miniz/miniz.c PROPERTIES
 
 # ---- the sampler and SoundFont player: everything but the plugin glue and the window
 file(GLOB CORE_C ${S}/*.c)
-list(REMOVE_ITEM CORE_C ${S}/plugin.c ${S}/gui.c)
+list(REMOVE_ITEM CORE_C ${S}/plugin.c ${S}/gui.c ${S}/preview.c ${S}/update.c)   # these two are the plugin's
 add_library(smp_core STATIC ${CORE_C} ${S}/rb.cpp ${S}/stretch.cpp ${S}/gigshim.cpp ${CO}/mac_shim.cpp)
 target_include_directories(smp_core PUBLIC ${S})
 target_link_libraries(smp_core PUBLIC smp_codecs clap "-framework AudioToolbox" "-framework CoreFoundation"
@@ -75,11 +75,14 @@ set_source_files_properties(${CO}/mac_shim.cpp PROPERTIES COMPILE_DEFINITIONS "P
                                                           INCLUDE_DIRECTORIES "${CO}/mac/Source/Shared;${CO}/mac/Source/MACLib")
 
 # ---- the plugin: CLAP glue and the Cocoa window, made into CLAP, VST3 and AU by clap-wrapper
-add_library(samplosis_impl STATIC ${S}/plugin.c ${S}/mac/gui_mac.m)
+add_library(samplosis_impl STATIC ${S}/plugin.c ${S}/preview.c ${S}/update.c ${S}/mac/gui_mac.m)
 target_compile_definitions(samplosis_impl PRIVATE SMP_CLAP_FIRST)
 target_compile_options(samplosis_impl PRIVATE -Wall -Wno-unused-function)
 set_source_files_properties(${S}/mac/gui_mac.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(samplosis_impl PUBLIC smp_core clap "-framework Cocoa" "-framework UniformTypeIdentifiers")
+# every SMP_API function in the plugin, as samplosis.clap exports them on Windows (the tests call them through it),
+# not just the ones the plugin itself calls
+target_link_options(samplosis_impl INTERFACE "LINKER:-force_load,$<TARGET_FILE:smp_core>")
 
 make_clapfirst_plugins(
   TARGET_NAME samplosis
@@ -104,3 +107,20 @@ target_link_libraries(smp_smoke PRIVATE smp_core)
 add_executable(smp_gui_host tests/mac_gui_host.m)
 target_link_libraries(smp_gui_host PRIVATE clap "-framework Cocoa")
 set_source_files_properties(tests/mac_gui_host.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+# ---- the tests' stand-ins, built under the names the tests use (as build.bat makes them on Windows): host.exe
+# (a CLAP host: state and play; its gui command is Windows-only), fakeff.exe (a stand-in FFmpeg) and gigmake.exe
+# (writes the GigaStudio test files)
+add_executable(smp_test_host tests/host.c)
+target_include_directories(smp_test_host PRIVATE ${S})
+target_link_libraries(smp_test_host PRIVATE clap)
+set_target_properties(smp_test_host PROPERTIES OUTPUT_NAME host SUFFIX ".exe" RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
+                      OSX_ARCHITECTURES "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+add_executable(smp_test_fakeff tests/fakeff.c)
+set_target_properties(smp_test_fakeff PROPERTIES OUTPUT_NAME fakeff SUFFIX ".exe" RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
+                      OSX_ARCHITECTURES "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+add_executable(smp_test_gigmake tests/gigmake.cpp)
+target_link_libraries(smp_test_gigmake PRIVATE smp_codecs "-framework CoreFoundation")
+target_compile_definitions(smp_test_gigmake PRIVATE PACKAGE="libgig" VERSION="4.6.0")
+set_target_properties(smp_test_gigmake PROPERTIES OUTPUT_NAME gigmake SUFFIX ".exe" RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/tests)
+

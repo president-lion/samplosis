@@ -1,11 +1,14 @@
 import ctypes
 import os
+import sys
 import tempfile
 
 import pytest
 import soundfile as sf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = ".exe" if sys.platform == "win32" else ""   # ffmpeg.exe, ffprobe.exe; plain names on the Mac
+BAD_DIR = r"Q:\nope" if sys.platform == "win32" else "/dev/null/nope"   # a cache folder that can't be made
 _SETTINGS = os.path.join(tempfile.mkdtemp(prefix="samplosis_"), "settings.ini")
 os.environ["SAMPLOSIS_SETTINGS"] = _SETTINGS  # must be set before the DLL loads
 
@@ -29,7 +32,11 @@ class SmpSettings(ctypes.Structure):
                 ("stretcher", ctypes.c_int), ("keep_tone", ctypes.c_int),
                 ("ffmpeg_path", ctypes.c_char * 1024),
                 ("raw_rate", ctypes.c_int), ("raw_channels", ctypes.c_int),
-                ("raw_format", ctypes.c_int), ("raw_endian", ctypes.c_int)]   # raw_format 0 s16, 1 s24, 2 s32, 3 f32, 4 u8; raw_endian 0 little, 1 big
+                ("raw_format", ctypes.c_int), ("raw_endian", ctypes.c_int),   # raw_format 0 s16, 1 s24, 2 s32, 3 f32, 4 u8; raw_endian 0 little, 1 big
+                ("no_declick", ctypes.c_int),
+                ("browse_dir", ctypes.c_char * 1024), ("browse_preview", ctypes.c_int),
+                ("no_map", ctypes.c_int),               # 1: added samples are not mapped by name
+                ("key_pan", ctypes.c_int)]                # 1: pan notes by key
 
 
 class SmpSfMod(ctypes.Structure):
@@ -46,6 +53,14 @@ class SmpSfSample(ctypes.Structure):
 
 class SmpSfCcRange(ctypes.Structure):
     _fields_ = [("cc", ctypes.c_uint8), ("lo", ctypes.c_uint8), ("hi", ctypes.c_uint8)]
+
+
+class SmpSfCcXf(ctypes.Structure):
+    _fields_ = [("cc", ctypes.c_uint8), ("lo", ctypes.c_uint8), ("hi", ctypes.c_uint8), ("out", ctypes.c_uint8)]
+
+
+class SmpSfDelayCc(ctypes.Structure):
+    _fields_ = [("cc", ctypes.c_uint8), ("amount", ctypes.c_float)]
 
 
 class SmpSfCond(ctypes.Structure):
@@ -65,7 +80,10 @@ class SmpSfCond(ctypes.Structure):
                 ("end_frame", ctypes.c_uint32), ("rt_linear", ctypes.c_float),
                 ("delay", ctypes.c_float), ("delay_random", ctypes.c_float), ("amp_random", ctypes.c_float),
                 ("pitch_random", ctypes.c_float), ("amp_keytrack", ctypes.c_float), ("amp_keycenter", ctypes.c_uint8),
-                ("layer", ctypes.c_uint16)]
+                ("layer", ctypes.c_uint16),
+                ("xfcc_n", u8), ("xfcc", SmpSfCcXf * 4), ("xf_cccurve", u8),
+                ("xdsp", ctypes.c_void_p), ("flex", ctypes.c_void_p), ("nflex", u8),
+                ("offset_random", ctypes.c_uint32), ("ndelay_cc", u8), ("delay_cc", SmpSfDelayCc * 2)]
 
 
 class SmpSfRegion(ctypes.Structure):
@@ -105,6 +123,13 @@ def lib(settings_file):
     dll.smp_note_name.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     dll.smp_note_from_filename.restype = ctypes.c_int
     dll.smp_note_from_filename.argtypes = [ctypes.c_char_p]
+    dll.smp_dynamic_from_filename.restype = ctypes.c_int
+    dll.smp_dynamic_from_filename.argtypes = [ctypes.c_char_p]
+    dll.smp_note_class_from_filename.restype = ctypes.c_int
+    dll.smp_note_class_from_filename.argtypes = [ctypes.c_char_p]
+    dll.smp_pitch_pick_note.restype = ctypes.c_int
+    dll.smp_pitch_pick_note.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_long, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_double]
     dll.smp_detect_pitch.restype = ctypes.c_double
     dll.smp_detect_pitch.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_long, ctypes.c_int]
     dll.smp_value_text.restype = ctypes.c_int

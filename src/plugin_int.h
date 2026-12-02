@@ -12,7 +12,7 @@ typedef struct Plug {
   const clap_host_t *host;
   const clap_host_params_t *host_params;   /* NULL if the host has none */
   const clap_host_state_t *host_state;
-  SmpEngine *e;
+  SmpMulti *e;                       /* the Sampler: its samples (multi.c) */
   SmpSynth *s;                       /* the SoundFont player; made with the engine, freed in destroy */
   volatile LONG plays;               /* 0 the sampler, 1 the SoundFont player (any thread reads it) */
   volatile LONG silence;             /* the audio thread resets the player not playing at its next block */
@@ -25,7 +25,7 @@ typedef struct Plug {
   char sf_err[1400];                 /* then "Missing: <path>" or why it didn't load */
   double rate;
   char *text;                        /* the state as last accepted */
-  int missing;                       /* its sample couldn't be loaded: silent, and saving writes text's sample line */
+  int missing;                       /* how many of its samples couldn't be loaded (silent; written back as they came) */
   char status[1400];
   float *scratch; uint32_t maxf;     /* the right channel when a host gives a mono output */
   float *fade_buf;                   /* audio thread: a stereo pair (2 * maxf) the player switched away from plays
@@ -39,6 +39,7 @@ typedef struct Plug {
   struct Loader *loader;             /* the window's sample loads, on a worker thread (made at the first) */
   int loading;                       /* one of them is under way: its file is loading_path */
   int loading_font;                  /* and it is a SoundFont (the SoundFont page's), not a sample */
+  int loading_n;                     /* how many files it loads (several samples at once) */
   char loading_path[1100], loading_name[256];
   long load_failed;                  /* how many have failed; the last one's "Can't load x: why" is load_err */
   long load_notes;                   /* how many were stopped by a load of the other kind; the last one's "Stopped
@@ -50,6 +51,11 @@ typedef struct Plug {
      how things are again (keep-length progress, say) rather than hiding it behind an old failure */
   char told[1900];
   ULONGLONG told_until;
+  /* the file browser's preview (preview.c) */
+  struct Preview *volatile pv_req;   /* main or worker -> audio thread: the next preview, or a stop */
+  struct Preview *volatile pv_old;   /* audio -> main thread: the one it let go, to free */
+  struct Preview *pv_cur;            /* audio thread: the one playing */
+  struct PvWorker *pv;               /* the decoding thread (made at the first preview) */
 } Plug;
 
 extern const char *const smp_param_label[SMP_NALLPARAMS];    /* "Root note", "Volume", ... "SoundFont volume" */
@@ -61,6 +67,31 @@ double smp_plug_get_param(Plug *P, int id);
    window's call returns at once; the status says "Loading x.wav", or "Decoding x.dsf with FFmpeg". dropped: when it
    loads, the sampler plays. */
 int smp_plug_load_start(Plug *P, const char *path, int dropped, char *err, int cap);
+/* Several samples at once, the same way: SMP_LOAD_ALL replaces every sample with these, SMP_LOAD_ADD adds them to
+   the list, SMP_LOAD_ONE replaces sample index with the first (its ranges stay). Those that load are taken; the
+   first that didn't is told as a failed load ("(and 2 more didn't load)"). The first new one is selected. */
+enum { SMP_LOAD_ALL = 0, SMP_LOAD_ADD = 1, SMP_LOAD_ONE = 2 };
+int smp_plug_load_many(Plug *P, const char *const *paths, int n, int how, int index, int dropped, char *err, int cap);
+/* the Sampler's samples, for the window (main thread). Selecting one makes Root note its root (the host is told);
+   a range set, or a sample removed, marks the project changed */
+int smp_plug_zone_count(Plug *P);
+int smp_plug_zone_selected(Plug *P);               /* -1 when there are none */
+void smp_plug_zone_select(Plug *P, int i);
+void smp_plug_zone_line(Plug *P, int i, char *out, int cap);   /* "Guitar C3.wav, root C3, keys C-1 to G9, ..." */
+void smp_plug_zone_range(Plug *P, int i, int *key_lo, int *key_hi, int *vel_lo, int *vel_hi);
+int smp_plug_zone_set_range(Plug *P, int i, int key_lo, int key_hi, int vel_lo, int vel_hi);   /* 0: not a range */
+void smp_plug_zone_remove(Plug *P, int i);
+int smp_plug_zone_picked(Plug *P, int i);          /* picked in the list: what range changes and Remove act on */
+void smp_plug_zone_pick(Plug *P, int i, int on);
+void smp_plug_zone_remove_picked(Plug *P);
+int smp_plug_explode(Plug *P, char *msg, int cap);   /* REAPER: each sample onto a new track; how many (0: msg says why) */
+/* Enter on the Sampler's File combo box: the selected sample goes back to restore (the file it had when the box got
+   the focus, if trying files there changed it) and add joins the list as a new sample, selected and picked
+   (selection stays on the restored one). Loads now, on this thread (they are in the cache: both were loaded just
+   before); a load still under way is dropped. 1 done, 0 and a reason. */
+int smp_plug_zone_keep(Plug *P, const char *restore, const char *add, char *err, int cap);         /* every picked sample (or the selected one when none is) */
+int smp_plug_zone_key_class(Plug *P, int i);       /* notes in every octave: a bit per note (C is 1), or 0 (a range) */
+int smp_plug_zone_set_key_class(Plug *P, int i, int pc);
 /* A finished background load swapped in (main thread): 1 loaded, -1 it failed (load_failed counts up, load_err says
    why), 0 nothing finished. on_main_thread asks too, and tells the window. */
 int smp_plug_poll_load(Plug *P);
@@ -101,5 +132,11 @@ int smp_plug_sf_channel_now(Plug *P, int ch, int *bank, int *program);  /* the p
 
 extern const clap_plugin_gui_t smp_gui_ext;
 void smp_gui_close(Plug *P);
+/* preview.c: the file browser's preview through the main output */
+int smp_plug_preview(Plug *P, const char *path);   /* main thread: path (UTF-8) plays; NULL stops */
+void smp_plug_preview_collect(Plug *P);            /* main thread: frees what the audio thread let go */
+void smp_plug_preview_free(Plug *P);               /* main thread, on destroy */
+void smp_plug_preview_mix(Plug *P, float *l, float *r, uint32_t n);   /* audio thread; r NULL: mono */
+int smp_plug_previewing(Plug *P);
 void smp_gui_loaded(Plug *P);                      /* a background load finished: the window shows it */
 #endif

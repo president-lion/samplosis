@@ -5,6 +5,9 @@ import ctypes
 import glob
 import io
 import os
+import sys
+
+import pytest
 import time
 import zipfile
 
@@ -193,6 +196,7 @@ def test_dslib_two_opens_at_once(lib, tmp_path):
     assert not [d for d in glob.glob(str(tmp_path / "cache" / "dslib" / "*")) if d.endswith(".part")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keeps an open file's folder from moving; the Mac moves it whole")
 def test_dslib_trim_never_leaves_half_a_folder(lib, tmp_path):
     """A trim that can't delete a file in an unpacked folder (another program has it open) leaves the folder whole;
     one it can delete goes whole. A folder that is there is always complete."""

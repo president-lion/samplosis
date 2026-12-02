@@ -1,5 +1,5 @@
 def test_version(lib):
-    assert lib.smp_version() == b"0.1.0"
+    assert lib.smp_version() == b"0.3.3"
 
 
 import ctypes
@@ -26,9 +26,24 @@ def test_note_name(lib):
 @pytest.mark.parametrize("p,n", [("Guitar C3.wav", 48), ("piano_f#2_soft.flac", 42), ("Bb4 pluck.wav", 70),
                                  ("Cello A 440.wav", 69), ("440.wav", 69), ("A440.wav", 69), ("Take2.wav", -1),
                                  ("Chord.wav", -1), ("E:/x/Kick 01.wav", -1), ("E:/c3 stuff/Kick.wav", -1),
-                                 ("x/Pad (D2) long.wav", 38), ("C3 then E4.wav", 64)])
+                                 ("x/Pad (D2) long.wav", 38), ("C3 then E4.wav", 64),
+                                 ("Ab3P.wav", 56), ("Ab3MF.wav", 56), ("C4_mf.wav", 60), ("C3then.wav", -1),
+                                 ("F.wav", -1)])
 def test_note_from_filename(lib, p, n):
     assert lib.smp_note_from_filename(p.encode()) == n
+
+
+@pytest.mark.parametrize("p,d", [("Ab3P.wav", 3), ("Ab3MF.wav", 5), ("Ab3 FFF.wav", 8), ("c4pp.wav", 2),
+                                 ("Ab3.wav", 0), ("Kick F.wav", 0), ("Guitar C3.wav", 0), ("x/Bb2_ppp.wav", 1)])
+def test_dynamic_from_filename(lib, p, d):
+    assert lib.smp_dynamic_from_filename(p.encode()) == d
+
+
+@pytest.mark.parametrize("p,c", [("Viola Pizzicato_A#.wav", 10), ("Viola Pizzicato_A#2.wav", 10), ("x_Bb.wav", 10),
+                                 ("Guitar C3.wav", 0), ("Snare A.wav", 9), ("Chord.wav", -1), ("Take2.wav", -1),
+                                 ("Kick 01.wav", -1), ("Ab3P.wav", 8)])
+def test_note_class_from_filename(lib, p, c):
+    assert lib.smp_note_class_from_filename(p.encode()) == c
 
 
 def test_param_table(lib):
@@ -92,3 +107,17 @@ def test_value_roundtrip(lib):
             back = parse(lib, p, s)
             assert back is not None, (pi.name, v, s)
             assert abs(back - v) <= prec[pi.kind] / 2 + 1e-9, (pi.name, v, s, back)
+
+
+def test_pitch_pick_note_hears_the_named_note(lib):
+    """The name gives the letter; the sound picks the octave, though a strong second harmonic fools a detector."""
+    import numpy as np
+    rate = 44100
+    t = np.arange(rate) / rate
+    env = np.exp(-3 * t)
+    c3 = (env * (0.4 * np.sin(2 * np.pi * 130.81 * t) + 0.9 * np.sin(2 * np.pi * 261.63 * t))).astype(np.float32)
+    tone300 = (env * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+    ptr = lambda x: x.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    assert lib.smp_pitch_pick_note(ptr(c3), len(c3), rate, 0, 60.0) == 48      # guessed C4: heard C3
+    assert lib.smp_pitch_pick_note(ptr(c3), len(c3), rate, 0, 48.0) == 48
+    assert lib.smp_pitch_pick_note(ptr(tone300), len(tone300), rate, 9, 62.0) == -1   # no A in it

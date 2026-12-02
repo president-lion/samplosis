@@ -3,18 +3,22 @@ import ctypes
 import os
 import random
 import subprocess
+import sys
 
 import numpy as np
 import pytest
 import soundfile as sf
 
-from conftest import ROOT, write_wav
+from conftest import EXE, ROOT, write_wav
 from test_cache import point_cache
 from test_sfsynth import write_font as write_sf_font
+from test_update import new_clap, release, server  # noqa: F401 (server: a fixture)
 
 HOST = os.path.join(ROOT, "tests", "host.exe")
 CLAP = os.path.join(ROOT, "samplosis.clap")
-NP = 35         # the sampler's 31 and the SoundFont player's 4
+NP = 28         # the sampler's 31 less each sample's own 7 (Mode, the key, velocity and pitch ranges), and the
+                # SoundFont player's 4
+PER_SAMPLE = ("mode", "note_lo", "note_hi", "pitch_lo", "pitch_hi", "vel_lo", "vel_hi")   # not the instrument's
 VOLUME = 3
 
 
@@ -62,7 +66,8 @@ def P(lib, tmp_path):
             buf = ctypes.create_string_buffer(n + 1)
             lib.smp_script_write(e, buf, n + 1)
             lib.smp_engine_free(e)                      # closes its cache files
-            return buf.value.decode()
+            # as the plugin writes it: each sample's own settings (these at their defaults) aren't instrument lines
+            return "".join(ln for ln in buf.value.decode().splitlines(True) if ln.split(" ")[0] not in PER_SAMPLE)
 
         def apply(self, e, text):
             err = ctypes.create_string_buffer(512)
@@ -137,7 +142,7 @@ def test_descriptor(P):
     d = lines(out)
     assert d["name"] == "Samplosis"
     assert d["vendor"] == "audioskit"
-    assert d["version"] == "0.1.0"
+    assert d["version"] == "0.3.3"
     assert d["id"] == "com.audioskit.samplosis"
     assert set(d["features"].split()) >= {"instrument", "sampler", "stereo"}
     assert d["params"] == str(NP)
@@ -153,8 +158,10 @@ def test_param_info(P):
     params = [ln for ln in out.splitlines() if ln.startswith("param ")]
     assert len(params) == NP
     assert params[3].startswith("param 3 Volume -60 12 0 automatable") and "text 0.0 dB" in params[3]
-    assert "stepped" in params[11] and "text note" in params[11]          # mode: a choice
-    assert "stepped" in params[24]                                         # reverse: on or off
+    by_id = {int(x.split()[1]): x for x in params}
+    assert "stepped" in by_id[18] and "text off" in by_id[18]              # loop: a choice
+    assert "stepped" in by_id[24]                                          # reverse: on or off
+    assert 11 not in by_id                                                 # mode: each sample's
     assert "stepped" not in params[3]
     assert "parse -6 dB = -6" in out
 
@@ -508,7 +515,8 @@ def test_plugin_params(P):
     code, out, err = host("state", P.state_file("# Samplosis 0.1.0\n"))
     assert code == 0, out + err
     params = [ln for ln in out.splitlines() if ln.startswith("param ")]
-    assert params[31:35] == SF_PARAMS, params[31:35]
+    assert params[-4:] == SF_PARAMS, params[-4:]
+    assert not [x for x in params if x.split()[1] in ("11", "12", "13", "14", "15", "16", "23")]   # each sample's
     f = P.font()
     text = 'plays soundfont\nsoundfont "%s"\nsf_used 0:0 0:33 128:0\n' % f
     events = "midi 144 57 100 0"
@@ -522,14 +530,16 @@ def test_plugin_params(P):
 
 # ---- the window, driven by messages through host.exe's gui command ----
 MAIN_ORDER = [
-    ("Tab", "Player"), ("Edit", "Sample"), ("Button", "Browse"), ("ComboBox", "File"),
+    ("Tab", "Player"), ("Edit", "Sample"), ("ComboBox", "File"),
+    ("ListBox", "Samples"), ("Button", "Add samples"), ("Button", "Remove sample"), ("Button", "Explode to tracks"),
+    ("Slider", "Start key"),
+    ("Slider", "End key"), ("Edit", "Velocity"),
     ("ComboBox", "Keep length"), ("ComboBox", "Mode"),
     ("Slider", "Root note"), ("Slider", "Transpose"), ("Slider", "Fine tune"), ("Slider", "Volume"), ("Slider", "Pan"),
     ("Slider", "Attack"), ("Slider", "Decay"), ("Slider", "Sustain"), ("Slider", "Release"),
-    ("Slider", "Velocity sensitivity"), ("Slider", "Minimum volume"), ("Slider", "Lowest note"),
-    ("Slider", "Highest note"), ("Slider", "Pitch at lowest note"), ("Slider", "Lowest velocity"),
-    ("Slider", "Highest velocity"), ("ComboBox", "Obey note off"), ("ComboBox", "Loop"), ("Slider", "Loop start"),
-    ("Slider", "Start"), ("Slider", "End"), ("Slider", "Bend range"), ("Slider", "Pitch at highest note"),
+    ("Slider", "Velocity sensitivity"), ("Slider", "Minimum volume"), ("Slider", "Pitch at start key"),
+    ("ComboBox", "Obey note off"), ("ComboBox", "Loop"), ("Slider", "Loop start"),
+    ("Slider", "Start"), ("Slider", "End"), ("Slider", "Bend range"), ("Slider", "Pitch at end key"),
     ("ComboBox", "Reverse"), ("Slider", "Voices"), ("Slider", "Probability"), ("Slider", "Speed"), ("Slider", "Glide"),
     ("ComboBox", "Glide mode"), ("Edit", "Status"), ("Button", "Settings"),
 ]
@@ -537,6 +547,8 @@ MAIN_ORDER = [
 
 def gui(P, tmp_path, text, actions, env=None):
     """Opens the window on a state and runs actions; returns the printed lines."""
+    if sys.platform != "win32":                  # host.exe's gui drives the Windows window (the Mac's: by accessibility)
+        pytest.skip("the Windows window")
     st = P.state_file(text, "gui_state.txt")
     sc = tmp_path / "gui_script.txt"
     sc.write_text("\n".join(actions) + "\n", encoding="utf-8")
@@ -665,17 +677,19 @@ def test_gui_settings_page(P, tmp_path, settings_file):
     with open(settings_file) as fh:
         before = fh.read()
     try:
-        fake = tmp_path / "tools" / "ffmpeg.exe"
+        fake = tmp_path / "tools" / f"ffmpeg{EXE}"
         fake.parent.mkdir()
         fake.write_bytes(b"MZ")
         out = gui(P, tmp_path, text, ["focus Settings", "key enter", "key down", "key down", "key tab", "key down",
+                                      "key tab", "key up", "key down", "key tab", "key space",
                                       "key tab", "key tab", "key tab", "key enter", "type 5", "key enter",
                                       "key up", "key down",
                                       # the raw settings and FFmpeg, after Cache size limit
                                       "key tab", "key down", "key home", "key end", "key down", "key tab", "key up",
                                       "key tab", "key tab", "key down", "key tab", "key tab",
-                                      "key tab", "key tab", "key tab",
-                                      "key tab shift", "key tab shift", "key tab shift", "focus Back", "key tab",
+                                      "key tab", "key tab", "key tab", "key tab", "key tab",
+                                      "key tab shift", "key tab shift", "key tab shift", "key tab shift",
+                                      "key tab shift", "focus Back", "key tab",
                                       "focus Browse for FFmpeg", "dialog pick %s" % fake, "key enter", "read FFmpeg",
                                       "focus Back", "key enter", "read Status", "focus Back", "say",
                                       # the Settings page twice more: FFmpeg isn't searched for again
@@ -685,36 +699,43 @@ def test_gui_settings_page(P, tmp_path, settings_file):
         assert f[0] == ["ComboBox", "Stretcher", "Signalsmith Stretch, fast"]
         assert f[1] == f[2] == ["ComboBox", "Stretcher", "Rubber Band, slower"]   # Down stops at the last
         assert f[3] == ["ComboBox", "Keep the tone", "Off"] and f[4] == ["ComboBox", "Keep the tone", "On"]
-        assert f[5][:3] == ["Edit", "Cache folder", str(tmp_path / "cache")]
-        assert f[6][:2] == ["Button", "Browse folder"]
-        assert f[7] == ["Slider", "Cache size limit", "10 GB"]
-        assert f[8] == ["Edit", "Cache size limit", "10 GB"]
-        assert f[9][2] == "5 GB" and f[10][2] == "6 GB" and f[11][2] == "5 GB"
-        assert f[12] == ["ComboBox", "Raw sample rate", "44100 Hz"] and f[13][2] == "48000 Hz"
-        assert f[14][2] == "8000 Hz" and f[15][2] == f[16][2] == "192000 Hz"   # Home, End; Down stops at the last
-        assert f[17] == ["ComboBox", "Raw channels", "Stereo"] and f[18][2] == "Mono"
-        assert f[19] == ["ComboBox", "Raw sample format", "16-bit integer"]
-        assert f[20] == ["ComboBox", "Raw byte order", "Little endian"] and f[21][2] == "Big endian"
-        assert f[22][:2] == ["Edit", "FFmpeg"]                               # the path found, or Not found
-        assert f[22][2] == "Not found" or f[22][2].lower().endswith("ffmpeg.exe"), f[22]
-        assert f[23][:2] == ["Button", "Browse for FFmpeg"]
-        assert f[24][:2] == ["Edit", "Cache in use"] and f[24][2].endswith(" of 5 GB")
-        assert [x[:2] for x in f[25:27]] == [["Button", "Clear cache"], ["Button", "Back"]]
-        assert [x[:2] for x in f[27:30]] == [["Button", "Clear cache"], ["Edit", "Cache in use"],
+        assert f[5] == ["ComboBox", "Declick", "On"] and f[6][2] == "Off" and f[7][2] == "On"
+        kp = f[8:10]                                       # Pan notes by key: Tab to it, Space checks it
+        del f[8:10]
+        assert [x[:2] for x in kp] == [["Button", "Pan notes by key, as if in front of the instrument"]] * 2, kp
+        assert f[8][:3] == ["Edit", "Cache folder", str(tmp_path / "cache")]
+        assert f[9][:2] == ["Button", "Browse folder"]
+        assert f[10] == ["Slider", "Cache size limit", "10 GB"]
+        assert f[11] == ["Edit", "Cache size limit", "10 GB"]
+        assert f[12][2] == "5 GB" and f[13][2] == "6 GB" and f[14][2] == "5 GB"
+        assert f[15] == ["ComboBox", "Raw sample rate", "44100 Hz"] and f[16][2] == "48000 Hz"
+        assert f[17][2] == "8000 Hz" and f[18][2] == f[19][2] == "192000 Hz"   # Home, End; Down stops at the last
+        assert f[20] == ["ComboBox", "Raw channels", "Stereo"] and f[21][2] == "Mono"
+        assert f[22] == ["ComboBox", "Raw sample format", "16-bit integer"]
+        assert f[23] == ["ComboBox", "Raw byte order", "Little endian"] and f[24][2] == "Big endian"
+        assert f[25][:2] == ["Edit", "FFmpeg"]                               # the path found, or Not found
+        assert f[25][2] == "Not found" or f[25][2].lower().endswith(f"ffmpeg{EXE}"), f[25]
+        assert f[26][:2] == ["Button", "Browse for FFmpeg"]
+        assert f[27][:2] == ["Edit", "Cache in use"] and f[27][2].endswith(" of 5 GB")
+        assert [x[:2] for x in f[28:30]] == [["Button", "Clear cache"], ["Button", "Update Samplosis"]]
+        assert f[30] == ["Edit", "Update", "This is Samplosis 0.3.3"]        # until it is pressed
+        assert f[31][:2] == ["Button", "Back"]
+        assert [x[:2] for x in f[32:37]] == [["Edit", "Update"], ["Button", "Update Samplosis"],
+                                             ["Button", "Clear cache"], ["Edit", "Cache in use"],
                                              ["Button", "Browse for FFmpeg"]]          # Shift+Tab back up
-        assert f[30][:2] == ["Button", "after"]                              # past the end: out of the plugin
-        assert f[31][:2] == ["Button", "Browse for FFmpeg"]                  # the dialog returns to its button
+        assert f[37][:2] == ["Button", "after"]                              # past the end: out of the plugin
+        assert f[38][:2] == ["Button", "Browse for FFmpeg"]                  # the dialog returns to its button
         assert got(out, "read")[0] == ["FFmpeg", str(fake)]
         assert got(out, "read")[1] == ["Status", "Raw settings apply the next time a raw file loads"]
-        assert f[32][:2] == ["Button", "Settings"]           # Back: on the Settings button again
-        assert f[33][:2] == ["Button", "Settings"]           # Back is gone with its page: nothing to focus by that name
+        assert f[39][:2] == ["Button", "Settings"]           # Back: on the Settings button again
+        assert f[40][:2] == ["Button", "Settings"]           # Back is gone with its page: nothing to focus by that name
         n = [int(x[0]) for x in got(out, "ffsearches")]
         assert len(n) == 2 and n[0] >= 1 and n[1] == n[0], n               # searched on the first visit and after Browse only
         with open(settings_file) as fh:
             saved = fh.read()
         assert "raw_rate 192000\n" in saved and "raw_channels 1\n" in saved and "raw_endian big\n" in saved
         assert ("ffmpeg_path %s\n" % fake) in saved
-        assert "cache_limit_gb 5\n" in saved and "stretcher rubberband\n" in saved and "keep_tone on\n" in saved
+        assert "cache_limit_gb 5\n" in saved and "stretcher rubberband\n" in saved and "keep_tone on\n" in saved and "declick on\n" in saved and "key_pan on\n" in saved
     finally:
         with open(settings_file, "w") as fh:
             fh.write(before)
@@ -723,13 +744,14 @@ def test_gui_settings_page(P, tmp_path, settings_file):
 def test_gui_keep_length_combo(P, tmp_path):
     text = P.script(P.sample(), "keep_length on")
     out = gui(P, tmp_path, text, ["focus Keep length", "say", "key up", "param 25", "flush",
-                                  "focus Mode", "say", "key down", "key down", "param 11"])
+                                  "focus Mode", "say", "key down", "key down", "state sample"])
     f = got(out, "focus")
     assert f[0] == ["ComboBox", "Keep length", "On"] and f[1] == ["ComboBox", "Keep length", "Off"]
     assert "param 25: 0" in out
     assert "out: value 25 0" in out
     assert [x[2] for x in f[2:]] == ["Note", "Free", "Free"]
-    assert "param 11: 2" in out
+    assert got(out, "state")[0][0].endswith(" mode=free")       # the sample's mode, not a host parameter
+    assert "param 11:" not in out
 
 
 def test_gui_closed_during_dialog(P, tmp_path, settings_file):
@@ -742,13 +764,12 @@ def test_gui_closed_during_dialog(P, tmp_path, settings_file):
         os.replace(tmp_path / n, d / n)
     text = P.script(d / "b.wav")
     c = d / "c.wav"
-    out = gui(P, tmp_path, text, ["dialog pick %s" % c, "focus Browse", "key enter", "read Sample", "say"])
-    assert got(out, "read")[0][1].startswith("c.wav, ")
-    assert got(out, "focus")[-1][:2] == ["Button", "Browse"]
-    out = gui(P, tmp_path, text, ["dialog closegui %s" % c, "focus Browse", "key enter", "pump 600", "state", "alive"])
-    assert ('state: sample "%s"' % (d / "b.wav")) in out          # not loaded: the window had gone
+    out = gui(P, tmp_path, text, ["focus Settings", "key enter", "dialog closegui %s" % c, "focus Browse for FFmpeg",
+                                  "key enter", "pump 600", "state", "alive"])
+    assert ('state: sample "%s"' % (d / "b.wav")) in out
     assert "alive: plugin\n" in out and "closed" in out
-    out = gui(P, tmp_path, text, ["dialog destroy %s" % c, "focus Browse", "key enter", "pump 600", "alive"])
+    out = gui(P, tmp_path, text, ["focus Settings", "key enter", "dialog destroy %s" % c, "focus Browse for FFmpeg",
+                                  "key enter", "pump 600", "alive"])
     assert "alive: plugin destroyed" in out and "closed" in out
     # the Settings page's Browse folder
     new = tmp_path / "cache2"
@@ -834,7 +855,7 @@ def test_gui_soundfont_browse_and_drop(P, tmp_path):
     k.mkdir()
     P.sample("s.wav")
     os.replace(tmp_path / "s.wav", k / "s.wav")
-    (k / "kit.sfz").write_text("<region> sample=s.wav key=60 eq1_freq=100\n<region> sample=gone.wav key=62\n")
+    (k / "kit.sfz").write_text("<region> sample=s.wav key=60 foo_bar=100\n<region> sample=gone.wav key=62\n")
     make_dls(k / "bank.dls")
     for n in ("g.gig", "h.dspreset", "hh.dslibrary", "i.sf4", "j.sf2pack", "k.exs", "l.sbk", "m.sf2", "n.sf3", "notes.txt", "o.wav"):
         (k / n).write_bytes(b"x")
@@ -848,8 +869,7 @@ def test_gui_soundfont_browse_and_drop(P, tmp_path):
                                   # each page's Browse loads its own kind, whatever the file
                                   "dialog pick %s" % wav, "focus Browse", "key enter", "read SoundFont",
                                   "read Status", "state sample", "counts",
-                                  "key tab ctrl", "dialog pick %s" % (d / "a.sf2"), "focus Browse", "key enter",
-                                  "read Sample", "read Status", "state plays", "counts",
+                                  "key tab ctrl",
                                   # a dropped .sfz and .dls go to the SoundFont tab; File lists every instrument kind
                                   "drop %s" % (k / "kit.sfz"), "say", "read SoundFont", "list File",
                                   "read Status", "drop %s" % wav, "say", "drop %s" % (k / "bank.dls"), "say",
@@ -874,21 +894,17 @@ def test_gui_soundfont_browse_and_drop(P, tmp_path):
     # a wav through the SoundFont page's Browse: the SoundFont player's error; the sample stays
     assert r[8] == "B.sf2, 6 presets" and r[9].startswith("Can't load drop A3.wav: ") and c[1] == "beeps 1"
     assert st[3].startswith('sample "%s"' % wav)
-    # a .sf2 through the Sampler page's Browse: the sampler's error; the sampler still plays its sample
-    assert r[10].startswith("drop A3.wav, ") and r[11].startswith("Can't load a.sf2: ")
-    assert r[11].endswith(". Still playing drop A3.wav."), r[11]       # the failure says what still plays
-    assert st[4] == "plays sampler" and c[2] == "beeps 2"
     assert f[-3] == ["Tab", "Player", "SoundFont"], out              # a dropped .sfz: the SoundFont tab
-    assert r[12] == "kit.sfz, SFZ, 1 preset", out
+    assert r[10] == "kit.sfz, SFZ, 1 preset", out
     assert got(out, "list")[1] == ["File", "bank.dls", "g.gig", "h.dspreset", "hh.dslibrary", "i.sf4", "j.sf2pack", "k.exs",
                                    "kit.sfz", "l.sbk", "m.sf2", "n.sf3"], out    # every kind; notes.txt and o.wav aren't
-    assert r[13].startswith("Ready: kit.sfz, SFZ, 1 preset. ") or r[13].startswith("Loading samples")
-    assert r[13].endswith(". Missing 1 sample (first: gone.wav). "
-                          "Ignored 1 SFZ setting it doesn't support (first: eq1_freq)"), out
+    assert r[11].startswith("Ready: kit.sfz, SFZ, 1 preset. ") or r[11].startswith("Loading samples")
+    assert r[11].endswith(". Missing 1 sample (first: gone.wav). "
+                          "Ignored 1 SFZ setting it doesn't support (first: foo_bar)"), out
     assert f[-2] == ["Tab", "Player", "Sampler"]
     assert f[-1] == ["Tab", "Player", "SoundFont"], out              # a dropped .dls: the SoundFont tab
-    assert r[14] == "bank.dls, DLS, 5 presets", out
-    assert c[3] == "beeps 2", out
+    assert r[12] == "bank.dls, DLS, 5 presets", out
+    assert c[2] == "beeps 1", out
 
 
 def test_gui_sfz_loads_in_background(P, tmp_path):
@@ -963,8 +979,8 @@ def fake_ff(tmp_path, mode):
     import shutil
     d = tmp_path / mode
     d.mkdir()
-    for n in ("ffmpeg.exe", "ffprobe.exe"):
-        shutil.copyfile(os.path.join(ROOT, "tests", "fakeff.exe"), d / n)
+    for n in (f"ffmpeg{EXE}", f"ffprobe{EXE}"):
+        shutil.copy(os.path.join(ROOT, "tests", "fakeff.exe"), d / n)
     return d
 
 
@@ -978,7 +994,7 @@ def set_ffmpeg(lib, path):
 
 @pytest.mark.skipif(not FFMPEG, reason="ffmpeg isn't installed")
 def test_gui_load_does_not_block(P, tmp_path):
-    # Browse an FFmpeg-only file: the window's call returns at once with "Decoding ...", the old sample still plays,
+    # Drop an FFmpeg-only file: the window's call returns at once with "Decoding ...", the old sample still plays,
     # and the new one is swapped in when FFmpeg is done (the test flag holds FFmpeg back 1.5 s)
     src = P.sample("src.wav")
     f = tmp_path / "tone A3.tta"
@@ -986,9 +1002,9 @@ def test_gui_load_does_not_block(P, tmp_path):
     junk = tmp_path / "junk.wav"
     junk.write_bytes(b" not a wav" * 200)
     text = P.script(P.sample())
-    out = gui(P, tmp_path, text, ["async on", "dialog pick %s" % f, "focus Browse", "clock", "key enter", "clock",
+    out = gui(P, tmp_path, text, ["async on", "clock", "drop %s" % f, "clock",
                                   "pump 300", "read Status", "read Sample", "wait", "read Status", "read Sample",
-                                  "state", "counts", "dialog pick %s" % junk, "focus Browse", "key enter", "wait",
+                                  "state", "counts", "drop %s" % junk, "wait",
                                   "status", "counts", "pump 6500", "status", "read Status"],
               env={"SAMPLOSIS_TEST_DECODE_FLAGS": "512"})
     r = [x[1] for x in got(out, "read")]
@@ -1038,12 +1054,12 @@ def test_background_load_cancel(lib, P, tmp_path):
     second = P.sample("second A3.wav")
     text = P.script(P.sample())
     pids = d / "pids.txt"
-    set_ffmpeg(lib, d / "ffmpeg.exe")
+    set_ffmpeg(lib, d / f"ffmpeg{EXE}")
     try:
-        out = gui(P, tmp_path, text, ["async on", "dialog pick %s" % junk, "focus Browse", "key enter", "pump 1500",
-                                      "read Status", "pids %s" % pids, "dialog pick %s" % second, "focus Browse",
-                                      "key enter", "wait", "pids %s" % pids, "read Status", "read Sample", "pump 600",
-                                      "read Sample", "state", "dialog pick %s" % third, "focus Browse", "key enter",
+        out = gui(P, tmp_path, text, ["async on", "drop %s" % junk, "pump 1500",
+                                      "read Status", "pids %s" % pids, "drop %s" % second,
+                                      "wait", "pids %s" % pids, "read Status", "read Sample", "pump 600",
+                                      "read Sample", "state", "drop %s" % third,
                                       "pump 1000", "pids %s" % pids, "alive"])
     finally:
         set_ffmpeg(lib, "")
@@ -1190,3 +1206,268 @@ def test_state_new_file_resets_knobs(P, tmp_path):
     out = gui(P, tmp_path, text, ["read Force", "drop %s" % other, "say", "read Force", "drop %s" % kit, "say",
                                   "read Force"])
     assert [x[1] for x in got(out, "read")] == ["40 percent", "0 percent", "0 percent"], out
+
+
+# ---- the Sampler's samples: several in one instrument ----
+def browse_add(folder):
+    """Add samples in the file browser: the Folder box goes to folder, Ctrl+A picks every sound there, Enter adds."""
+    return ["focus Add samples", "key enter", "focus Folder", "type %s" % folder, "key enter", "key a ctrl", "key enter"]
+
+
+def tone(tmp_path, name, freq, secs=0.8, rate=44100):
+    f = tmp_path / name
+    t = np.arange(int(secs * rate)) / rate
+    write_wav(f, (0.5 * np.sin(2 * np.pi * freq * t)).astype(np.float32), rate)
+    return f
+
+
+def peak_hz(x, rate=48000):
+    x = x[2000:14000]
+    s = np.abs(np.fft.rfft(x * np.hanning(len(x))))
+    return np.fft.rfftfreq(len(x), 1 / rate)[int(np.argmax(s))]
+
+
+def two_samples(tmp_path, extra=""):
+    a, b = tone(tmp_path, "low C3.wav", 220), tone(tmp_path, "high C5.wav", 880)
+    return a, b, ('sample "%s" keys=C-1..B3\nsample "%s" keys=C4..G9 velocity=20..100\nkeep_length off\n'
+                  'mode sample\nrelease 30 ms\n%s' % (a, b, extra))
+
+
+def test_plugin_plays_samples_by_key(P, tmp_path):
+    a, b, text = two_samples(tmp_path)
+    y, _, _ = P.play(text, "on 50 100 0\noff 50 20000\non 70 100 24000\noff 70 44000\non 70 10 48000", 72000)
+    assert peak_hz(y[:24000, 0]) == pytest.approx(220, abs=5)
+    assert peak_hz(y[24000:48000, 0]) == pytest.approx(880, abs=5)
+    assert np.abs(y[50000:, 0]).max() < 1e-6                 # velocity 10 is below the second sample's 20
+    code, out, err = host("state", P.state_file(text))
+    st = saved_state(out)
+    assert 'sample "%s" key=' % a in st and " root=C3 keys=C-1..B3 mode=sample\n" in st   # the old mode line: each's
+    assert " root=C5 keys=C4..G9 velocity=20..100 mode=sample\n" in st
+    assert "\nmode " not in st
+
+
+def test_gui_samples_list(P, tmp_path):
+    a, b, text = two_samples(tmp_path)
+    out = gui(P, tmp_path, text, ["list Samples", "read Sample", "read Root note", "focus Samples", "key down",
+                                  "read Sample", "read Root note", "read Start key", "read End key", "read Velocity",
+                                  "param 0", "key up", "read Velocity"])
+    lines = ["low C3.wav, root C3, keys C-1 to B3, velocity 1 to 127, sample mode",
+             "high C5.wav, root C5, keys C4 to G9, velocity 20 to 100, sample mode"]
+    assert got(out, "list")[0] == ["Samples"] + lines
+    r = [x[1] for x in got(out, "read")]
+    assert r[0].startswith("low C3.wav, 0.80 s, root C3") and r[1] == "C3"
+    assert got(out, "focus")[0] == ["ListBox", "Samples", lines[1]]
+    assert r[2].startswith("high C5.wav, ") and r[3] == "C5"            # Root note is the selected sample's
+    assert r[4:7] == ["C4", "G9", "20,100"]
+    assert "param 0: 72" in out
+    assert r[7] == "1,127"
+
+
+def test_gui_sample_ranges(P, tmp_path):
+    a, b, text = two_samples(tmp_path)
+    out = gui(P, tmp_path, text, ["focus Start key", "key up", "key up shift", "focus End key", "key home",
+                                  "read Start key", "focus Velocity", "type 15,80", "key enter", "say", "state sample",
+                                  "type loud", "key enter", "say", "counts", "type 90 to 30", "key tab", "focus Velocity",
+                                  "state sample"])
+    v = [x[2] for x in got(out, "focus")]
+    assert v[:4] == ["C#-1", "B-1", "C-1", "15,80"]          # End below Start takes Start down with it
+    assert [x[1] for x in got(out, "read")] == ["C-1"]
+    st = [x[0] for x in got(out, "state")]
+    assert len(st) == 4 and st[0].endswith(" keys=C-1..C-1 velocity=15..80 mode=sample")
+    assert v[4] == "15,80" and got(out, "counts")[0][0] == "beeps 1"   # "loud" doesn't read: beep, it stays
+    assert st[2].endswith(" keys=C-1..C-1 velocity=30..90 mode=sample")            # leaving the box reads it; low first
+
+
+def test_gui_add_and_remove_samples(P, tmp_path):
+    a = tone(tmp_path, "a C3.wav", 220)
+    (tmp_path / "more").mkdir()
+    b, c = tone(tmp_path / "more", "b D3.wav", 330), tone(tmp_path / "more", "c E3.wav", 440)
+    out = gui(P, tmp_path, P.script(a), browse_add(tmp_path / "more") + [
+                                         "list Samples", "read Samples", "read Sample", "focus Remove sample",
+                                         "key enter", "list Samples", "read Samples", "focus Samples", "key delete",
+                                         "list Samples", "state sample", "counts"])
+    names = lambda row: [x.split(",")[0] for x in row[1:]]
+    ls = got(out, "list")
+    assert names(ls[0]) == ["a C3.wav", "b D3.wav", "c E3.wav"]
+    r = [x[1] for x in got(out, "read")]
+    assert r[0].startswith("b D3.wav") and r[1].startswith("b D3.wav")   # the first one added is selected
+    assert names(ls[1]) == ["a C3.wav"] and r[2].startswith("a C3.wav")  # both added were picked: both go
+    assert names(ls[2]) == ["No samples loaded"]                          # Delete on the list removes it too
+    assert got(out, "state")[0] == ["(none)"] and got(out, "counts")[0][2] != "mark_dirty 0"
+
+
+def test_gui_no_samples(P, tmp_path):
+    out = gui(P, tmp_path, "keep_length off\n", ["list Samples", "focus Remove sample", "key enter", "counts",
+                                                 "focus Start key", "key up", "counts"])
+    assert got(out, "list")[0] == ["Samples", "No samples loaded"]
+    c = got(out, "counts")
+    assert c[0][0] == "beeps 1" and c[1][0] == "beeps 2"
+
+
+def test_gui_file_combo_replaces_selected(P, tmp_path):
+    d = tmp_path / "kit"
+    d.mkdir()
+    a, b, c = tone(d, "a C3.wav", 220), tone(d, "b D3.wav", 330), tone(d, "c E3.wav", 440)
+    text = 'sample "%s"\nsample "%s" keys=C4..G9\nkeep_length off\n' % (a, b)
+    out = gui(P, tmp_path, text, ["focus Samples", "key down", "focus File", "key down", "list Samples", "state sample"])
+    rows = got(out, "list")[0][1:]
+    assert [x.split(",")[0] for x in rows] == ["a C3.wav", "c E3.wav"]
+    assert rows[1].endswith("keys C4 to G9, velocity 1 to 127")         # its ranges stay
+    st = [x[0] for x in got(out, "state")]
+    assert st[1].startswith('sample "%s" key=' % c) and st[1].endswith(" keys=C4..G9")
+
+
+def test_gui_drop_several(P, tmp_path):
+    a, b = tone(tmp_path, "a C3.wav", 220), tone(tmp_path, "b D3.wav", 330)
+    out = gui(P, tmp_path, P.script(P.sample()), ["drop %s|%s" % (a, b), "list Samples", "state plays"])
+    assert [x.split(",")[0] for x in got(out, "list")[0][1:]] == ["a C3.wav", "b D3.wav"]
+
+
+def test_gui_some_samples_fail(P, tmp_path):
+    (tmp_path / "in").mkdir()
+    a = tone(tmp_path / "in", "a C3.wav", 220)
+    bad = tmp_path / "in" / "bad.wav"
+    bad.write_bytes(b"not a wav")
+    out = gui(P, tmp_path, "keep_length off\n", browse_add(tmp_path / "in") + ["list Samples", "read Status", "counts"])
+    assert [x.split(",")[0] for x in got(out, "list")[0][1:]] == ["a C3.wav"]
+    assert got(out, "read")[0][1].startswith("Can't load bad.wav: ")
+    assert got(out, "counts")[0][0] == "beeps 1"
+
+
+def test_gui_key_name_without_octave(P, tmp_path):
+    a, b, text = two_samples(tmp_path)
+    out = gui(P, tmp_path, text, ["focus End key", "key enter", "type c", "key enter", "read Start key",
+                                  "list Samples", "state sample", "focus Start key", "key up", "read End key",
+                                  "key enter", "type F#", "key enter", "key enter", "type Q", "key enter", "counts"])
+    v = [x[2] for x in got(out, "focus")]
+    r = [x[1] for x in got(out, "read")]
+    assert v[1] == "every C" and r[0] == "every C"
+    assert got(out, "list")[0][1].endswith("keys every C, velocity 1 to 127, sample mode")
+    assert got(out, "state")[0][0].endswith(" keys=C mode=sample")
+    assert v[2] == "C#-1" and r[1] == "C9"              # an arrow makes it a range again, from the lowest and highest C
+    assert v[4] == "every F#"
+    assert v[6] == "every F#" and got(out, "counts")[0][0] == "beeps 1"
+
+
+def test_gui_velocity_keeps_every_octave(P, tmp_path):
+    a = tone(tmp_path, "a C3.wav", 220)
+    out = gui(P, tmp_path, 'sample "%s" keys=D\nkeep_length off\n' % a,
+              ["focus Velocity", "type 10,50", "key enter", "list Samples"])
+    assert got(out, "list")[0][1].endswith("keys every D, velocity 10 to 50")
+
+
+def test_gui_several_note_names(P, tmp_path):
+    a = tone(tmp_path, "a C3.wav", 220)
+    out = gui(P, tmp_path, 'sample "%s"\nkeep_length off\n' % a,
+              ["focus Start key", "key enter", "type d f", "key enter", "read End key", "list Samples",
+               "state sample", "key enter", "type D# F", "key enter"])
+    v = [x[2] for x in got(out, "focus")]
+    assert v[1] == "every D and F" and got(out, "read")[0][1] == "every D and F"
+    assert got(out, "list")[0][1].endswith("keys every D and F, velocity 1 to 127")
+    assert got(out, "state")[0][0].endswith(" keys=D,F")
+    assert v[3] == "every D# and F"
+
+
+def test_gui_file_enter_adds(P, tmp_path):
+    d = tmp_path / "kit"
+    d.mkdir()
+    a, b, c = tone(d, "a C3.wav", 220), tone(d, "b D3.wav", 330), tone(d, "c E3.wav", 440)
+    out = gui(P, tmp_path, 'sample "%s" keys=C2..C3\nkeep_length off\n' % a,
+              ["focus File", "key down", "key enter", "list Samples", "read Sample", "read File", "key down",
+               "key down", "key enter", "list Samples", "state sample", "counts"])
+    names = lambda row: [x.split(",")[0] for x in row[1:]]
+    ls = got(out, "list")
+    assert names(ls[0]) == ["a C3.wav", "b D3.wav"]                 # b tried in a's place, Enter: a back, b added
+    assert ls[0][1].endswith("keys C2 to C3, velocity 1 to 127")     # a as it was
+    r = [x[1] for x in got(out, "read")]
+    assert r[0].startswith("a C3.wav") and r[1] == "a C3.wav"
+    assert names(ls[1]) == ["a C3.wav", "b D3.wav", "c E3.wav"]
+    assert len(got(out, "state")) == 3 and got(out, "counts")[0][0] == "beeps 0"
+
+
+def three_samples(tmp_path):
+    a, b, c = tone(tmp_path, "a C3.wav", 220), tone(tmp_path, "b D3.wav", 330), tone(tmp_path, "c E3.wav", 440)
+    return 'sample "%s"\nsample "%s"\nsample "%s"\nkeep_length off\n' % (a, b, c)
+
+
+def test_gui_samples_several_selected(P, tmp_path):
+    out = gui(P, tmp_path, three_samples(tmp_path),
+              ["focus Samples", "key down shift", "picked Samples", "read Sample", "focus Velocity", "type 10,50",
+               "key enter", "focus End key", "key enter", "type D F", "key enter", "focus Start key", "key end",
+               "list Samples"])
+    assert got(out, "picked")[0] == ["Samples", "0 1"]
+    assert got(out, "read")[0][1].startswith("b D3.wav")        # the one moved to is the Sample shown
+    rows = got(out, "list")[-1][1:]
+    assert rows[0].endswith("keys G9 to G9, velocity 10 to 50") and rows[1].endswith("keys G9 to G9, velocity 10 to 50")
+    assert rows[2].endswith("keys C-1 to G9, velocity 1 to 127")  # not selected: as it was
+    out = gui(P, tmp_path, three_samples(tmp_path),
+              ["focus Samples", "key down shift", "focus End key", "key enter", "type D F", "key enter",
+               "list Samples"])
+    rows = got(out, "list")[0][1:]
+    assert [r.split("keys ")[1].split(",")[0] for r in rows] == ["every D and F", "every D and F", "C-1 to G9"]
+
+
+def test_gui_samples_select_all_and_remove(P, tmp_path):
+    out = gui(P, tmp_path, three_samples(tmp_path),
+              ["focus Samples", "key a ctrl", "picked Samples", "focus Remove sample", "key enter", "list Samples",
+               "read Sample"])
+    assert got(out, "picked")[0] == ["Samples", "0 1 2"]
+    assert got(out, "list")[0] == ["Samples", "No samples loaded"]
+    assert got(out, "read")[0][1] == "No sample loaded"
+
+
+def test_gui_samples_ctrl_keys(P, tmp_path):
+    out = gui(P, tmp_path, three_samples(tmp_path),
+              ["focus Samples", "key down ctrl", "key down ctrl", "picked Samples", "read Sample", "key space ctrl",
+               "picked Samples", "key space ctrl", "picked Samples", "key delete", "list Samples",
+               "key down", "picked Samples"])
+    p = [x[1] for x in got(out, "picked")]
+    assert p[0] == "0"                                             # Ctrl+Down moves without selecting
+    assert got(out, "read")[0][1].startswith("c E3.wav")
+    assert p[1] == "0 2"                                           # Ctrl+Space adds the one it is on
+    assert p[2] == "0"                                             # and takes it away again
+    assert [x.split(",")[0] for x in got(out, "list")[0][1:]] == ["b D3.wav", "c E3.wav"]   # Delete: the picked
+    assert p[3] == "1"                                             # Down alone: just the next one
+
+
+def test_gui_add_selects_the_new_ones(P, tmp_path):
+    a = tone(tmp_path, "a C3.wav", 220)
+    (tmp_path / "more").mkdir()
+    tone(tmp_path / "more", "b D3.wav", 330), tone(tmp_path / "more", "c E3.wav", 440)
+    out = gui(P, tmp_path, P.script(a), browse_add(tmp_path / "more") + ["picked Samples"])
+    assert got(out, "picked")[0] == ["Samples", "1 2"]
+
+
+def test_gui_mode_is_each_samples(P, tmp_path):
+    """Mode and the pitch sliders show the selected sample's and set every picked one's."""
+    a, b, text = two_samples(tmp_path)                       # both in sample mode (the old instrument line)
+    out = gui(P, tmp_path, text, ["focus Mode", "say", "key down", "list Samples",          # only the first is picked
+                                  "focus Samples", "key down", "focus Mode", "say",       # the second: still sample
+                                  "focus Samples", "key a ctrl", "focus Mode", "key down", "key down", "list Samples",
+                                  "focus Pitch at start key", "key down", "list Samples"])
+    f = got(out, "focus")
+    lists = got(out, "list")
+    assert f[0][:3] == ["ComboBox", "Mode", "Sample"]
+    assert lists[0][1].endswith("velocity 1 to 127") and lists[0][2].endswith(", sample mode")   # note: no mode said
+    assert [x[:3] for x in f if x[1] == "Mode"][2] == ["ComboBox", "Mode", "Sample"]
+    assert all(", free mode, pitch " in x for x in lists[1][1:]), lists[1]
+    assert all(", free mode, pitch -13" in x for x in lists[2][1:]), lists[2]
+
+
+def test_gui_update_button(P, tmp_path, server):
+    """Update Samplosis checks, downloads and swaps in the newer .clap; the result takes the focus to be read."""
+    base, routes = server
+    routes["/latest"] = (200, release(base, "v99.0.0"))
+    routes["/dl/samplosis.clap"] = (200, new_clap())
+    target = tmp_path / "plug" / "samplosis.clap"
+    target.parent.mkdir()
+    target.write_bytes(b"MZ old")
+    out = gui(P, tmp_path, P.script(P.sample()),
+              ["focus Settings", "key enter", "focus Update Samplosis", "key space", "pump 3000", "say",
+               "focus Update Samplosis", "key space", "pump 3000", "say"],
+              env={"SAMPLOSIS_UPDATE_URL": base + "/latest", "SAMPLOSIS_UPDATE_TARGET": str(target)})
+    f = got(out, "focus")
+    assert f[-3] == ["Edit", "Update", "Installed Samplosis 99.0.0. Restart REAPER to use it"], out
+    assert f[-1] == f[-3]                                   # again: the same release, installed again
+    assert target.read_bytes() == new_clap()
+    assert (target.parent / "samplosis.clap.old").exists()

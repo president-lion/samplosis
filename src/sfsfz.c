@@ -3,10 +3,11 @@
    of samplosis.h for SFZ's logic. The player and voice then play it like any SoundFont.
 
    The text. Comments (// to the line's end and block comments) are blanked first. #define $NAME value is a textual
-   replacement on every later line (a value may use earlier defines, expanded when it is defined); #include "file"
-   reads another file in place, relative to the root .sfz's folder (as sfizz and ARIA read it) or, when it isn't
-   there, to the including file's, at most 16 deep, never one already being read (so a cycle stops), at most 4096
-   includes and 64 MB of text in all. Headers are <control>, <global>, <master>,
+   replacement on everything after it (a value may use earlier defines, expanded when it is defined, and ends where
+   an opcode's value would); #include "file" reads another file in place, looked for from the root .sfz's folder
+   and then the including file's, at most 16 deep, never one already being read (so a cycle stops), at most 4096
+   includes and 64 MB of text in all. Either directive may start any word of a line, not only the line, as
+   sforzando and sfizz read them. Headers are <control>, <global>, <master>,
    <group> and <region>, inheriting in that order (a <global> starts the master and group again from it, a
    <master> the group, and each <region> starts from the group); <curve>, <effect> and <midi> are read past (their
    opcodes do nothing here). An opcode is name=value, and a value runs to the next name= or header or the line's
@@ -101,14 +102,20 @@ enum {
 };
 
 enum { LOOP_NONE, LOOP_ONESHOT, LOOP_CONT, LOOP_SUSTAIN };   /* SFZ loop_mode */
-enum { LV_NONE, LV_CONTROL, LV_GLOBAL, LV_MASTER, LV_GROUP, LV_REGION, LV_OTHER };
+enum { LV_NONE, LV_CONTROL, LV_GLOBAL, LV_MASTER, LV_GROUP, LV_REGION, LV_OTHER, LV_CURVE };
 enum { F_PENDING, F_OK, F_MISSING, F_UNREADABLE };
 
 #define MAX_CCM 16                       /* controller modulations a region keeps */
 /* what a controller modulates (Opts.ccm): level (dB), pitch (cents), cutoff (cents), pan (percent), the amplitude
-   envelope's stages (seconds, sustain percent), the vibrato's depth (cents) and rate (Hz) */
+   envelope's stages (seconds, sustain percent), the vibrato's depth (cents) and rate (Hz), and amplitude (percent,
+   a factor: amplitude_onccN=X scales the level by X / 100 times the controller over 127, so CC 0 is silent),
+   amp_veltrack (percent) and width (percent), the last two set once from the controller's starting value.
+   CM_FOLDED marks one folded into the region's own values (a curve no modulator can draw). */
 enum { CM_GAIN, CM_PITCH, CM_CUTOFF, CM_PAN, CM_AMPEG0 /* delay; +1 attack ... +5 release */, CM_VIBDEPTH = CM_AMPEG0 + 6,
-       CM_VIBFREQ };
+       CM_VIBFREQ, CM_AMP, CM_VELTRACK, CM_WIDTH, CM_RESO /* the first filter's resonance, dB */,
+       CM_FILDEPTH, CM_PITCHDEPTH /* fileg_depth, pitcheg_depth (cents) */,
+       CM_MODENV0 /* the modulation envelope's stages, as CM_AMPEG0's: fileg_ when set, else pitcheg_ */,
+       CM_FOLDED = 255 };
 
 /* an LFO as SFZ gives it: Hz, seconds, and its depths (cents to pitch, dB to volume, cents to cutoff) */
 typedef struct { double freq, delay, pitch, volume, cutoff; } Lfo;
@@ -120,12 +127,36 @@ typedef struct {
   int lokey, hikey, lovel, hivel, keycenter;   /* keycenter -2: pitch_keycenter=sample, the file's own root */
   double keytrack, tune, transpose;            /* cents per key, cents, semitones */
   double volume, amplitude, pan, width, veltrack;   /* dB, percent, -100..100, percent, percent */
+  double lv_volume[3];                  /* global_volume, master_volume, group_volume (dB): added to volume, not replaced by it */
   int velcurve_n; uint8_t velset[128]; float velcurve[128];   /* amp_velcurve_N points given */
   double ampeg[6], fileg[6], pitcheg[6];       /* delay, attack, hold, decay (seconds), sustain (percent), release */
   double fileg_depth, pitcheg_depth;           /* cents */
   int fileg_set, pitcheg_set;
   int fil_type;                                /* SMP_FIL_*, or -1: a kind the voice can't do */
   double cutoff, resonance, fil_veltrack, fil_keytrack, fil_keycenter;   /* Hz (-1 none), dB, cents, cents/key */
+  /* the second filter and the EQ bands (SmpSfxDsp): fil2_type SMP_FIL_* (-1 one the voice can't do), cutoff2 Hz
+     (-1 none); eqN_freq Hz, eqN_bw octaves, eqN_gain dB; and their controllers (target SMP_XM_*, curve SFZ's) */
+  int fil2_type; double cutoff2, resonance2, fil2_keytrack, fil2_veltrack, fil2_keycenter;
+  double eqf[3], eqbw[3], eqg[3], eqv2f[3], eqv2g[3];
+  int nxm; struct { uint8_t cc, target, curve; double amount; } xm[SMP_XDSP_MODS];
+  /* flex envelopes by number (egN is flex[N - 1]; set: some opcode named it), as SmpSfFlexEg has them */
+  struct FlexO {
+    uint8_t set, npts, sustain, ntm, ndm;
+    double time[SMP_FLEX_PTS], level[SMP_FLEX_PTS]; uint8_t curve[SMP_FLEX_PTS];
+    double depth[4];
+    struct { uint8_t cc, pt; double amount; } tm[4];
+    struct { uint8_t cc, target; double amount; } dm[4];
+    double depth2; uint8_t dsmod;                 /* egN_cutoff2; samplosis_dsmod (Decent Sampler's modulators) */
+  } flex[SMP_FLEX_MAX];
+  /* LFOs by number (lfoN is lfo[N - 1]), as SmpSfFlexEg has them (kind 1); fsrc: lfoN_freq_lfoM's M, 0 none */
+  struct LfoO {
+    uint8_t set, wave, ndm, nlm; int fsrc;
+    double freq, delay, fade, phase, famount, depth[4];
+    struct { uint8_t cc, target; double amount; } dm[4];
+    struct { uint8_t cc, what; double amount; } lm[6];
+    double depth2; uint8_t dsmod; int srccc;     /* lfoN_cutoff2; samplosis_dsmod; samplosis_cc (its CC + 1, 0 none) */
+  } lfo[SMP_FLEX_MAX];
+  double offset_random; int ndelay_cc; struct { uint8_t cc; double amount; } delay_cc[2];   /* frames; seconds */
   Lfo amplfo, fillfo, pitchlfo, lfo1, lfo2;
   int lfo1_set, lfo2_set;
   double offset, end, loop_start, loop_end;    /* frames; end and the loop points -1 when not given */
@@ -135,6 +166,8 @@ typedef struct {
   int sw_lokey, sw_hikey, sw_last, sw_down, sw_up, sw_previous, sw_default;
   int ncc; uint8_t cc[4], cclo[4], cchi[4];
   int xfin_lokey, xfin_hikey, xfout_lokey, xfout_hikey, xfin_lovel, xfin_hivel, xfout_lovel, xfout_hivel, xf_curve;
+  /* controller crossfades: per controller and direction, lo and hi (-1 not given) */
+  int nxfcc; struct { uint8_t cc, out; int lo, hi; } xfcc[4]; int xf_cccurve;
   uint32_t group, off_by; int off_mode;
   double rt_decay; int polyphony, note_polyphony;
   double bend_up, bend_down; int bend_set;      /* cents */
@@ -145,7 +178,9 @@ typedef struct {
   int amp_keycenter;
   /* controllers modulating the region (gain_ccN, pitch_onccN, ampeg_decayccN...): the last one given per CC and
      target wins */
-  int nccm; struct { uint8_t cc, target; double amount; } ccm[MAX_CCM];
+  /* curve: the controller's curve (X_curveccN), 0 linear; SFZ's built-ins 1 bipolar, 2 and 3 their inverses, 4 x^2,
+     5 sqrt x, 6 sqrt (1 - x); others (and any a <curve> redefines) the file's own */
+  int nccm; struct { uint8_t cc, target, curve; double amount; } ccm[MAX_CCM];
   int layer;                                   /* samplosis_layer (Decent Sampler's knobs): cond.layer */
 } Opts;
 
@@ -182,7 +217,8 @@ typedef struct { char **s; int n, cap; } StrSet;
 typedef struct { wchar_t *lw; uint64_t size, mtime; Info in; } Cached;
 
 /* a region being built: its modulators (an offset into the pool) and its velocity curve (index, or -1) */
-typedef struct { SmpSfRegion r; int mod_off, nmod, curve; } Reg;
+typedef struct { SmpSfRegion r; int mod_off, nmod, curve, xd, fx, nfx; } Reg;   /* xd: its SmpSfxDsp in P.xds, -1 none;
+                                                            fx, nfx: its flex envelopes in P.fxs */
 
 typedef struct SfzBuild {
   SmpFont *f;
@@ -222,6 +258,8 @@ typedef struct SfzBuild {
   Reg *regs; int nr, capr; int too_many;
   SmpSfMod *mods; int nm, capm;
   float *curves; int nc, capc;
+  SmpSfxDsp *xds; int nxd, capxd;              /* the regions' second filters and EQs (add_xdsp) */
+  SmpSfFlexEg *fxs; int nfx, capfx, last_fx, last_nfx;   /* their flex envelopes (add_flex); the last set added */
   int swdef;                         /* the instrument's sw_default (the last given), -1 none */
   int oom;
   /* presets (sfz_preset): where each starts in regs and its name; none given is one preset named after the file */
@@ -231,7 +269,16 @@ typedef struct SfzBuild {
      shared reverb */
   SfKnobs **pk; int cappk;
   uint8_t unbound[16]; int no_rev_send;
+  /* CCs the file's own opcodes use (onccN, loccN, xfin_hiccN...; not set_ccN or labels), from the first pass, so
+     every region of the second knows: CC91 and CC93 used that way are the instrument's, not GM's effect sends */
+  uint8_t own_cc[16];
+  /* the file's <curve>s (curve_index, vNNN), from the first pass, since a <curve> may come after the regions that
+     use it; cur_curve is the one being read (-1 none) */
+  struct UCurve { int idx; float v[128]; uint8_t set[128]; } *ucv; int nucv, capucv, cur_curve;
 } P;
+
+static double curve_val(const P *p, int k, double x);
+static int custom_curve(const P *p, int k);
 
 /* ---- small helpers ---- */
 
@@ -376,6 +423,8 @@ static void opts_default(Opts *o) {
   o->keytrack = 100; o->amplitude = 100; o->width = 100; o->veltrack = 100;
   o->ampeg[4] = 100;                           /* ampeg_sustain 100 %; fileg_ and pitcheg_sustain 0 */
   o->fil_type = SMP_FIL_LP; o->cutoff = -1; o->fil_keycenter = 60;
+  o->fil2_type = SMP_FIL_LP; o->cutoff2 = -1; o->fil2_keycenter = 60;
+  o->eqf[0] = 50; o->eqf[1] = 500; o->eqf[2] = 5000; o->eqbw[0] = o->eqbw[1] = o->eqbw[2] = 1;   /* sfizz's defaults */
   o->end = o->loop_start = o->loop_end = -1; o->loop_mode = -1;
   o->trigger = SMP_TRIG_ATTACK; o->hirand = 1;
   o->sw_lokey = o->sw_hikey = o->sw_last = o->sw_down = o->sw_up = o->sw_previous = o->sw_default = -1;
@@ -424,8 +473,20 @@ static void add_ccm(P *p, Opts *o, const char *nm, int cc, int target, const cha
   double d; int i;
   if (!num(v, &d)) return;
   for (i = 0; i < o->nccm && !(o->ccm[i].cc == cc && o->ccm[i].target == target); i++) {}
-  if (i == o->nccm) { if (o->nccm >= MAX_CCM) { ignored(p, nm); return; } o->nccm++; }
+  if (i == o->nccm) { if (o->nccm >= MAX_CCM) { ignored(p, nm); return; } o->nccm++; o->ccm[i].curve = 0; }
   o->ccm[i].cc = (uint8_t)cc; o->ccm[i].target = (uint8_t)target; o->ccm[i].amount = d;
+}
+
+/* X_curveccN=K: the curve of X's modulation by CC N; given first, the modulation starts with no amount */
+static void set_ccm_curve(P *p, Opts *o, const char *nm, int cc, int target, const char *v) {
+  int i, k;
+  if (!inum(v, &k) || k < 0 || k > 255) { ignored(p, nm); return; }
+  for (i = 0; i < o->nccm && !(o->ccm[i].cc == cc && o->ccm[i].target == target); i++) {}
+  if (i == o->nccm) {
+    if (o->nccm >= MAX_CCM) { ignored(p, nm); return; }
+    o->nccm++; o->ccm[i].cc = (uint8_t)cc; o->ccm[i].target = (uint8_t)target; o->ccm[i].amount = 0;
+  }
+  o->ccm[i].curve = (uint8_t)k;
 }
 
 /* SFZ's controller opcodes, SFZ 1 and 2 spellings: 1 when nm was one */
@@ -439,19 +500,234 @@ static int cc_opcode(P *p, Opts *o, const char *nm, const char *v) {
     {"ampeg_decaycc", CM_AMPEG0 + 3}, {"ampeg_decay_oncc", CM_AMPEG0 + 3}, {"ampeg_sustaincc", CM_AMPEG0 + 4},
     {"ampeg_sustain_oncc", CM_AMPEG0 + 4}, {"ampeg_releasecc", CM_AMPEG0 + 5}, {"ampeg_release_oncc", CM_AMPEG0 + 5},
     {"pitchlfo_depthcc", CM_VIBDEPTH}, {"pitchlfo_depth_oncc", CM_VIBDEPTH}, {"pitchlfo_freqcc", CM_VIBFREQ},
-    {"pitchlfo_freq_oncc", CM_VIBFREQ},
+    {"pitchlfo_freq_oncc", CM_VIBFREQ}, {"amplitude_cc", CM_AMP}, {"amplitude_oncc", CM_AMP},
+    {"amp_veltrack_cc", CM_VELTRACK}, {"amp_veltrack_oncc", CM_VELTRACK}, {"width_cc", CM_WIDTH}, {"width_oncc", CM_WIDTH},
+    {"resonance_cc", CM_RESO}, {"resonance_oncc", CM_RESO},
+    {"fileg_depthcc", CM_FILDEPTH}, {"fileg_depth_oncc", CM_FILDEPTH}, {"pitcheg_depthcc", CM_PITCHDEPTH},
+    {"pitcheg_depth_oncc", CM_PITCHDEPTH},
+    {"fileg_delaycc", CM_MODENV0 + 0}, {"fileg_delay_oncc", CM_MODENV0 + 0},
+    {"fileg_attackcc", CM_MODENV0 + 1}, {"fileg_attack_oncc", CM_MODENV0 + 1},
+    {"fileg_holdcc", CM_MODENV0 + 2}, {"fileg_hold_oncc", CM_MODENV0 + 2},
+    {"fileg_decaycc", CM_MODENV0 + 3}, {"fileg_decay_oncc", CM_MODENV0 + 3},
+    {"fileg_sustaincc", CM_MODENV0 + 4}, {"fileg_sustain_oncc", CM_MODENV0 + 4},
+    {"fileg_releasecc", CM_MODENV0 + 5}, {"fileg_release_oncc", CM_MODENV0 + 5},
+    {"pitcheg_delaycc", CM_MODENV0 + 0}, {"pitcheg_delay_oncc", CM_MODENV0 + 0},
+    {"pitcheg_attackcc", CM_MODENV0 + 1}, {"pitcheg_attack_oncc", CM_MODENV0 + 1},
+    {"pitcheg_holdcc", CM_MODENV0 + 2}, {"pitcheg_hold_oncc", CM_MODENV0 + 2},
+    {"pitcheg_decaycc", CM_MODENV0 + 3}, {"pitcheg_decay_oncc", CM_MODENV0 + 3},
+    {"pitcheg_sustaincc", CM_MODENV0 + 4}, {"pitcheg_sustain_oncc", CM_MODENV0 + 4},
+    {"pitcheg_releasecc", CM_MODENV0 + 5}, {"pitcheg_release_oncc", CM_MODENV0 + 5},
   };
   int i, cc;
+  const char *cv;
   if ((cc = cc_suffix(nm, "set_cc")) >= 0) {   /* a level's set_cc (<control> is where it belongs): the same */
     double d; if (num(v, &d)) p->cc_init[cc] = (int16_t)clampi((int)floor(d + 0.5), 0, 127);
     return 1;
   }
-  if ((cc = cc_suffix(nm, "set_hdcc")) >= 0) {  /* the same as a fraction, 0 to 1 (SFZ v2, ARIA) */
-    double d; if (num(v, &d)) p->cc_init[cc] = (int16_t)clampi((int)floor(d * 127 + 0.5), 0, 127);
+  if ((cc = cc_suffix(nm, "set_hdcc")) >= 0) {   /* the same as a fraction, 0..1 (ARIA's high-resolution CC) */
+    double d; if (num(v, &d)) p->cc_init[cc] = (int16_t)clampi((int)floor(clampd(d, 0, 1) * 127 + 0.5), 0, 127);
     return 1;
+  }
+  if ((cv = strstr(nm, "_curvecc")) != NULL && o) {   /* X_curveccN: X's modulation by CC N, as X_onccN names it */
+    char base[64]; size_t L = (size_t)(cv - nm);
+    if (L + 6 < sizeof base && (cc = cc_suffix(cv + 1, "curvecc")) >= 0) {
+      memcpy(base, nm, L); memcpy(base + L, "_oncc", 6);
+      for (i = 0; i < (int)(sizeof T / sizeof *T); i++)
+        if (!strcmp(T[i].prefix, base)) { set_ccm_curve(p, o, nm, cc, T[i].target, v); return 1; }
+      if (!strcmp(base, "volume_oncc") || !strcmp(base, "gain_oncc")) { set_ccm_curve(p, o, nm, cc, CM_GAIN, v); return 1; }
+    }
+    return 0;
   }
   for (i = 0; i < (int)(sizeof T / sizeof *T); i++)
     if ((cc = cc_suffix(nm, T[i].prefix)) >= 0) { add_ccm(p, o, nm, cc, T[i].target, v); return 1; }
+  return 0;
+}
+
+/* a filter kind's name (fil_type, fil2_type): SMP_FIL_*, -1 for one the voice can't do */
+static int fil_kind(const char *v) {
+  if (ieq(v, "lpf_2p")) return SMP_FIL_LP;
+  if (ieq(v, "hpf_2p")) return SMP_FIL_HP;
+  if (ieq(v, "bpf_2p")) return SMP_FIL_BP;
+  if (ieq(v, "brf_2p")) return SMP_FIL_BR;
+  if (ieq(v, "lpf_1p")) return SMP_FIL_LP1;
+  if (ieq(v, "hpf_1p")) return SMP_FIL_HP1;
+  return -1;
+}
+
+#define IS_(s) (!strcmp(nm, s))
+/* a flex envelope's opcode, egN_...: 1 when nm was one this can play. egN_timeK, egN_levelK, egN_curveK (K a point,
+   0..SMP_FLEX_PTS-1), egN_sustain, egN_pitch / cutoff / volume / amplitude, and controllers on a point's time
+   (egN_timeK_onccN) or on a depth (egN_pitch_onccN), and egN_cutoff2 (the second filter). For Decent Sampler's
+   modulators (sfds.c), egN_samplosis_dsmod and lfoN_samplosis_dsmod tie one to the preset's modulator whose values
+   the player keeps live, and lfoN_samplosis_cc=N makes an LFO a controller's value instead (kind 2). egN_shapeK, egN_dynamic, egN_loop and controllers past 127
+   (ARIA's extended ones) aren't. */
+static int flex_opcode(P *p, Opts *o, const char *nm, const char *v) {
+  static const char *const tgn[4] = {"pitch", "cutoff", "volume", "amplitude"};
+  char *e; long n = strtol(nm + 2, &e, 10), k;
+  struct FlexO *x;
+  double d; int i, cc;
+  (void)p;
+  if (e == nm + 2 || *e != '_' || n < 1 || n > SMP_FLEX_MAX) return 0;
+  x = &o->flex[n - 1]; e++;
+  if (!strcmp(e, "cutoff2")) { if (num(v, &d)) { x->depth2 = d; x->set = 1; } return 1; }
+  if (!strcmp(e, "samplosis_dsmod")) { if (inum(v, &i)) { x->dsmod = (uint8_t)clampi(i, 0, 255); x->set = 1; } return 1; }
+  if (!strcmp(e, "sustain")) { if (inum(v, &i)) { x->sustain = (uint8_t)clampi(i, 0, SMP_FLEX_PTS - 1); x->set = 1; } return 1; }
+  for (i = 0; i < 4; i++) {
+    size_t L = strlen(tgn[i]);
+    if (!strncmp(e, tgn[i], L)) {
+      if (!e[L]) { if (num(v, &d)) { x->depth[i] = d; x->set = 1; } return 1; }
+      if ((cc = cc_suffix(e + L, "_oncc")) >= 0 || (cc = cc_suffix(e + L, "_cc")) >= 0 ||
+          ((!strcmp(e + L, "_oncc140") || !strcmp(e + L, "_oncc141")) && (cc = atoi(e + L + 5)) > 0)) {   /* ARIA's key delta */
+        int j;
+        if (!num(v, &d)) return 1;
+        for (j = 0; j < x->ndm && !(x->dm[j].cc == cc && x->dm[j].target == i); j++) {}
+        if (j == x->ndm) { if (x->ndm >= 4) return 0; x->ndm++; x->dm[j].cc = (uint8_t)cc; x->dm[j].target = (uint8_t)i; }
+        x->dm[j].amount = d; x->set = 1;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  if (!strncmp(e, "time", 4) || !strncmp(e, "level", 5) || !strncmp(e, "curve", 5)) {
+    int kind = e[0] == 't' ? 0 : e[0] == 'l' ? 1 : 2;
+    char *f;
+    k = strtol(e + (kind ? 5 : 4), &f, 10);
+    if (f == e + (kind ? 5 : 4) || k < 0 || k >= SMP_FLEX_PTS) return 0;
+    if (*f) {                                   /* egN_timeK_onccN */
+      int j;
+      if (kind != 0 || ((cc = cc_suffix(f, "_oncc")) < 0 && (cc = cc_suffix(f, "_cc")) < 0)) return 0;
+      if (!num(v, &d)) return 1;
+      for (j = 0; j < x->ntm && !(x->tm[j].cc == cc && x->tm[j].pt == k); j++) {}
+      if (j == x->ntm) { if (x->ntm >= 4) return 0; x->ntm++; x->tm[j].cc = (uint8_t)cc; x->tm[j].pt = (uint8_t)k; }
+      x->tm[j].amount = d; x->set = 1;
+      return 1;
+    }
+    if (kind == 2) { if (inum(v, &i)) x->curve[k] = (uint8_t)clampi(i, 0, 255); }
+    else if (num(v, &d)) { if (kind == 0) x->time[k] = d < 0 ? 0 : d; else x->level[k] = clampd(d, -1, 1); }
+    if (k + 1 > x->npts) x->npts = (uint8_t)(k + 1);
+    x->set = 1;
+    return 1;
+  }
+  return 0;
+}
+/* an LFO's opcode, lfoN_... (SFZ v2): 1 when nm was one this can play. lfoN_freq, lfoN_wave, lfoN_delay,
+   lfoN_fade, lfoN_phase and their controllers (_onccN / _ccN), lfoN_pitch / cutoff / volume / amplitude and
+   controllers on them, lfoN_cutoff2, and lfoN_freq_lfoM (another LFO on this one's rate). lfoN_pan, lfoN_eqK, lfoN_count, the
+   step sequencer and curves on its controllers aren't. */
+static int lfo_opcode(P *p, Opts *o, const char *nm, const char *v) {
+  static const char *const tgn[4] = {"pitch", "cutoff", "volume", "amplitude"};
+  static const char *const prm[4] = {"freq", "delay", "fade", "phase"};
+  char *e; long n = strtol(nm + 3, &e, 10);
+  struct LfoO *x;
+  double d; int i, cc;
+  (void)p;
+  if (e == nm + 3 || *e != '_' || n < 1 || n > SMP_FLEX_MAX) return 0;
+  x = &o->lfo[n - 1]; e++;
+  if (!strcmp(e, "cutoff2")) { if (num(v, &d)) { x->depth2 = d; x->set = 1; } return 1; }
+  if (!strcmp(e, "samplosis_dsmod")) { if (inum(v, &i)) { x->dsmod = (uint8_t)clampi(i, 0, 255); x->set = 1; } return 1; }
+  if (!strcmp(e, "samplosis_cc")) { if (inum(v, &i)) { x->srccc = clampi(i, 0, 127) + 1; x->set = 1; } return 1; }
+  if (!strcmp(e, "wave")) { if (inum(v, &i)) { x->wave = (uint8_t)clampi(i, 0, 7); x->set = 1; } return 1; }
+  for (i = 0; i < 4; i++) {
+    size_t L = strlen(tgn[i]);
+    if (!strncmp(e, tgn[i], L)) {
+      if (!e[L]) { if (num(v, &d)) { x->depth[i] = d; x->set = 1; } return 1; }
+      if ((cc = cc_suffix(e + L, "_oncc")) >= 0 || (cc = cc_suffix(e + L, "_cc")) >= 0) {
+        int j;
+        if (!num(v, &d)) return 1;
+        for (j = 0; j < x->ndm && !(x->dm[j].cc == cc && x->dm[j].target == i); j++) {}
+        if (j == x->ndm) { if (x->ndm >= 4) return 0; x->ndm++; x->dm[j].cc = (uint8_t)cc; x->dm[j].target = (uint8_t)i; }
+        x->dm[j].amount = d; x->set = 1;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  for (i = 0; i < 4; i++) {
+    size_t L = strlen(prm[i]);
+    if (!strncmp(e, prm[i], L)) {
+      if (!e[L]) {
+        if (num(v, &d)) {
+          if (i == SMP_LFO_FREQ) x->freq = d; else if (i == SMP_LFO_DELAY) x->delay = d;
+          else if (i == SMP_LFO_FADE) x->fade = d; else x->phase = d;
+          x->set = 1;
+        }
+        return 1;
+      }
+      if (i == SMP_LFO_FREQ && !strncmp(e + L, "_lfo", 4)) {   /* lfoN_freq_lfoM */
+        char *f; long m = strtol(e + L + 4, &f, 10);
+        if (f == e + L + 4 || *f || m < 1 || m > SMP_FLEX_MAX || m == n) return 0;
+        if (num(v, &d)) { x->fsrc = (int)m; x->famount = d; x->set = 1; }
+        return 1;
+      }
+      if ((cc = cc_suffix(e + L, "_oncc")) >= 0 || (cc = cc_suffix(e + L, "_cc")) >= 0) {
+        int j;
+        if (!num(v, &d)) return 1;
+        for (j = 0; j < x->nlm && !(x->lm[j].cc == cc && x->lm[j].what == i); j++) {}
+        if (j == x->nlm) { if (x->nlm >= 6) return 0; x->nlm++; x->lm[j].cc = (uint8_t)cc; x->lm[j].what = (uint8_t)i; }
+        x->lm[j].amount = d; x->set = 1;
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+/* The second filter's and the EQ's opcodes: 1 when nm was one. Each value X has its controllers in SFZ's two
+   spellings, X_onccN and X_ccN (the EQ's also XccN: eq1_freqcc80), and X_curveccN for their curve. */
+static int xdsp_opcode(P *p, Opts *o, const char *nm, const char *v) {
+  int tgt = -1, band = -1, cc, i, k;
+  const char *rest; double d; char w[64];
+  if (!strncmp(nm, "cutoff2", 7)) { tgt = SMP_XM_CUTOFF2; rest = nm + 7; }
+  else if (!strncmp(nm, "resonance2", 10)) { tgt = SMP_XM_RESO2; rest = nm + 10; }
+  else if (!strncmp(nm, "fil2_", 5)) {
+    if (IS_("fil2_type")) {
+      if ((o->fil2_type = fil_kind(v)) < 0) { snprintf(w, sizeof w, "fil2_type=%.40s", v); ignored(p, w); }
+    }
+    else if (IS_("fil2_keytrack")) num(v, &o->fil2_keytrack);
+    else if (IS_("fil2_keycenter")) { int kc; if (key(p, v, &kc) && kc >= 0) o->fil2_keycenter = kc; }
+    else if (IS_("fil2_veltrack")) num(v, &o->fil2_veltrack);
+    else return 0;
+    return 1;
+  }
+  else if (!strncmp(nm, "eq", 2) && nm[2] >= '1' && nm[2] <= '3' && nm[3] == '_') {
+    band = nm[2] - '1'; rest = nm + 4;
+    if (!strncmp(rest, "freq", 4)) { tgt = SMP_XM_EQFREQ + band; rest += 4; }
+    else if (!strncmp(rest, "bw", 2)) { tgt = SMP_XM_EQBW + band; rest += 2; }
+    else if (!strncmp(rest, "gain", 4)) { tgt = SMP_XM_EQGAIN + band; rest += 4; }
+    else if (!strcmp(rest, "vel2freq")) { num(v, &o->eqv2f[band]); return 1; }
+    else if (!strcmp(rest, "vel2gain")) { num(v, &o->eqv2g[band]); return 1; }
+    else return 0;                              /* eqN_type and the rest: ignored */
+  }
+  else return 0;
+  if (!*rest) {                                 /* the value itself */
+    if (!num(v, &d)) return 1;
+    if (tgt == SMP_XM_CUTOFF2) o->cutoff2 = d;
+    else if (tgt == SMP_XM_RESO2) o->resonance2 = d;
+    else if (tgt < SMP_XM_EQBW) o->eqf[band] = d;
+    else if (tgt < SMP_XM_EQGAIN) o->eqbw[band] = d;
+    else o->eqg[band] = d;
+    return 1;
+  }
+  if ((cc = cc_suffix(rest, "_curvecc")) >= 0) {
+    if (!inum(v, &k) || k < 0 || k > 255) { ignored(p, nm); return 1; }
+    for (i = 0; i < o->nxm && !(o->xm[i].cc == cc && o->xm[i].target == tgt); i++) {}
+    if (i == o->nxm) {
+      if (o->nxm >= SMP_XDSP_MODS) { ignored(p, nm); return 1; }
+      o->nxm++; o->xm[i].cc = (uint8_t)cc; o->xm[i].target = (uint8_t)tgt; o->xm[i].amount = 0;
+    }
+    o->xm[i].curve = (uint8_t)k;
+    return 1;
+  }
+  if ((cc = cc_suffix(rest, "_oncc")) >= 0 || (cc = cc_suffix(rest, "_cc")) >= 0 || (cc = cc_suffix(rest, "cc")) >= 0) {
+    if (!num(v, &d)) return 1;
+    for (i = 0; i < o->nxm && !(o->xm[i].cc == cc && o->xm[i].target == tgt); i++) {}
+    if (i == o->nxm) {
+      if (o->nxm >= SMP_XDSP_MODS) { ignored(p, nm); return 1; }
+      o->nxm++; o->xm[i].cc = (uint8_t)cc; o->xm[i].target = (uint8_t)tgt; o->xm[i].curve = 0;
+    }
+    o->xm[i].amount = d;
+    return 1;
+  }
   return 0;
 }
 
@@ -460,10 +736,54 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
   double d; int k, i;
   char w[64];
 #define IS(s) (!strcmp(nm, s))
+  if (p->collect && strncmp(nm, "set_cc", 6) && strncmp(nm, "set_hdcc", 8) && strncmp(nm, "label_cc", 8)) {   /* a CC of the file's own */
+    size_t n = strlen(nm), j = n;
+    while (j > 0 && nm[j - 1] >= '0' && nm[j - 1] <= '9') j--;
+    if (j < n && n - j <= 3 && j >= 2 && nm[j - 2] == 'c' && nm[j - 1] == 'c') {
+      int c = atoi(nm + j);
+      if (c >= 0 && c <= 127) p->own_cc[c >> 3] |= (uint8_t)(1 << (c & 7));
+    }
+  }
   if (!strncmp(nm, "samplosis_", 10)) {      /* the builder's own, fed by sfds.c for Decent Sampler's knobs */
     if (IS("samplosis_layer") && num(v, &d)) o->layer = clampi((int)d, 0, 65535);
     else if (IS("samplosis_unbind_cc") && num(v, &d) && d >= 0 && d <= 127) p->unbound[(int)d >> 3] |= (uint8_t)(1 << ((int)d & 7));
     else if (IS("samplosis_no_reverb_send")) p->no_rev_send = 1;
+    return;
+  }
+  if (!strncmp(nm, "xfin_", 5) || !strncmp(nm, "xfout_", 6)) {   /* controller crossfades: xfin_locc67=64 */
+    int out = nm[2] == 'o', hi; const char *s = nm + (out ? 6 : 5);
+    if ((!strncmp(s, "locc", 4) || !strncmp(s, "hicc", 4)) && s[4] >= '0' && s[4] <= '9') {
+      char *e; long n = strtol(s + 4, &e, 10);
+      hi = s[0] == 'h';
+      if (!*e && n >= 0 && n <= 127 && inum(v, &k)) {
+        for (i = 0; i < o->nxfcc && (o->xfcc[i].cc != n || o->xfcc[i].out != out); i++) {}
+        if (i == o->nxfcc) {
+          if (o->nxfcc >= 4) { ignored(p, nm); return; }        /* four controller crossfades a region */
+          o->xfcc[i].cc = (uint8_t)n; o->xfcc[i].out = (uint8_t)out; o->xfcc[i].lo = o->xfcc[i].hi = -1; o->nxfcc++;
+        }
+        if (hi) o->xfcc[i].hi = clampi(k, 0, 127); else o->xfcc[i].lo = clampi(k, 0, 127);
+        return;
+      }
+      ignored(p, nm);
+      return;
+    }
+  }
+  if (IS("xf_cccurve")) {
+    if (ieq(v, "power")) o->xf_cccurve = 0;
+    else if (ieq(v, "gain")) o->xf_cccurve = 1;
+    else { snprintf(w, sizeof w, "%s=%.40s", nm, v); ignored(p, w); }
+    return;
+  }
+  if (xdsp_opcode(p, o, nm, v)) return;           /* the second filter and the EQ (cutoff2_cc115 isn't cutoff_cc) */
+  if (nm[0] == 'e' && nm[1] == 'g' && nm[2] >= '0' && nm[2] <= '9' && flex_opcode(p, o, nm, v)) return;
+  if (nm[0] == 'l' && nm[1] == 'f' && nm[2] == 'o' && nm[3] >= '0' && nm[3] <= '9' && lfo_opcode(p, o, nm, v)) return;
+  if (IS("offset_random")) { num(v, &o->offset_random); return; }
+  if ((k = cc_suffix(nm, "delay_cc")) >= 0 || (k = cc_suffix(nm, "delay_oncc")) >= 0) {   /* seconds at the CC's 127 */
+    if (num(v, &d)) {
+      for (i = 0; i < o->ndelay_cc && o->delay_cc[i].cc != k; i++) {}
+      if (i == o->ndelay_cc) { if (i >= 2) { ignored(p, nm); return; } o->ndelay_cc++; o->delay_cc[i].cc = (uint8_t)k; }
+      o->delay_cc[i].amount = d;
+    }
     return;
   }
   if (strstr(nm, "cc") && cc_opcode(p, o, nm, v)) return;   /* the controller opcodes first: pitchlfo_depthccN isn't an LFO field */
@@ -488,6 +808,9 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
   if (IS("transpose")) { num(v, &o->transpose); return; }
   /* level and pan */
   if (IS("volume")) { num(v, &o->volume); return; }
+  if (IS("global_volume")) { num(v, &o->lv_volume[0]); return; }
+  if (IS("master_volume")) { num(v, &o->lv_volume[1]); return; }
+  if (IS("group_volume")) { num(v, &o->lv_volume[2]); return; }
   if (IS("amplitude")) { num(v, &o->amplitude); return; }
   if (IS("pan")) { num(v, &o->pan); return; }
   if (IS("width")) { num(v, &o->width); return; }
@@ -1094,6 +1417,9 @@ SMP_API void smp_sf_test_sfz_stats(int *probed, int *cached, int *wrote, char *p
   if (cached) *cached = (int)g_cached;
   if (wrote) *wrote = (int)g_wrote;
   if (path && cap > 0) snprintf(path, (size_t)cap, "%s", g_pcache_path);
+#ifndef _WIN32
+  if (path) for (char *c = path; *c; c++) if (*c == '\\') *c = '/';   /* as the file system has it (plat_posix.c) */
+#endif
 }
 
 static int pcache_path(const wchar_t *sfz, wchar_t *out, int cap) {
@@ -1111,6 +1437,50 @@ static int pcache_path(const wchar_t *sfz, wchar_t *out, int cap) {
   return MultiByteToWideChar(CP_UTF8, 0, file, -1, out, cap) > 0;
 }
 
+/* The file's names are UTF-16 (2 bytes a unit), as Windows' wchar_t is; on the Mac wchar_t is UTF-32, so names are
+   converted each way (a character past U+FFFF as a surrogate pair). u16_len: the units w takes; put: writes them;
+   get: n units back into out (cap characters), 0 when they don't decode */
+static size_t u16_len(const wchar_t *w) {
+#ifdef _WIN32
+  return wcslen(w);
+#else
+  size_t n = 0; for (; *w; w++) n += (uint32_t)*w > 0xFFFF ? 2 : 1;
+  return n;
+#endif
+}
+static void u16_put(uint8_t *q, const wchar_t *w, size_t units) {
+#ifdef _WIN32
+  memcpy(q, w, units * 2);
+#else
+  (void)units;
+  for (; *w; w++) {
+    uint32_t c = (uint32_t)*w;
+    if (c > 0xFFFF) { c -= 0x10000; uint16_t hi = (uint16_t)(0xD800 | (c >> 10)), lo = (uint16_t)(0xDC00 | (c & 0x3FF));
+                      q[0] = (uint8_t)hi; q[1] = (uint8_t)(hi >> 8); q[2] = (uint8_t)lo; q[3] = (uint8_t)(lo >> 8); q += 4; }
+    else { q[0] = (uint8_t)c; q[1] = (uint8_t)(c >> 8); q += 2; }
+  }
+#endif
+}
+static int u16_get(const uint8_t *q, size_t units, wchar_t *out) {   /* out: at least units + 1 */
+#ifdef _WIN32
+  memcpy(out, q, units * 2); out[units] = 0;
+  return 1;
+#else
+  size_t i, k = 0;
+  for (i = 0; i < units; i++) {
+    uint32_t c = (uint32_t)(q[2 * i] | q[2 * i + 1] << 8);
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < units) {
+      uint32_t d = (uint32_t)(q[2 * i + 2] | q[2 * i + 3] << 8);
+      if (d < 0xDC00 || d > 0xDFFF) return 0;
+      c = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00); i++;
+    } else if (c >= 0xD800 && c <= 0xDFFF) return 0;
+    out[k++] = (wchar_t)c;
+  }
+  out[k] = 0;
+  return 1;
+#endif
+}
+
 static void pcache_read(P *p, const wchar_t *sfz) {
   wchar_t path[WPATH]; HANDLE h; LARGE_INTEGER sz; uint8_t *b = NULL; DWORD got = 0; uint64_t at = 12; uint32_t n, k;
   if (!pcache_path(sfz, path, WPATH)) return;
@@ -1126,7 +1496,7 @@ static void pcache_read(P *p, const wchar_t *sfz) {
       if (at + 2 > got) break;
       L = le16(b + at);
       if (!L || at + 2 + (uint64_t)L * 2 + PCACHE_ENTRY > got || !(c->lw = malloc(((size_t)L + 1) * sizeof(wchar_t)))) break;
-      memcpy(c->lw, b + at + 2, (size_t)L * 2); c->lw[L] = 0;
+      if (!u16_get(b + at + 2, L, c->lw)) { free(c->lw); c->lw = NULL; break; }
       q = b + at + 2 + (size_t)L * 2;
       memcpy(&c->size, q, 8); memcpy(&c->mtime, q + 8, 8); q += 16;
       c->in.kind = (int)le32(q); c->in.enc = (int)le32(q + 4); c->in.channels = (int)le32(q + 8);
@@ -1165,14 +1535,14 @@ static void pcache_write(P *p, const wchar_t *sfz) {
   uint8_t *b; size_t cap = 12, at = 12; uint32_t n = 0; int k;
   HANDLE h; DWORD w = 0;
   if (!p->probed || !pcache_path(sfz, path, WPATH) || !smp_cache_ok(why, (int)sizeof why)) return;
-  for (k = 0; k < p->nfiles; k++) if (p->files[k].status == F_OK && p->files[k].lw) cap += 2 + wcslen(p->files[k].lw) * 2 + PCACHE_ENTRY;
+  for (k = 0; k < p->nfiles; k++) if (p->files[k].status == F_OK && p->files[k].lw) cap += 2 + u16_len(p->files[k].lw) * 2 + PCACHE_ENTRY;
   if (!(b = malloc(cap))) return;
   for (k = 0; k < p->nfiles && n < PCACHE_MAX_ENTRIES; k++) {
     const File *fl = &p->files[k]; size_t L; uint8_t *q;
-    if (fl->status != F_OK || !fl->lw || (L = wcslen(fl->lw)) == 0 || L > 65535) continue;
+    if (fl->status != F_OK || !fl->lw || (L = u16_len(fl->lw)) == 0 || L > 65535) continue;
     q = b + at;
     q[0] = (uint8_t)L; q[1] = (uint8_t)(L >> 8);
-    memcpy(q + 2, fl->lw, L * 2);
+    u16_put(q + 2, fl->lw, L);
     q += 2 + L * 2;
     memcpy(q, &fl->size, 8); memcpy(q + 8, &fl->mtime, 8); q += 16;
     {
@@ -1399,11 +1769,176 @@ static int add_curve(P *p, const Opts *o) {
   return p->nc++;
 }
 
+/* a controller's value before any MIDI: set_ccN's, else what a reset gives it (CC7 100, CC10 64, CC11 127, else 0) */
+static int cc_start(const P *p, int cc) {
+  if (p->cc_init[cc] >= 0) return p->cc_init[cc];
+  return cc == 7 ? 100 : cc == 10 ? 64 : cc == 11 ? 127 : 0;
+}
+
+/* the SF2 source a controller modulation's curve becomes (0x80 | cc with the polarity and direction bits), or -1
+   when no modulator source draws it: linear, bipolar and their inverses do; the rest are the region's own values */
+static int ccm_source(const P *p, int cc, int curve, int target) {
+  if (custom_curve(p, curve)) return -1;
+  if (target == CM_AMP) return curve == 0 || curve == 2 || curve == 4 || curve == 5 || curve == 6 ? 0x80 | cc : -1;
+  switch (curve) {
+    case 0: return 0x0080 | cc;
+    case 1: return 0x0280 | cc;                 /* bipolar */
+    case 2: return 0x0180 | cc;                 /* negative */
+    case 3: return 0x0380 | cc;
+    default: return -1;
+  }
+}
+
+/* Controller modulations a modulator can't draw (a <curve> of the file's, x^2 or sqrt on anything but amplitude),
+   and amp_veltrack_ccN and width_ccN, which have no SF2 generator a modulator could reach: their value at the
+   controller's starting position goes into the region's own (volume, tune, pan, cutoff, the envelope, amplitude,
+   amp_veltrack, width), and the modulation is dropped. The knob then doesn't move them; the instrument starts as
+   the file means it to. */
+static void fold_static(P *p, Opts *o) {
+  int k;
+  for (k = 0; k < o->nccm; k++) {
+    int cc = o->ccm[k].cc, tg = o->ccm[k].target, cv = o->ccm[k].curve;
+    double a = o->ccm[k].amount, c;
+    if (tg == CM_FOLDED || tg == CM_VIBFREQ) continue;   /* the vibrato's rate is set once already (see below) */
+    if (tg != CM_VELTRACK && tg != CM_WIDTH && ccm_source(p, cc, cv, tg) >= 0) continue;
+    c = curve_val(p, cv, cc_start(p, cc));
+    if (tg == CM_GAIN) o->volume += a * c;
+    else if (tg == CM_PITCH) o->tune += a * c;
+    else if (tg == CM_PAN) o->pan += a * c;
+    else if (tg == CM_CUTOFF) { if (o->cutoff > 0) o->cutoff *= pow(2.0, a * c / 1200.0); }
+    else if (tg >= CM_AMPEG0 && tg < CM_AMPEG0 + 6) {
+      int st = tg - CM_AMPEG0;
+      o->ampeg[st] += a * c;
+      if (o->ampeg[st] < 0) o->ampeg[st] = 0;
+      if (st == 4 && o->ampeg[st] > 100) o->ampeg[st] = 100;
+    }
+    else if (tg == CM_AMP) o->amplitude *= a / 100.0 * (c > 0 ? c : 0);
+    else if (tg == CM_VELTRACK) o->veltrack += a * c;
+    else if (tg == CM_WIDTH) o->width += a * c;
+    else if (tg == CM_RESO) o->resonance += a * c;
+    else if (tg == CM_FILDEPTH) { o->fileg_depth += a * c; o->fileg_set = 1; }
+    else if (tg == CM_PITCHDEPTH) { o->pitcheg_depth += a * c; o->pitcheg_set = 1; }
+    else if (tg >= CM_MODENV0 && tg < CM_MODENV0 + 6) {
+      double *e = o->fileg_set || !o->pitcheg_set ? o->fileg : o->pitcheg; int st = tg - CM_MODENV0;
+      e[st] += a * c;
+      if (e[st] < 0) e[st] = 0;
+      if (st == 4 && e[st] > 100) e[st] = 100;
+    }
+    else continue;                              /* the vibrato's depth: left as a linear modulator */
+    o->ccm[k].target = CM_FOLDED;
+  }
+}
+
+/* The region's second filter and EQ, as an SmpSfxDsp in p->xds (the same as the last one is shared): its index, -1
+   when it has neither, -2 out of memory. The second filter needs a cutoff2 and a kind the voice can do; a band is
+   heard when it has a gain, a vel2gain or a controller on its gain. Each controller's curve becomes 128 points in
+   one of the struct's curve slots (linear needs none); past the slots, a curve plays linear. */
+/* The region's flex envelopes into p->fxs (the same set as the last one is shared): *n of them from the returned
+   index; -2 out of memory. One counts when it has points and a depth (or a controller on one). */
+static int add_flex(P *p, const Opts *o, int *n) {
+  SmpSfFlexEg set[SMP_FLEX_MAX]; int i, j, m = 0;
+  *n = 0;
+  for (i = 0; i < SMP_FLEX_MAX; i++) {
+    const struct FlexO *x = &o->flex[i];
+    SmpSfFlexEg *g = &set[m];
+    int deep = x->ndm > 0 || x->depth2 != 0;
+    for (j = 0; j < 4; j++) if (x->depth[j] != 0) deep = 1;
+    if (!x->set || !x->npts || !deep) continue;
+    memset(g, 0, sizeof *g);
+    g->depth2 = (float)x->depth2; g->dsmod = x->dsmod;
+    g->npts = x->npts; g->sustain = (uint8_t)(x->sustain < x->npts ? x->sustain : x->npts - 1);
+    for (j = 0; j < x->npts; j++) { g->time[j] = (float)x->time[j]; g->level[j] = (float)x->level[j]; g->curve[j] = x->curve[j]; }
+    for (j = 0; j < 4; j++) g->depth[j] = (float)x->depth[j];
+    g->ntm = x->ntm; g->ndm = x->ndm;
+    for (j = 0; j < x->ntm; j++) { g->tm[j].cc = x->tm[j].cc; g->tm[j].pt = x->tm[j].pt; g->tm[j].amount = (float)x->tm[j].amount; }
+    for (j = 0; j < x->ndm; j++) { g->dm[j].cc = x->dm[j].cc; g->dm[j].target = x->dm[j].target; g->dm[j].amount = (float)x->dm[j].amount; }
+    m++;
+  }
+  {                                             /* then the LFOs (kind 1), lfoN_freq_lfoM by index in the set */
+    int at[SMP_FLEX_MAX];
+    for (i = 0; i < SMP_FLEX_MAX; i++) at[i] = -1;
+    for (i = 0; i < SMP_FLEX_MAX && m < SMP_FLEX_MAX; i++) {
+      const struct LfoO *x = &o->lfo[i];
+      SmpSfFlexEg *g = &set[m];
+      int deep = x->ndm > 0 || x->depth2 != 0;
+      for (j = 0; j < 4; j++) if (x->depth[j] != 0) deep = 1;
+      if (!x->set || !deep) continue;
+      memset(g, 0, sizeof *g);
+      g->depth2 = (float)x->depth2; g->dsmod = x->dsmod;
+      if (x->srccc) { g->kind = 2; g->cc = (uint8_t)(x->srccc - 1); g->fsrc = -1; for (j = 0; j < 4; j++) g->depth[j] = (float)x->depth[j]; at[i] = m++; continue; }
+      g->kind = 1; g->wave = x->wave; g->fsrc = -1; g->famount = (float)x->famount;
+      g->freq = (float)x->freq; g->delay = (float)x->delay; g->fade = (float)x->fade; g->phase = (float)x->phase;
+      for (j = 0; j < 4; j++) g->depth[j] = (float)x->depth[j];
+      g->ndm = x->ndm; g->nlm = x->nlm;
+      for (j = 0; j < x->ndm; j++) { g->dm[j].cc = x->dm[j].cc; g->dm[j].target = x->dm[j].target; g->dm[j].amount = (float)x->dm[j].amount; }
+      for (j = 0; j < x->nlm; j++) { g->lm[j].cc = x->lm[j].cc; g->lm[j].what = x->lm[j].what; g->lm[j].amount = (float)x->lm[j].amount; }
+      at[i] = m++;
+    }
+    for (i = 0; i < SMP_FLEX_MAX; i++)
+      if (at[i] >= 0 && o->lfo[i].fsrc > 0) {
+        int s = o->lfo[i].fsrc - 1;
+        if (at[s] < 0 && o->lfo[s].set) {       /* a rate-only LFO (no depth of its own): add it as one with none */
+          if (m >= SMP_FLEX_MAX) continue;
+          memset(&set[m], 0, sizeof set[m]);
+          set[m].kind = 1; set[m].wave = o->lfo[s].wave; set[m].fsrc = -1;
+          set[m].freq = (float)o->lfo[s].freq; set[m].delay = (float)o->lfo[s].delay;
+          set[m].fade = (float)o->lfo[s].fade; set[m].phase = (float)o->lfo[s].phase;
+          at[s] = m++;
+        }
+        if (at[s] >= 0) set[at[i]].fsrc = (int8_t)at[s];
+      }
+  }
+  if (!m) return -1;
+  *n = m;
+  if (p->nfx && p->last_nfx == m && !memcmp(p->fxs + p->last_fx, set, (size_t)m * sizeof *set)) return p->last_fx;
+  if (!grow((void **)&p->fxs, &p->capfx, p->nfx + m, sizeof *p->fxs)) { p->oom = 1; return -2; }
+  memcpy(p->fxs + p->nfx, set, (size_t)m * sizeof *set);
+  p->last_fx = p->nfx; p->last_nfx = m; p->nfx += m;
+  return p->last_fx;
+}
+
+static int add_xdsp(P *p, const Opts *o) {
+  SmpSfxDsp x; int b, i, j, any = 0, ncv = 0, cvk[SMP_XDSP_CURVES];
+  memset(&x, 0, sizeof x);
+  if (o->cutoff2 > 0 && o->fil2_type >= 0) {
+    x.fil2_on = 1; x.fil2_type = (uint8_t)o->fil2_type;
+    x.cutoff2 = (float)clampd(o->cutoff2, 1, 30000); x.resonance2 = (float)clampd(o->resonance2, 0, 40);
+    x.fil2_keytrack = (float)clampd(o->fil2_keytrack, -1200, 1200); x.fil2_veltrack = (float)clampd(o->fil2_veltrack, -9600, 9600);
+    x.fil2_keycenter = (uint8_t)clampi((int)o->fil2_keycenter, 0, 127);
+    any = 1;
+  }
+  for (b = 0; b < 3; b++) {
+    int m = 0;
+    for (i = 0; i < o->nxm; i++) if (o->xm[i].target == SMP_XM_EQGAIN + b && o->xm[i].amount != 0) m = 1;
+    x.eq[b].freq = (float)o->eqf[b]; x.eq[b].bw = (float)o->eqbw[b]; x.eq[b].gain = (float)o->eqg[b];
+    x.eq[b].vel2freq = (float)o->eqv2f[b]; x.eq[b].vel2gain = (float)o->eqv2g[b];
+    if (o->eqg[b] != 0 || o->eqv2g[b] != 0 || m) { x.eq_on[b] = 1; any = 1; }
+  }
+  if (!any) return -1;
+  for (i = 0; i < o->nxm && x.nmod < SMP_XDSP_MODS; i++) {
+    int tg = o->xm[i].target, cv = o->xm[i].curve, slot = -1;
+    if (o->xm[i].amount == 0) continue;
+    if (tg <= SMP_XM_RESO2 ? !x.fil2_on : !x.eq_on[(tg - SMP_XM_EQFREQ) % 3]) continue;
+    if (cv != 0 || custom_curve(p, cv)) {
+      for (j = 0; j < ncv && cvk[j] != cv; j++) {}
+      if (j == ncv && ncv < SMP_XDSP_CURVES) { cvk[ncv] = cv; for (b = 0; b < 128; b++) x.curves[ncv][b] = (float)curve_val(p, cv, b); ncv++; }
+      if (j < ncv) slot = j;
+    }
+    x.mod[x.nmod].cc = o->xm[i].cc; x.mod[x.nmod].target = (uint8_t)tg; x.mod[x.nmod].curve = (int8_t)slot;
+    x.mod[x.nmod].amount = (float)o->xm[i].amount;
+    x.nmod++;
+  }
+  if (p->nxd && !memcmp(&p->xds[p->nxd - 1], &x, sizeof x)) return p->nxd - 1;
+  if (!grow((void **)&p->xds, &p->capxd, p->nxd + 1, sizeof *p->xds)) { p->oom = 1; return -2; }
+  p->xds[p->nxd] = x;
+  return p->nxd++;
+}
+
 /* The region now complete in p->region: its sample, its generators (SF2 units; each conversion below) and
    conditions, as one region, or two for a stereo sample. The first pass only notes its sample file. */
 static void finish_region(P *p) {
   const Opts *o = &p->region;
-  File *fl; int fi, nch, ch, lm, uses_loop, nmod = 0, moff, curve = -1;
+  File *fl; int fi, nch, ch, lm, uses_loop, nmod = 0, moff, curve = -1, xd = -1, fx = -1, nfx = 0;
   int lokey, hikey, lovel, hivel;
   int64_t start, endx, ls_abs, le_abs;
   uint32_t at = 0, hf, rate;
@@ -1411,6 +1946,7 @@ static void finish_region(P *p) {
   SmpSfMod m[12 + MAX_CCM];
   double db, fc_raw;
   if (p->collect) { if (o->sample[0]) sample_file(p, o->sample); return; }
+  fold_static(p, &p->region);
   if (o->sw_default >= 0) p->swdef = o->sw_default;
   if (!o->sample[0] || p->too_many || p->oom) return;
   if (o->hikey < 0 || o->lokey > 127 || o->hivel < 0 || o->lovel > 127) return;   /* never plays */
@@ -1471,8 +2007,14 @@ static void finish_region(P *p) {
      initialAttenuation, whose centibels the voice takes times 0.4 (the EMU factor), so dB x -25, up to 144 dB;
      above 0 dB, which attenuation can't say, it is the condition gain 10^(dB / 20). amp_veltrack (percent, 100 by
      default) and amp_velcurve_N go to the conditions, which replace SF2's velocity-to-attenuation modulator. */
-  db = o->volume + (o->amplitude >= 100 ? (o->amplitude == 100 ? 0 : 20 * log10(o->amplitude / 100)) :
+  db = o->volume + o->lv_volume[0] + o->lv_volume[1] + o->lv_volume[2] + (o->amplitude >= 100 ? (o->amplitude == 100 ? 0 : 20 * log10(o->amplitude / 100)) :
                     o->amplitude <= 0 ? -144 : 20 * log10(o->amplitude / 100));
+  {                                             /* amplitude_onccN=X: its X / 100 here, the controller's part a modulator */
+    int k;
+    for (k = 0; k < o->nccm; k++)
+      if (o->ccm[k].target == CM_AMP && o->ccm[k].amount != 100)
+        db += o->ccm[k].amount <= 0 ? -144 : 20 * log10(o->ccm[k].amount / 100);
+  }
   db = clampd(db, -144, 24);
   if (db <= 0) r.gen[G_ATTEN] = (int16_t)clampi((int)floor(-db * 25 + 0.5), 0, 3600);
   else r.cond.gain = (float)pow(10.0, db / 20);
@@ -1525,7 +2067,7 @@ static void finish_region(P *p) {
     for (k = 0; k < o->nccm; k++) {
       /* pitchlfo_freqccN: the rate at the controller's set_cc value (SF2's rate is in cents, so a controller can't
          move it in Hz; the instrument's starting value counts) */
-      if (o->ccm[k].target == CM_VIBFREQ) bf += o->ccm[k].amount * (p->cc_init[o->ccm[k].cc] > 0 ? p->cc_init[o->ccm[k].cc] : 0) / 127.0;
+      if (o->ccm[k].target == CM_VIBFREQ) bf += o->ccm[k].amount * curve_val(p, o->ccm[k].curve, cc_start(p, o->ccm[k].cc));
       if (o->ccm[k].target == CM_VIBDEPTH && o->ccm[k].amount != 0) depth_cc = 1;
     }
     if (bf > 0 && (b->pitch != 0 || depth_cc)) {
@@ -1552,6 +2094,12 @@ static void finish_region(P *p) {
         int cc = base[k].src & 0x7F;
         if ((p->unbound[cc >> 3] >> (cc & 7)) & 1) continue;
         if (cc == 91 && p->no_rev_send) continue;
+        if ((cc == 91 || cc == 93) && ((p->own_cc[cc >> 3] >> (cc & 7)) & 1)) continue;   /* the instrument's own control */
+        if (cc == 10) {                         /* pan_oncc10 replaces the default pan, as in sfizz */
+          int j, own = 0;
+          for (j = 0; j < o->nccm; j++) if (o->ccm[j].cc == 10 && o->ccm[j].target == CM_PAN) own = 1;
+          if (own) continue;
+        }
         m[nmod++] = base[k];
       }
     }
@@ -1588,6 +2136,34 @@ static void finish_region(P *p) {
         else if (tg == CM_CUTOFF) { if (o->cutoff > 0 && o->fil_type >= 0) { dest = 8; amt = a; } }
         else if (tg == CM_PAN) { dest = 17; amt = a * 5; }
         else if (tg == CM_VIBDEPTH) { dest = 6; amt = a; }
+        else if (tg == CM_RESO) { if (o->cutoff > 0 && o->fil_type >= 0) { dest = 9; amt = a * 10; } }   /* dB as cB */
+        else if (tg == CM_FILDEPTH) { if (o->cutoff > 0 && o->fil_type >= 0) { dest = 11; amt = a; } }
+        else if (tg == CM_PITCHDEPTH) { dest = 7; amt = a; }
+        else if (tg >= CM_MODENV0 && tg < CM_MODENV0 + 6) {
+          /* as the amplitude envelope's: timecents between the stage at the controller's 0 and at its 127; the
+             sustain is SF2's 0.1 % steps of decrease */
+          const double *e = o->fileg_set || !o->pitcheg_set ? o->fileg : o->pitcheg; int st = tg - CM_MODENV0;
+          dest = G_DELAY_MODENV + st;
+          if (st == 4) amt = -10 * (clampd(e[4] + a, 0, 100) - clampd(e[4], 0, 100));
+          else {
+            double t0 = e[st] > 0.001 ? e[st] : 0.001, t1 = e[st] + a > 0.001 ? e[st] + a : 0.001;
+            amt = 1200.0 * log2(t1 / t0);
+          }
+        }
+        else if (tg == CM_AMP) {
+          /* the level times v / 127: the concave, negative curve's 480 cB make exactly that amplitude (960 make its
+             square, SF2's CC7 default), down to -48 dB at 0. CC7 and CC11 keep that default (sfizz's amplitude_oncc7
+             default is squared too), so only the X / 100 above changes them; a Decent Sampler knob's CC is unbound. */
+          /* amplitude_curveccN: 4 (x^2) is the concave curve's 960, 5 (sqrt x) its 240; 2 and 6, the inverses,
+             the concave curve rising (the positive direction) at 480 and 240 */
+          int cv = o->ccm[k].curve;
+          if (a > 0 && !((cc == 7 || cc == 11) && !((p->unbound[cc >> 3] >> (cc & 7)) & 1))) {
+            uint16_t src = (uint16_t)((cv == 2 || cv == 6 ? 0x0480 : 0x0580) | cc);
+            int16_t amtc = (int16_t)(cv == 4 ? 960 : cv == 5 || cv == 6 ? 240 : 480);
+            SmpSfMod w = {src, G_ATTEN, amtc, 0, 0}; m[nmod++] = w;
+          }
+          continue;
+        }
         else if (tg >= CM_AMPEG0 && tg < CM_AMPEG0 + 6) {
           int st = tg - CM_AMPEG0;
           dest = G_DELAY_VOLENV + st;
@@ -1600,7 +2176,11 @@ static void finish_region(P *p) {
           }
         }
         if (dest < 0 || amt == 0) continue;
-        { SmpSfMod w = {(uint16_t)(0x0080 | cc), (uint16_t)dest, (int16_t)clampi((int)floor(amt + 0.5), -32768, 32767), 0, 0}; m[nmod++] = w; }
+        {                                       /* the curve's source: linear, bipolar, inverted (ccm_source) */
+          int src = ccm_source(p, cc, o->ccm[k].curve, tg);
+          SmpSfMod w = {(uint16_t)(src >= 0 ? src : 0x0080 | cc), (uint16_t)dest, (int16_t)clampi((int)floor(amt + 0.5), -32768, 32767), 0, 0};
+          m[nmod++] = w;
+        }
       }
     }
     if ((moff = add_mods(p, m, nmod)) < 0) return;
@@ -1638,6 +2218,17 @@ static void finish_region(P *p) {
     c->xfin_lovel = (uint8_t)clampi(o->xfin_lovel, 0, 127); c->xfin_hivel = (uint8_t)clampi(o->xfin_hivel, 0, 127);
     c->xfout_lovel = (uint8_t)clampi(o->xfout_lovel, 0, 127); c->xfout_hivel = (uint8_t)clampi(o->xfout_hivel, 0, 127);
     c->xf_curve = (uint8_t)o->xf_curve;
+    {                                           /* SFZ's defaults for an end not given: xfin_ 0, xfout_ 127 */
+      int i2;
+      for (i2 = 0; i2 < o->nxfcc && i2 < 4; i2++) {
+        int d0 = o->xfcc[i2].out ? 127 : 0;
+        c->xfcc[i2].cc = o->xfcc[i2].cc; c->xfcc[i2].out = o->xfcc[i2].out;
+        c->xfcc[i2].lo = (uint8_t)(o->xfcc[i2].lo >= 0 ? o->xfcc[i2].lo : d0);
+        c->xfcc[i2].hi = (uint8_t)(o->xfcc[i2].hi >= 0 ? o->xfcc[i2].hi : d0);
+      }
+      c->xfcc_n = (uint8_t)(o->nxfcc < 4 ? o->nxfcc : 4);
+      c->xf_cccurve = (uint8_t)o->xf_cccurve;
+    }
     c->group = o->group; c->off_by = o->off_by; c->off_mode = (uint8_t)o->off_mode;
     c->rt_decay = (float)clampd(o->rt_decay, 0, 200);
     c->polyphony = (uint16_t)clampi(o->polyphony, 0, 65535);
@@ -1647,7 +2238,13 @@ static void finish_region(P *p) {
     c->amp_random = (float)clampd(o->amp_random, -96, 96); c->pitch_random = (float)clampd(o->pitch_random, 0, 9600);
     c->amp_keytrack = (float)clampd(o->amp_keytrack, -96, 12); c->amp_keycenter = (uint8_t)clampi(o->amp_keycenter, 0, 127);
     c->layer = (uint16_t)o->layer;
+    c->offset_random = (uint32_t)clampd(o->offset_random, 0, 4e9);
+    c->ndelay_cc = (uint8_t)o->ndelay_cc;
+    for (i = 0; i < o->ndelay_cc && i < 2; i++) { c->delay_cc[i].cc = o->delay_cc[i].cc; c->delay_cc[i].amount = (float)clampd(o->delay_cc[i].amount, -100, 100); }
   }
+
+  if ((xd = add_xdsp(p, o)) < -1) return;
+  if ((fx = add_flex(p, o, &nfx)) < -1) return;
 
   /* one region a channel: the sample from frame `at`, the address offsets relative to that sample (fine plus
      coarse, as the voice reads them), and the channel's pan; the second is the pair's follower */
@@ -1661,7 +2258,7 @@ static void finish_region(P *p) {
     if (!grow((void **)&p->regs, &p->capr, p->nr + 1, sizeof *p->regs)) { p->oom = 1; return; }
     sh = &p->shdr[sid];
     g = &p->regs[p->nr++];
-    g->r = r; g->mod_off = moff; g->nmod = nmod; g->curve = curve;
+    g->r = r; g->mod_off = moff; g->nmod = nmod; g->curve = curve; g->xd = xd; g->fx = fx; g->nfx = nfx;
     g->r.sample = sid;
     g->r.cond.pair = (uint8_t)(ch == 1);
     g->r.gen[53] = (int16_t)(sid < 32767 ? sid : 32767);
@@ -1678,6 +2275,55 @@ static void finish_region(P *p) {
 
 /* ---- the text ---- */
 
+/* an opcode of a <curve> (first pass): curve_index=K, vNNN=value */
+static void curve_opcode(P *p, const char *nm, const char *v) {
+  struct UCurve *u; double d; int k;
+  if (p->cur_curve < 0 || p->cur_curve >= p->nucv) return;
+  u = &p->ucv[p->cur_curve];
+  if (!strcmp(nm, "curve_index")) { if (inum(v, &k) && k >= 0 && k <= 255) u->idx = k; return; }
+  if (nm[0] == 'v' && nm[1] >= '0' && nm[1] <= '9') {
+    char *e; long n = strtol(nm + 1, &e, 10);
+    if (!*e && n >= 0 && n <= 127 && num(v, &d)) { u->v[n] = (float)d; u->set[n] = 1; }
+  }
+}
+
+/* curve K at controller value x (0..127): the file's <curve> of that index when it has one (linear between its
+   points; 0 at 0 and 1 at 127 unless given), else SFZ's built-ins, else linear */
+static double curve_val(const P *p, int k, double x) {
+  int i;
+  double t = clampd(x, 0, 127) / 127.0;
+  for (i = p->nucv - 1; i >= 0; i--) {
+    const struct UCurve *u = &p->ucv[i];
+    if (u->idx == k) {                          /* the 128 points, as add_curve fills amp_velcurve_N's */
+      double c[128], lv = u->set[0] ? u->v[0] : 0, f;
+      int j, last = 0, xi;
+      c[0] = lv;
+      for (j = 1; j < 128; j++) {
+        if (u->set[j] || j == 127) {
+          double nv = u->set[j] ? u->v[j] : 1; int q;
+          for (q = last; q <= j; q++) c[q] = lv + (nv - lv) * (q - last) / (j - last);
+          last = j; lv = nv;
+        }
+      }
+      xi = (int)floor(clampd(x, 0, 127)); f = clampd(x, 0, 127) - xi;
+      return xi >= 127 ? c[127] : c[xi] + (c[xi + 1] - c[xi]) * f;
+    }
+  }
+  switch (k) {
+    case 1: return 2 * t - 1;
+    case 2: return 1 - t;
+    case 3: return 1 - 2 * t;
+    case 4: return t * t;
+    case 5: return sqrt(t);
+    case 6: return sqrt(1 - t);
+    default: return t;
+  }
+}
+static int custom_curve(const P *p, int k) {
+  int i; for (i = 0; i < p->nucv; i++) if (p->ucv[i].idx == k) return 1;
+  return 0;
+}
+
 static void header(P *p, const char *s, size_t n) {
   char h[40]; size_t i;
   while (n && ws(*s)) { s++; n--; }
@@ -1691,7 +2337,15 @@ static void header(P *p, const char *s, size_t n) {
   else if (!strcmp(h, "master")) { p->master = p->global; p->group = p->master; p->level = LV_MASTER; }
   else if (!strcmp(h, "group")) { p->group = p->master; p->level = LV_GROUP; }
   else if (!strcmp(h, "region")) { p->region = p->group; p->level = LV_REGION; }
-  else if (!strcmp(h, "curve") || !strcmp(h, "effect") || !strcmp(h, "midi")) p->level = LV_OTHER;
+  else if (!strcmp(h, "curve")) {                /* read in the first pass (curve_opcode), passed over in the second */
+    p->level = LV_OTHER; p->cur_curve = -1;
+    if (p->collect) {
+      if (!grow((void **)&p->ucv, &p->capucv, p->nucv + 1, sizeof *p->ucv)) { p->oom = 1; return; }
+      memset(&p->ucv[p->nucv], 0, sizeof *p->ucv); p->ucv[p->nucv].idx = -1;
+      p->cur_curve = p->nucv++; p->level = LV_CURVE;
+    }
+  }
+  else if (!strcmp(h, "effect") || !strcmp(h, "midi")) p->level = LV_OTHER;
   else { char t[48]; snprintf(t, sizeof t, "<%s>", h); ignored(p, t); p->level = LV_OTHER; }
 }
 
@@ -1711,7 +2365,8 @@ static void opcode_at(P *p, const char *name, size_t nn, const char *v, size_t v
     case LV_MASTER: opcode(p, &p->master, nm, p->val); p->group = p->master; break;
     case LV_GROUP: opcode(p, &p->group, nm, p->val); break;
     case LV_REGION: opcode(p, &p->region, nm, p->val); break;
-    default: break;                  /* before any header, or in <curve>, <effect>, <midi>: nothing to do */
+    case LV_CURVE: curve_opcode(p, nm, p->val); break;
+    default: break;                 /* before any header, or in <curve>, <effect>, <midi>: nothing to do */
   }
 }
 
@@ -1784,30 +2439,91 @@ static void include(P *p, const char *s, size_t n, const wchar_t *dir, int depth
   for (k = 0; name[k]; k++) if (name[k] == '/') name[k] = '\\';
   if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, rel, WPATH) &&
       !MultiByteToWideChar(CP_ACP, 0, name, -1, rel, WPATH)) return;
-  if ((rel[0] && rel[1] == L':') || rel[0] == L'\\') {
-    if (wcslen(rel) >= WPATH) return;
-    wcscpy(w, rel);
-    fn = GetFullPathNameW(w, WPATH, full, NULL);
-    if (!fn || fn >= WPATH) return;
-  } else {                       /* relative: from the root .sfz's folder (as sfizz and ARIA read it), else from the
-                                    including file's */
-    const wchar_t *from[2] = {p->root_dir, dir};
-    for (k = 0; k < 2; k++) {
-      if (k == 1 && !wcscmp(dir, p->root_dir)) return;   /* the same folder: already tried */
-      if (_snwprintf(w, WPATH - 1, L"%ls%ls", from[k], rel) < 0) continue;   /* too long: never cut short */
-      w[WPATH - 1] = 0;
-      fn = GetFullPathNameW(w, WPATH, full, NULL);
-      if (!fn || fn >= WPATH) continue;
-      if (GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES) break;
-    }
-    if (k == 2) return;          /* in neither: a missing include is skipped */
+  if ((rel[0] && rel[1] == L':') || rel[0] == L'\\') { if (wcslen(rel) >= WPATH) return; wcscpy(w, rel); }
+  else {
+    /* the root .sfz's folder first, as sforzando and sfizz look (Data\group.txt including "Data/region.txt"),
+       then the including file's own folder */
+    wchar_t root[WPATH], *sl; DWORD at;
+    wcsncpy(root, p->stack[0], WPATH - 1); root[WPATH - 1] = 0;
+    sl = wcsrchr(root, L'\\');
+    if (sl) sl[1] = 0; else root[0] = 0;
+    if (_snwprintf(w, WPATH - 1, L"%ls%ls", root, rel) < 0) return;   /* too long: never cut short */
+    w[WPATH - 1] = 0;
+    at = GetFileAttributesW(w);
+    if ((at == INVALID_FILE_ATTRIBUTES || (at & FILE_ATTRIBUTE_DIRECTORY)) &&
+        _snwprintf(w, WPATH - 1, L"%ls%ls", dir, rel) < 0) return;
   }
+  w[WPATH - 1] = 0;
+  fn = GetFullPathNameW(w, WPATH, full, NULL);
+  if (!fn || fn >= WPATH) return;
   process_file(p, full, depth + 1, why, (int)sizeof why);   /* a missing or bad include is skipped */
 }
 
-/* the headers and opcodes of a line, or of a part of one between #include directives (expanded already) */
-static void opcodes(P *p, const char *s, size_t n) {
+/* 7 or 8 when a #define or #include starts s (n bytes), not followed by more of a name; else 0 */
+static size_t directive_at(const char *s, size_t n) {
+  if (n >= 7 && !memcmp(s, "#define", 7) && (n == 7 || !namech(s[7]))) return 7;
+  if (n >= 8 && !memcmp(s, "#include", 8) && (n == 8 || !namech(s[8]))) return 8;
+  return 0;
+}
+
+/* where a value starting at i ends: a header, or a space before the next name=, header or directive, or the line's
+   end (trailing spaces left for the caller to trim) */
+static size_t value_end(const char *s, size_t n, size_t i) {
+  while (i < n) {
+    if (s[i] == '<') break;
+    if (ws(s[i])) {
+      size_t j = i, k;
+      while (j < n && ws(s[j])) j++;
+      if (j >= n || s[j] == '<' || directive_at(s + j, n - j)) break;
+      for (k = j; k < n && namech(s[k]); k++) {}
+      if (k > j && k < n && s[k] == '=') break;
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return i;
+}
+
+static void do_text(P *p, const char *s, size_t n);
+
+/* one line (n bytes, no newline). A #define or #include may start the line or any word in it (sforzando and sfizz
+   read '<region> #define $KEY 60 lokey=59 #include "x.txt"'), so the line is taken in order: the text before a
+   directive, the directive, then the rest, which sees what the directive defined or read. A define's value ends
+   where an opcode's would, so it may hold spaces; a # that starts no directive stays in a value (sample=a #1.wav). */
+static void do_line(P *p, const char *s, size_t n, const wchar_t *dir, int depth) {
   size_t i = 0;
+  while (i < n && !p->oom) {
+    size_t d = i, L = 0;
+    for (; d < n; d++) if (s[d] == '#' && (d == 0 || ws(s[d - 1])) && (L = directive_at(s + d, n - d))) break;
+    if (d > i) do_text(p, s + i, d - i);
+    if (d >= n) break;
+    if (L == 7) {                                   /* #define $NAME value */
+      size_t a = d + 7, e;
+      while (a < n && ws(s[a])) a++;
+      if (a < n && s[a] == '$') for (a++; a < n && namech(s[a]) && s[a] != '$'; a++) {}
+      while (a < n && ws(s[a])) a++;
+      if (a < n && s[a] == '<') for (e = a; e < n && !ws(s[e]); e++) {}   /* a header as the value: one word */
+      else e = value_end(s, n, a);
+      define(p, s + d + 7, e - d - 7);
+      i = e;
+    } else {                                        /* #include "file" (or a bare name, to the next space) */
+      size_t a = d + 8, b;
+      while (a < n && ws(s[a])) a++;
+      if (a < n && s[a] == '"') { for (b = a + 1; b < n && s[b] != '"'; b++) {} if (b < n) b++; }
+      else for (b = a; b < n && !ws(s[b]); b++) {}
+      if (p->ndef) include(p, p->line, expand(p, s + a, b - a, p->line, MAX_LINE), dir, depth);
+      else include(p, s + a, b - a, dir, depth);
+      i = b;
+    }
+  }
+}
+
+/* text with no directive in it: headers and opcodes, after the defines are replaced */
+static void do_text(P *p, const char *s, size_t n) {
+  size_t i;
+  if (p->ndef && memchr(s, '$', n)) { n = expand(p, s, n, p->line, MAX_LINE); s = p->line; }
+  i = 0;
   while (i < n && !p->oom) {
     size_t a, nn, vs, ve;
     while (i < n && ws(s[i])) i++;
@@ -1824,66 +2540,10 @@ static void opcodes(P *p, const char *s, size_t n) {
     if (i >= n || s[i] != '=') continue;            /* not name=value: skipped */
     nn = i - a;
     vs = ++i;
-    while (i < n) {                                 /* the value runs to the next name= or header */
-      if (s[i] == '<') break;
-      if (ws(s[i])) {
-        size_t j = i, k;
-        while (j < n && ws(s[j])) j++;
-        if (j >= n || s[j] == '<') break;
-        for (k = j; k < n && namech(s[k]); k++) {}
-        if (k > j && k < n && s[k] == '=') break;
-        i = j;
-        continue;
-      }
-      i++;
-    }
+    i = value_end(s, n, i);                         /* the value runs to the next name= or header */
     for (ve = i; ve > vs && ws(s[ve - 1]); ve--) {}
     if (nn) opcode_at(p, s + a, nn, s + vs, ve - vs);
   }
-}
-
-/* where the next #define or #include starts (at the line's start or after a space or a header's '>'), or n */
-static size_t next_directive(const char *s, size_t n, size_t from) {
-  size_t k;
-  for (k = from; k + 7 <= n; k++)
-    if (s[k] == '#' && (k == 0 || ws(s[k - 1]) || s[k - 1] == '>') &&
-        (!memcmp(s + k, "#define", 7) || (k + 8 <= n && !memcmp(s + k, "#include", 8)))) return k;
-  return n;
-}
-
-/* one line (n bytes, no newline): headers, opcodes, #define and #include in any mix, read left to right as sfizz
-   reads them: "<group> #include "x.txt" lovel=1", or "#define $a 1  #define $b 2". A #define's value runs to the
-   next directive or the line's end; an #include's name is "quoted" or runs to the next space. Each part is expanded
-   with the defines made before it. */
-static void do_line(P *p, const char *s, size_t n, const wchar_t *dir, int depth) {
-  size_t a, q, e, m; char *c;
-  if (next_directive(s, n, 0) == n) {               /* the usual line: no directives */
-    if (p->ndef && memchr(s, '$', n)) { n = expand(p, s, n, p->line, MAX_LINE); s = p->line; }
-    opcodes(p, s, n);
-    return;
-  }
-  if (!(c = malloc(n))) { p->oom = 1; return; }   /* a copy: expanding and an include's own lines use p->line */
-  memcpy(c, s, n);
-  for (a = 0; a < n && !p->oom && !cancelled(p); a = e) {
-    q = next_directive(c, n, a);
-    if (q > a) {                                    /* headers and opcodes before it */
-      if (p->ndef && memchr(c + a, '$', q - a)) { m = expand(p, c + a, q - a, p->line, MAX_LINE); opcodes(p, p->line, m); }
-      else opcodes(p, c + a, q - a);
-    }
-    if (q == n) break;
-    if (c[q + 1] == 'd') {                          /* #define: to the next directive */
-      e = next_directive(c, n, q + 7);
-      define(p, c + q + 7, e - q - 7);
-      continue;
-    }
-    e = q + 8;                                      /* #include: past the name */
-    while (e < n && ws(c[e])) e++;
-    if (e < n && c[e] == '"') { e++; while (e < n && c[e] != '"') e++; if (e < n) e++; }
-    else while (e < n && !ws(c[e])) e++;
-    if (p->ndef && memchr(c + q + 8, '$', e - q - 8)) { m = expand(p, c + q + 8, e - q - 8, p->line, MAX_LINE); include(p, p->line, m, dir, depth); }
-    else include(p, c + q + 8, e - q - 8, dir, depth);
-  }
-  free(c);
 }
 
 /* comments blanked in place (// to the line's end, block comments), newlines kept */
@@ -1978,6 +2638,7 @@ static void free_parser(P *p) {
   free(p->def_name); free(p->def_val); free(p->def_slot);
   free(p->line); free(p->val); free(p->tmp);
   strset_free(&p->ign); strset_free(&p->badpath);
+  free(p->ucv); p->ucv = NULL;
   for (i = 0; i < p->nfiles; i++) {
     Head *h = p->files[i].heads;
     while (h) { Head *nx = h->next; free(h); h = nx; }
@@ -1987,7 +2648,7 @@ static void free_parser(P *p) {
   for (i = 0; i < p->ncache; i++) free(p->cache[i].lw);
   free(p->cache); free(p->cslot);
   if (p->paths) for (i = 0; i < p->npaths; i++) free(p->paths[i]);
-  free(p->paths); free(p->shdr); free(p->src); free(p->regs); free(p->mods); free(p->curves); free(p->pre);
+  free(p->paths); free(p->shdr); free(p->src); free(p->regs); free(p->mods); free(p->curves); free(p->xds); free(p->fxs); free(p->pre);
   if (p->pk) for (i = 0; i < p->cappk; i++) sf_knobs_free(p->pk[i]);
   free(p->pk);
 }
@@ -2074,6 +2735,8 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
   if (add_path(p, path) != 0) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }   /* paths[0]: the .sfz */
 
   /* the first pass collects the files, which are probed (the probe cache first) before the second builds */
+  memset(p->own_cc, 0, sizeof p->own_cc);
+  p->nucv = 0; p->cur_curve = -1;
   p->collect = 1;
   if (!feed(p, ctx, full, why, wcap)) goto done;
   if (p->level == LV_REGION) finish_region(p);
@@ -2129,6 +2792,9 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
      modulator lists and velocity curves */
   if (p->swdef >= 0) for (i = 0; i < p->nr; i++) p->regs[i].r.cond.sw_default = (int8_t)p->swdef;
   for (i = 0; i < 128; i++) { f->cc_init[i] = p->cc_init[i]; if (p->cc_init[i] >= 0) f->has_cc_init = 1; }
+  /* No send to the shared reverb until the music asks (CC91): SFZ players (sfizz, sforzando) have no reverb of
+     their own, so GM's default send of 40 put a reverb on every instrument that its author never heard */
+  if (f->cc_init[91] < 0) { f->cc_init[91] = 0; f->has_cc_init = 1; }
   f->version = 2;
   if (!p->npre) {                               /* one preset, named after the file */
     const char *b = p->root_name, *dot = strrchr(b, '.');
@@ -2155,14 +2821,20 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
   {
     size_t sreg = (size_t)p->nr * sizeof(SmpSfRegion), sst = ((size_t)p->npre + 1) * sizeof(int);
     size_t smod = (size_t)p->nm * sizeof(SmpSfMod), mod_at = (sreg + sst + 7) & ~(size_t)7;
-    size_t cur_at = (mod_at + smod + 7) & ~(size_t)7, total = cur_at + (size_t)p->nc * 128 * sizeof(float);
+    size_t cur_at = (mod_at + smod + 7) & ~(size_t)7, xd_at = (cur_at + (size_t)p->nc * 128 * sizeof(float) + 7) & ~(size_t)7;
+    size_t fx_at = (xd_at + (size_t)p->nxd * sizeof(SmpSfxDsp) + 7) & ~(size_t)7;
+    size_t total = fx_at + (size_t)p->nfx * sizeof(SmpSfFlexEg);
     char *block = calloc(1, total ? total : 1);
-    SmpSfMod *mods; float *curves;
+    SmpSfMod *mods; float *curves; SmpSfxDsp *xds; SmpSfFlexEg *fxs;
     if (!block) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }
     f->regions = (SmpSfRegion *)block;
     f->rstart = (int *)(block + sreg);
     mods = (SmpSfMod *)(block + mod_at);
     curves = (float *)(block + cur_at);
+    xds = (SmpSfxDsp *)(block + xd_at);
+    if (p->nxd) memcpy(xds, p->xds, (size_t)p->nxd * sizeof *xds);
+    fxs = (SmpSfFlexEg *)(block + fx_at);
+    if (p->nfx) memcpy(fxs, p->fxs, (size_t)p->nfx * sizeof *fxs);
     if (smod) memcpy(mods, p->mods, smod);
     if (p->nc) memcpy(curves, p->curves, (size_t)p->nc * 128 * sizeof(float));
     for (i = 0; i < p->nr; i++) {
@@ -2171,6 +2843,9 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
       r->imod = mods + p->regs[i].mod_off; r->nimod = p->regs[i].nmod;
       r->pmod = NULL; r->npmod = 0;
       r->cond.amp_velcurve = p->regs[i].curve >= 0 ? curves + (size_t)p->regs[i].curve * 128 : NULL;
+      r->cond.xdsp = p->regs[i].xd >= 0 ? xds + p->regs[i].xd : NULL;
+      r->cond.flex = p->regs[i].fx >= 0 ? fxs + p->regs[i].fx : NULL;
+      r->cond.nflex = (uint8_t)(p->regs[i].fx >= 0 ? p->regs[i].nfx : 0);
     }
     for (i = 0; i < p->npre; i++) f->rstart[i] = p->pre[i].start;
     f->rstart[p->npre] = p->nr;

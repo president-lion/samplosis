@@ -43,8 +43,8 @@
    - Random (lorand, hirand): one draw in [0, 1) per note-on (xorshift32, seeded the same in every new synth;
      smp_synth_test_seed), shared by every region of the note; a region plays when lorand <= draw < hirand (or
      hirand is 1 or more). A note's release triggers use its note-on's draw.
-   - Keyswitches: keys in a region's sw_lokey..sw_hikey, and its sw_last key, set the channel's last keyswitch;
-     those keys never sound (sf_preset_swmask). sw_last plays when the last keyswitch (or, before any since the
+   - Keyswitches: a region's sw_last key (sw_lokey..sw_hikey alone switches nothing, as in sfizz) sets the
+     channel's last keyswitch; those keys never sound (sf_preset_swmask). sw_last plays when the last keyswitch (or, before any since the
      channel's preset was chosen, the region's sw_default) is that key; sw_down and sw_up test whether that key is
      down now (any key, a keyswitch or not); sw_previous whether the channel's previous note-on (keyswitches too)
      was that key.
@@ -131,6 +131,8 @@ typedef struct {
   uint8_t ksost[128];             /* the sostenuto pedal caught the key */
   int sw_last;                    /* the last keyswitch pressed, -1 none */
   int prev_key;                   /* the previous note-on's key, -1 none */
+  int drum;                       /* the channel plays drums (a drum bank asked for, or its preset's bank): not
+                                     panned by key */
 } Chan;
 
 /* Round-robin counters: n per channel (by the channel preset's set ids) and n event stamps, in one allocation.
@@ -154,6 +156,7 @@ typedef struct {
   int partner; uint64_t partner_vid;   /* the other half of a stereo pair (SmpSfCond.pair), -1 none */
   uint32_t ev;                    /* the note event (serial) that started it */
   int kslot;                      /* its channel's knobbed preset (Decent Sampler) when it started, or -1 */
+  int keydelta;                   /* its key less the channel's previous note-on key (0 with none): SFZ's CC140 */
 } Slot;
 
 typedef struct { SmpFont *f; LONG64 a0; } Retired;
@@ -227,6 +230,8 @@ struct SmpSynth {
   int nks; int kpub[KSLOTS]; const SfKnobs *kk[KSLOTS];
   LONG kseen;
   float lgain[KSLOTS][KLAYERS + 1], lcents[KSLOTS][KLAYERS + 1];
+  float lfx[KSLOTS][KLAYERS + 1][SF_LFX_N];   /* each layer's group filters and envelope (sf_knobs_levels_ex) */
+  float kmod[KSLOTS][SF_MOD_MAX * SF_MP_N];   /* each slot's modulators' values */
   /* their effects chains: the newest load's (main thread writes), the one the audio thread plays (it writes), the
      retired ones (main thread), each slot's stereo bus (max_block frames) and the host's tempo (any thread) */
   Chains *volatile chs_want, *volatile chs;
@@ -270,7 +275,7 @@ static int knob_slots(const SmpFont *f, int *pub, const SfKnobs **kk) {
   if (!f || !f->knobs) return 0;
   for (i = 0; i < np && n < KSLOTS; i++) {
     const SfKnobs *k = f->knobs[f->order[i]];
-    if (!k || (!k->nknob && !k->nfx)) continue;
+    if (!k || (!k->nknob && !k->nfx && !k->nmod)) continue;
     pub[n] = i; kk[n] = k; n++;
   }
   return n;
@@ -293,13 +298,15 @@ static void knob_apply(SmpSynth *s) {
     const SfKnobs *k = s->kk[sl];
     double vals[SF_KNOB_MAX];
     for (i = 0; i < k->nknob; i++) vals[i] = kget(s, sl, i);
-    sf_knobs_levels(k, vals, k->nlayer < KLAYERS ? k->nlayer : KLAYERS, s->lgain[sl], s->lcents[sl]);
+    sf_knobs_levels_ex(k, vals, k->nlayer < KLAYERS ? k->nlayer : KLAYERS, s->lgain[sl], s->lcents[sl], s->lfx[sl],
+                       s->kmod[sl]);
     if (!s->chs || !s->chs->c[sl]) continue;
     for (i = 0; i < k->nknob; i++) {           /* an effect's parameter: its chain's */
       const SfKnob *n = &k->knob[i];
       float v = (float)kvalue(n, vals[i]);
       for (j = 0; j < n->nb; j++)
-        if (n->b[j].target == SF_KT_FX)
+        if (n->b[j].target == SF_KT_FX && n->b[j].param != SF_FXP_LEVEL &&
+            (n->b[j].state < 0 || (int)floor(v + 0.5) == n->b[j].state))   /* a button's: in its state */
           sf_chain_set(s->chs->c[sl], n->b[j].fx, n->b[j].param, sf_trans(&n->b[j].tr, v, n->lo, n->hi));
     }
   }
@@ -423,26 +430,32 @@ static int lookup(const SmpFont *f, int bank, int program, int drum) {
   return p;
 }
 
-/* the preset channel c should play now, or -1 */
-static int want_preset(const SmpSynth *s, int c) {
+/* the preset channel c should play now, or -1; *drum: it asks for drums */
+static int want_preset(const SmpSynth *s, int c, int *drum) {
   const SmpFont *f = s->cur; const Chan *h = &s->ch[c]; int bank;
+  *drum = 0;
   if (!f) return -1;
   if (s->cfg.mode == MODE_ONE) {
     if (!listens(s, c)) return -1;
-    return lookup(f, s->cfg.bank, s->cfg.program, s->cfg.bank >= 127);
+    *drum = s->cfg.bank >= 127;
+    return lookup(f, s->cfg.bank, s->cfg.program, *drum);
   }
   if (s->cfg.pin[c] >= 0) {
     bank = s->cfg.pin[c] / 128;
-    return lookup(f, bank, s->cfg.pin[c] % 128, bank >= 127);
+    *drum = bank >= 127;
+    return lookup(f, bank, s->cfg.pin[c] % 128, *drum);
   }
   bank = h->bank;
   if (c == 9 && bank != 127 && bank != 128) bank = 128;   /* channel 10: drums unless a drum bank came in */
-  return lookup(f, bank, h->program, bank >= 127);
+  *drum = bank >= 127;
+  return lookup(f, bank, h->program, *drum);
 }
 
 /* use the channel's new preset and release the old one (smp_sf_use; safe on the audio thread) */
 static void resolve(SmpSynth *s, int c) {
-  Chan *h = &s->ch[c]; int p = want_preset(s, c);
+  Chan *h = &s->ch[c]; int drum, p = want_preset(s, c, &drum), b = 0, pr = 0;
+  if (p >= 0 && smp_sf_preset_info(s->cur, p, &b, &pr, NULL, 0) && b >= 127) drum = 1;   /* a kit, however reached */
+  h->drum = drum;
   if (p == h->preset) return;
   if (p >= 0) smp_sf_use(s->cur, p, 1);
   if (h->preset >= 0) smp_sf_use(s->cur, h->preset, -1);
@@ -548,10 +561,11 @@ static int try_start(SmpSynth *s, int i) {
                      floor(param(s, SMP_P_SF_TRANSPOSE) + 0.5), s->st, i, t->held))
     return 0;
   if (t->kslot >= 0 && t->kslot < s->nks && t->reg->cond.layer && t->reg->cond.layer <= KLAYERS) {
-    s->v[i].lgain = &s->lgain[t->kslot][t->reg->cond.layer];   /* its knobbed layer's gain and tuning, live */
-    s->v[i].lcents = &s->lcents[t->kslot][t->reg->cond.layer];
-    smp_sfv_update(&s->v[i], &s->ch[t->chan].c);
+    int L = t->reg->cond.layer;               /* its knobbed layer's gain, tuning and filters, and the modulators, live */
+    smp_sfv_set_layer(&s->v[i], &s->lgain[t->kslot][L], &s->lcents[t->kslot][L], s->lfx[t->kslot][L],
+                      s->kk[t->kslot]->nmod ? s->kmod[t->kslot] : NULL, &s->ch[t->chan].c);
   }
+  if (t->keydelta && s->v[i].nfx) { s->v[i].keydelta = t->keydelta; smp_sfv_update(&s->v[i], &s->ch[t->chan].c); }
   if (t->rt && ((t->reg->gen[G_MODES] & 3) == 1 || (t->reg->gen[G_MODES] & 3) == 3))
     smp_sfv_release(&s->v[i]);                /* a looping release trigger would never end: released at once */
   /* an offline render waits for the streamer when the note's first frames are past its head */
@@ -612,6 +626,7 @@ static void start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion
   t->rt = held >= 0; t->held = held;
   t->vid = ++s->vid; t->ev = s->serial; t->partner = -1;
   t->kslot = s->nks ? kslot_of(s, s->ch[c].preset) : -1;
+  t->keydelta = s->ch[c].prev_key >= 0 ? key - s->ch[c].prev_key : 0;   /* before note_on moves prev_key on */
   /* a stereo pair's follower links with its leader, the region just before it, started by this same event */
   if (r->cond.pair && s->last_reg == r - 1 && s->last_slot >= 0 && s->last_slot != i && s->sl[s->last_slot].vid == s->last_vid &&
       s->sl[s->last_slot].st != V_FREE) {
@@ -621,6 +636,7 @@ static void start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion
   s->last_reg = r; s->last_slot = i; s->last_vid = t->vid;
   t->st = V_PENDING;
   t->since = GetTickCount64();
+  s->ch[c].c.keypan = smp_key_pan_on() && !s->ch[c].drum;
   if (try_start(s, i)) return;
   /* not loaded yet (the font is still loading): the loader fetches or decodes this sample next, ahead of the rest,
      so a note played while a big instrument loads sounds a moment late instead of not at all */
@@ -662,7 +678,7 @@ static int cond_ok(SmpSynth *s, int c, const SmpSfRegion *r, int key, int vel, i
     default: return 0;
   }
   if (rnd < d->lorand || (rnd >= d->hirand && d->hirand < 1)) return 0;
-  if (d->sw_lokey >= 0 && key >= d->sw_lokey && key <= d->sw_hikey) return 0;
+  if (d->sw_lokey >= 0 && key >= d->sw_lokey && key <= d->sw_hikey && bit(sf_preset_swmask(s->cur, h->preset), key)) return 0;
   if (d->sw_last >= 0 && (h->sw_last >= 0 ? h->sw_last : d->sw_default) != d->sw_last) return 0;
   if (d->sw_down >= 0 && !h->held[d->sw_down]) return 0;
   if (d->sw_up >= 0 && h->held[d->sw_up]) return 0;
@@ -1331,7 +1347,7 @@ static void block_start(SmpSynth *s, int n) {
   }
   if (s->nks && s->kseen != s->kgen) { s->kseen = s->kgen; knob_apply(s); }   /* the window or the state moved one */
   if (s->dormant) {                             /* only what the channels would play, without using it */
-    if (changed) for (i = 0; i < NCH; i++) InterlockedExchange(&s->chan_preset[i], want_preset(s, i));
+    if (changed) { int dz; for (i = 0; i < NCH; i++) InterlockedExchange(&s->chan_preset[i], want_preset(s, i, &dz)); }
   } else if (changed) resolve_all(s);
   if (s->used_state == U_HELD && s->used_armed && InterlockedExchangeAdd(&s->used_left, -n) - n <= 0)
     used_release(s, U_AUDIO);

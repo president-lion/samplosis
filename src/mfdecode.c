@@ -400,6 +400,7 @@ int smp_mf_decode(const char *path, size_t max_floats, float **x, size_t *floats
   float *buf = NULL; size_t n = 0, have = 0;
   int res = SMP_MF_OK;
   *x = NULL; *floats = 0; *ch = 0; *sr = 0; *trimmed = 0;
+  if (test_flags & SMP_MF_TEST_NO_MF) return SMP_MF_NO_MF;   /* TESTS ONLY: as if the stage weren't there */
   url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
   if (!url) return SMP_MF_NOT_MINE;
   OSStatus st = ExtAudioFileOpenURL(url, &af);

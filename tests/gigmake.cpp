@@ -20,7 +20,9 @@
 #include <map>
 #include <string>
 #include <vector>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include "gig.h"
 
 /* a wave's protected list chunk and data chunk, through pointers to member named by a derived class */
@@ -109,6 +111,7 @@ static gig::dimension_t dim_type(const std::string &t) {
 
 struct Pending { gig::Sample *s; std::vector<uint8_t> bytes; size_t frames; bool raw; };
 
+#ifdef _WIN32
 /* a UTF-8 path opened with its wide form, so paths outside the system code page work */
 static FILE *open_u8(const std::string &u8) {
   int n = MultiByteToWideChar(CP_UTF8, 0, u8.c_str(), -1, NULL, 0);
@@ -128,6 +131,12 @@ static std::string u8_of(const wchar_t *w) {
 /* the arguments come wide and go on as UTF-8 (libgig opens UTF-8 paths; the description file is UTF-8 too) */
 int wmain(int argc, wchar_t **wargv) {
   std::string argv1 = argc > 1 ? u8_of(wargv[1]) : "", argv2 = argc > 2 ? u8_of(wargv[2]) : "";
+#else
+/* the Mac: paths are UTF-8 already (CMakeLists.txt builds it as tests/gigmake.exe, the name the tests use) */
+static FILE *open_u8(const std::string &u8) { return fopen(u8.c_str(), "rb"); }
+int main(int argc, char **argv) {
+  std::string argv1 = argc > 1 ? argv[1] : "", argv2 = argc > 2 ? argv[2] : "";
+#endif
   if (argc != 3) { fprintf(stderr, "usage: gigmake DESC OUT.gig\n"); return 2; }
   try {
     FILE *fd = open_u8(argv1);

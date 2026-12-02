@@ -38,6 +38,13 @@
      dropdown <open|close>   open or close the focused combo box's list (CB_SHOWDROPDOWN)
      load <state.txt>      the host loads another state while the window is open ("load: ok")
      list <name>             a combo box's entries: "list: <name> | <entry> | <entry> ..."
+     reaperkey <a|up|down|space|enter> [ctrl]   the key posted to the focused control and taken from the queue by a
+                             loop that eats every Ctrl key (as REAPER's shortcuts do): "reaperkey: ate N", then the
+                             focus line
+     accel <a|up|down|space|enter> [ctrl]   "accel: N", what the plugin's REAPER accelerator hook returns for that
+                             key down on the focused control (-1: to the control, 0: REAPER's), or "accel: none"
+     events                  "events: N", the focus and selection events list boxes raised since the last
+                             "events" (the first one starts counting: "events: 0")
      counts                  "counts: beeps N | request_flush N | mark_dirty N"
      pump <ms>               let the window's timers run
      dialog <pick|closegui|destroy> <path>   the next file or folder dialog returns path at once; closegui first
@@ -50,13 +57,30 @@
      pids <file>             "pids: <running> of <all> running" for the process ids listed in the file
      ffsearches              "ffsearches: N", how many times the plugin has searched for FFmpeg (PATH, WinGet)
    SAMPLOSIS_TEST_DECODE_FLAGS passes its number to smp_test_only_decode_flags. */
+#ifdef _WIN32
 #include <windows.h>
 #include <oleacc.h>
 #include <shlobj.h>
 #include <fcntl.h>
 #include <io.h>
+#else              /* the Mac (CMakeLists.txt builds it as tests/host.exe, the name the tests use): state and play;
+                      gui drives the Windows window, so it is Windows-only */
+#include "plat.h"
+#include <dlfcn.h>
+typedef void *HWND;
+typedef struct MSG MSG;                /* REAPER's accelerator hook takes a Windows message */
+#define LoadLibraryA(p) dlopen((p), RTLD_NOW | RTLD_LOCAL)
+#define GetProcAddress(h, n) dlsym((h), (n))
+#define MoveFileA(a, b) (rename((a), (b)) == 0)
+#define _setmode(f, m) 0
+#define _fileno fileno
+#define _O_BINARY 0
+#include <unistd.h>
+#define Sleep(ms) usleep((useconds_t)(ms) * 1000)
+#endif
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <clap/clap.h>
@@ -77,10 +101,110 @@ static void hp_flush(const clap_host_t *h) { (void)h; flushes++; }
 static const clap_host_params_t host_params = {hp_rescan, hp_clear, hp_flush};
 static void hs_dirty(const clap_host_t *h) { (void)h; dirties++; }
 static const clap_host_state_t host_state = {hs_dirty};
+/* A stand-in for REAPER's API (SAMPLOSIS_TEST_REAPER set: "1", or "old" for a REAPER before 6.80, without
+   clap_get_reaper_context): a project of tracks, the plugin's own first ("Kit"). Each call prints "reaper: ...";
+   TrackFX_AddByName makes a new instance of the plugin on that track (with the same host) and prints its saved
+   state's plays, sample, root and release lines as "reaper: track <n> state: <line>". */
+typedef struct { int caller_version; HWND hwnd_main; int (*Register)(const char *, void *); void *(*GetFunc)(const char *); } RprInfo;
+typedef struct { char name[256]; } Track;
+static Track *tracks[300]; static int ntracks;
+static const clap_plugin_factory_t *g_fac;
+static const clap_plugin_t *extra[300]; static int nextra;
+static int r_index(void *t) { int i; for (i = 0; i < ntracks; i++) if (tracks[i] == t) return i; return -1; }
+static void *r_ctx(const clap_host_t *h, int sel) { (void)h; return sel == 1 && ntracks ? tracks[0] : NULL; }
+static int r_count(void *proj) { (void)proj; return ntracks; }
+static void *r_get(void *proj, int i) { (void)proj; return i >= 0 && i < ntracks ? tracks[i] : NULL; }
+static double r_value(void *t, const char *parm) { return !strcmp(parm, "IP_TRACKNUMBER") ? r_index(t) + 1 : 0; }
+static bool r_setvalue(void *t, const char *parm, double v) { printf("reaper: set %d %s %g\n", r_index(t), parm, v); return true; }
+static void r_insert(int idx, bool defaults) {
+  Track *t = calloc(1, sizeof *t);
+  (void)defaults;
+  if (idx < 0 || idx > ntracks) idx = ntracks;
+  memmove(&tracks[idx + 1], &tracks[idx], sizeof tracks[0] * (size_t)(ntracks - idx));
+  tracks[idx] = t; ntracks++;
+  printf("reaper: insert %d\n", idx);
+}
+static void r_delete(void *t) {
+  int i = r_index(t);
+  if (i < 0) return;
+  printf("reaper: delete %d\n", i);
+  free(tracks[i]);
+  memmove(&tracks[i], &tracks[i + 1], sizeof tracks[0] * (size_t)(ntracks - i - 1)); ntracks--;
+}
+static bool r_string(void *t, const char *parm, char *v, bool set) {
+  Track *tr = t;
+  if (!tr || strcmp(parm, "P_NAME")) return false;
+  if (set) { snprintf(tr->name, sizeof tr->name, "%s", v); printf("reaper: name %d %s\n", r_index(t), v); }
+  else strcpy(v, tr->name);
+  return true;
+}
+typedef struct { char *buf; size_t len, pos, cap; } Mem;
+static int64_t os_write(const clap_ostream_t *s, const void *in, uint64_t n);
+static clap_host_t host;
+static int r_addfx(void *t, const char *name, bool rec, int inst) {
+  const clap_plugin_t *q; int i = r_index(t);
+  printf("reaper: fx %d %s%s %d\n", i, name, rec ? " (input)" : "", inst);
+  if (strcmp(name, "CLAPi: Samplosis") || !g_fac || nextra >= 300) return -1;
+  q = g_fac->create_plugin(g_fac, &host, g_fac->get_plugin_descriptor(g_fac, 0)->id);
+  if (!q) return -1;
+  if (!q->init(q)) { q->destroy(q); return -1; }
+  extra[nextra++] = q;
+  {
+    const clap_plugin_state_t *st = q->get_extension(q, CLAP_EXT_STATE);
+    Mem m = {0}; clap_ostream_t os = {&m, os_write};
+    char *l;
+    st->save(q, &os);
+    for (l = m.buf; l && *l; ) {
+      char *e = strchr(l, '\n');
+      if (e) *e = 0;
+      if (!strncmp(l, "plays ", 6) || !strncmp(l, "sample ", 7) || !strncmp(l, "root ", 5) || !strncmp(l, "release ", 8))
+        printf("reaper: track %d state: %s\n", i, l);
+      l = e ? e + 1 : NULL;
+    }
+    free(m.buf);
+  }
+  return 0;
+}
+static int r_send(void *from, void *to) { printf("reaper: send %d to %d\n", r_index(from), r_index(to)); return 0; }
+static bool r_sendval(void *t, int cat, int k, const char *parm, double v) {
+  printf("reaper: send %d %d %d %s %g\n", r_index(t), cat, k, parm, v); return true;
+}
+static void r_undo_begin(void *proj) { (void)proj; printf("reaper: undo begin\n"); }
+static void r_undo_end(void *proj, const char *what, int flags) { (void)proj; printf("reaper: undo end %s %d\n", what, flags); }
+static void r_refresh(int n) { (void)n; }
+static void r_adjust(bool minor) { (void)minor; }
+static void *r_func(const char *name) {
+  static const struct { const char *n; void *f; } F[] = {
+    {"clap_get_reaper_context", (void *)r_ctx}, {"CountTracks", (void *)r_count}, {"GetTrack", (void *)r_get},
+    {"GetMediaTrackInfo_Value", (void *)r_value}, {"SetMediaTrackInfo_Value", (void *)r_setvalue}, {"InsertTrackAtIndex", (void *)r_insert},
+    {"DeleteTrack", (void *)r_delete}, {"GetSetMediaTrackInfo_String", (void *)r_string},
+    {"TrackFX_AddByName", (void *)r_addfx}, {"CreateTrackSend", (void *)r_send},
+    {"SetTrackSendInfo_Value", (void *)r_sendval}, {"Undo_BeginBlock2", (void *)r_undo_begin},
+    {"Undo_EndBlock2", (void *)r_undo_end}, {"PreventUIRefresh", (void *)r_refresh},
+    {"TrackList_AdjustWindows", (void *)r_adjust}};
+  const char *v = getenv("SAMPLOSIS_TEST_REAPER");
+  int i;
+  if (v && !strcmp(v, "old") && !strcmp(name, "clap_get_reaper_context")) return NULL;
+  for (i = 0; i < (int)(sizeof F / sizeof F[0]); i++) if (!strcmp(F[i].n, name)) return F[i].f;
+  return NULL;
+}
+typedef struct Accel { int (*translate)(MSG *, struct Accel *); bool is_local; void *user; } Accel;
+static Accel *accel;                         /* the plugin's "accelerator" hook, while it is registered */
+static int r_register(const char *name, void *info) {
+  if (!strcmp(name, "accelerator")) { accel = info; printf("reaper: register accelerator\n"); return 1; }
+  if (!strcmp(name, "-accelerator")) { if (accel == info) accel = NULL; printf("reaper: unregister accelerator\n"); return 1; }
+  return 0;
+}
+static RprInfo reaper_info = {0x20E, NULL, r_register, r_func};
+
 static const void *h_ext(const clap_host_t *h, const char *id) {
   (void)h;
   if (!strcmp(id, CLAP_EXT_PARAMS)) return &host_params;
   if (!strcmp(id, CLAP_EXT_STATE)) return &host_state;
+  if (!strcmp(id, "cockos.reaper_extension") && getenv("SAMPLOSIS_TEST_REAPER")) {
+    if (!ntracks) { r_insert(0, true); strcpy(tracks[0]->name, "Kit"); }
+    return &reaper_info;
+  }
   return NULL;
 }
 static void h_restart(const clap_host_t *h) { (void)h; }
@@ -101,7 +225,6 @@ static char *read_file(const char *path, size_t *len) {
 }
 
 /* streams over a buffer; reads come in small pieces, as a host may give them */
-typedef struct { char *buf; size_t len, pos, cap; } Mem;
 static int64_t is_read(const clap_istream_t *s, void *out, uint64_t n) {
   Mem *m = s->ctx; size_t k = m->len - m->pos;
   if (n > 1000) n = 1000;
@@ -359,6 +482,14 @@ static int cmd_play(const clap_plugin_t *p, const char *state, const char *event
 }
 
 /* ---- the window ---- */
+#ifndef _WIN32
+static int plugin_gone;
+static int cmd_gui(const clap_plugin_t *p, const char *state, const char *actions) {
+  (void)p; (void)state; (void)actions;
+  printf("error: gui drives the Windows window; on the Mac the window is checked through its accessibility\n");
+  return 2;
+}
+#else
 typedef long (*BeepsFn)(void);
 typedef void (*QuietFn)(int);
 typedef void (*DialogFn)(const clap_plugin_t *, int, const char *);
@@ -400,6 +531,11 @@ static void describe(HWND h, char *cls, char *name, char *value) {
     t[0] = 0;
     if (i >= 0) SendMessageW(h, CB_GETLBTEXT, (WPARAM)i, (LPARAM)t);
   }
+  if (cls_is(h, L"ListBox")) {
+    LRESULT i = SendMessageW(h, LB_GETCURSEL, 0, 0);
+    t[0] = 0;
+    if (i >= 0 && SendMessageW(h, LB_GETTEXTLEN, (WPARAM)i, 0) < 1100) SendMessageW(h, LB_GETTEXT, (WPARAM)i, (LPARAM)t);
+  }
   utf8(t, value, 1100);
 }
 /* a tab control: the name of the tab MSAA reports as selected */
@@ -431,6 +567,13 @@ static HWND find_named(const char *want) {
   }
   return NULL;
 }
+/* what a screen reader is told about the plugin's list boxes: focus and selection events (WinEvents), counted */
+static int lb_events;
+static void CALLBACK on_event(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD th, DWORD t) {
+  wchar_t c[32] = L"";
+  (void)hk; (void)ev; (void)obj; (void)child; (void)th; (void)t;
+  if (h && GetClassNameW(h, c, 32) && !_wcsicmp(c, L"ListBox")) lb_events++;
+}
 static void pump(int ms) {
   DWORD end = GetTickCount() + (DWORD)ms; MSG m;
   for (;;) {
@@ -448,6 +591,7 @@ static void key(WPARAM vk, int shift, int ctrl) {
   if (vk == VK_SPACE) SendMessageW(GetFocus(), WM_CHAR, ' ', 1);
   if (vk == VK_RETURN) SendMessageW(GetFocus(), WM_CHAR, 13, 1);
   if (vk == VK_TAB) SendMessageW(GetFocus(), WM_CHAR, 9, 1);
+  if (vk == VK_BACK) SendMessageW(GetFocus(), WM_CHAR, 8, 1);
   SendMessageW(GetFocus(), WM_KEYUP, vk, 0xC0000001);
   ks[VK_SHIFT] = 0; ks[VK_CONTROL] = 0; SetKeyboardState(ks);
 }
@@ -517,10 +661,11 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
     if (!strcmp(a, "key")) {
       static const struct { const char *n; WPARAM vk; } keys[] = {{"tab", VK_TAB}, {"up", VK_UP}, {"down", VK_DOWN},
         {"enter", VK_RETURN}, {"space", VK_SPACE}, {"escape", VK_ESCAPE}, {"left", VK_LEFT}, {"right", VK_RIGHT},
-        {"pageup", VK_PRIOR}, {"pagedown", VK_NEXT}, {"home", VK_HOME}, {"end", VK_END}};
+        {"pageup", VK_PRIOR}, {"pagedown", VK_NEXT}, {"home", VK_HOME}, {"end", VK_END}, {"delete", VK_DELETE}, {"a", 'A'},
+        {"backspace", VK_BACK}};
       char k[32] = ""; int i, found = 0;
       sscanf(arg, "%31s", k);
-      for (i = 0; i < 12; i++)
+      for (i = 0; i < (int)(sizeof keys / sizeof keys[0]); i++)
         if (!strcmp(k, keys[i].n)) { key(keys[i].vk, strstr(arg, "shift") != NULL, strstr(arg, "ctrl") != NULL); found = 1; }
       if (!found) { printf("error: no key %s\n", k); return 1; }
       pump(60); settle(p, 0); say();
@@ -594,24 +739,52 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
       pr.frames_count = BLOCK; pr.audio_outputs = &ob; pr.audio_outputs_count = 1; pr.in_events = &in; pr.out_events = &oe;
       p->process(p, &pr);
       main_thread(p);
+    } else if (!strcmp(a, "blocks")) {      /* n blocks with no events, the window's messages between: their peak */
+      static float l[BLOCK], r[BLOCK]; float *ch[2] = {l, r}, peak = 0;
+      clap_audio_buffer_t ob; clap_process_t pr; EvList el = {NULL, 0};
+      clap_input_events_t in = {&el, el_size, el_get}; clap_output_events_t oe = {NULL, oe_push};
+      int nb = atoi(arg), b, j;
+      if (!active) {
+        if (!p->activate(p, 48000.0, 1, BLOCK)) { printf("error: activate failed\n"); return 1; }
+        p->start_processing(p); active = 1;
+      }
+      for (b = 0; b < nb; b++) {
+        memset(l, 0, sizeof l); memset(r, 0, sizeof r);
+        memset(&ob, 0, sizeof ob); ob.data32 = ch; ob.channel_count = 2;
+        memset(&pr, 0, sizeof pr);
+        pr.frames_count = BLOCK; pr.audio_outputs = &ob; pr.audio_outputs_count = 1; pr.in_events = &in; pr.out_events = &oe;
+        p->process(p, &pr);
+        for (j = 0; j < BLOCK; j++) { if (fabsf(l[j]) > peak) peak = fabsf(l[j]); if (fabsf(r[j]) > peak) peak = fabsf(r[j]); }
+        pump(2);
+      }
+      main_thread(p);
+      printf("blocks: %.4f\n", peak);
     } else if (!strcmp(a, "dropdown")) {    /* open or close the focused combo box's list (silent) */
       SendMessageW(GetFocus(), CB_SHOWDROPDOWN, !strcmp(arg, "open"), 0); pump(60);
     } else if (!strcmp(a, "load")) {
       if (load_state(p, arg) < 0) return 1;
       main_thread(p); pump(30);
     } else if (!strcmp(a, "list")) {
-      HWND c = find_named(arg); LRESULT i, n = c ? SendMessageW(c, CB_GETCOUNT, 0, 0) : 0;
+      HWND c = find_named(arg); int lb = c && cls_is(c, L"ListBox");
+      LRESULT i, n = c ? SendMessageW(c, lb ? LB_GETCOUNT : CB_GETCOUNT, 0, 0) : 0;
       printf("list: %s", arg);
       for (i = 0; i < n; i++) {
         wchar_t t[1100] = L""; char u[1100];
-        if (SendMessageW(c, CB_GETLBTEXTLEN, (WPARAM)i, 0) < 1100) SendMessageW(c, CB_GETLBTEXT, (WPARAM)i, (LPARAM)t);
+        if (lb) { if (SendMessageW(c, LB_GETTEXTLEN, (WPARAM)i, 0) < 1100) SendMessageW(c, LB_GETTEXT, (WPARAM)i, (LPARAM)t); }
+        else if (SendMessageW(c, CB_GETLBTEXTLEN, (WPARAM)i, 0) < 1100) SendMessageW(c, CB_GETLBTEXT, (WPARAM)i, (LPARAM)t);
         utf8(t, u, sizeof u); printf(" | %s", u);
       }
       printf("\n");
-    } else if (!strcmp(a, "drop")) {        /* a file dropped on the window, as Explorer's WM_DROPFILES gives it */
-      wchar_t wp[1100]; size_t k; HGLOBAL hg; DROPFILES *df;
-      MultiByteToWideChar(CP_UTF8, 0, arg, -1, wp, 1100);
+    } else if (!strcmp(a, "picked")) {     /* a list box's selected items, by index */
+      HWND c = find_named(arg); int items[256], n = c ? (int)SendMessageW(c, LB_GETSELITEMS, 256, (LPARAM)items) : 0, i;
+      printf("picked: %s |", arg);
+      for (i = 0; i < n; i++) printf("%s%d", i ? " " : " ", items[i]);
+      printf("\n");
+    } else if (!strcmp(a, "drop")) {        /* files dropped on the window (several: a|b), as Explorer's WM_DROPFILES */
+      wchar_t wp[4400]; size_t k, j; HGLOBAL hg; DROPFILES *df;
+      MultiByteToWideChar(CP_UTF8, 0, arg, -1, wp, 4400);
       k = wcslen(wp);
+      for (j = 0; j < k; j++) if (wp[j] == L'|') wp[j] = 0;   /* each name ends in a zero, the list in two */
       hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + (k + 2) * sizeof(wchar_t));
       if (!hg || !(df = GlobalLock(hg))) { printf("error: drop\n"); return 1; }
       df->pFiles = sizeof(DROPFILES); df->fWide = TRUE;
@@ -619,6 +792,37 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
       GlobalUnlock(hg);
       SendMessageW(plugwin, WM_DROPFILES, (WPARAM)hg, 0);   /* the window calls DragFinish, which frees it */
       pump(100); settle(p, 0);
+    } else if (!strcmp(a, "reaperkey")) {   /* a key through the message queue, to a loop that, like REAPER's, takes
+                                              every Ctrl key it gets for its own shortcuts (Ctrl+A: select all items) */
+      char k[32] = ""; MSG msg; BYTE ks[256]; WPARAM vk; int ate = 0;
+      sscanf(arg, "%31s", k);
+      vk = !strcmp(k, "a") ? 'A' : !strcmp(k, "up") ? VK_UP : !strcmp(k, "down") ? VK_DOWN : !strcmp(k, "space") ? VK_SPACE : VK_RETURN;
+      GetKeyboardState(ks); ks[VK_CONTROL] = strstr(arg, "ctrl") ? 0x80 : 0; SetKeyboardState(ks);
+      PostMessageW(GetFocus(), WM_KEYDOWN, vk, 1);
+      PostMessageW(GetFocus(), WM_KEYUP, vk, 0xC0000001);
+      while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_KEYUP) && GetKeyState(VK_CONTROL) < 0) { ate++; continue; }
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+      }
+      ks[VK_CONTROL] = 0; SetKeyboardState(ks);
+      printf("reaperkey: ate %d\n", ate);
+      pump(60); say();
+    } else if (!strcmp(a, "accel")) {   /* what the accelerator hook says of a key down on the focused control */
+      char k[32] = ""; MSG msg; BYTE ks[256];
+      sscanf(arg, "%31s", k);
+      memset(&msg, 0, sizeof msg);
+      msg.hwnd = GetFocus(); msg.message = WM_KEYDOWN;
+      msg.wParam = !strcmp(k, "a") ? 'A' : !strcmp(k, "up") ? VK_UP : !strcmp(k, "down") ? VK_DOWN : !strcmp(k, "space") ? VK_SPACE : VK_RETURN;
+      GetKeyboardState(ks); ks[VK_CONTROL] = strstr(arg, "ctrl") ? 0x80 : 0; SetKeyboardState(ks);
+      if (accel) printf("accel: %d\n", accel->translate(&msg, accel)); else printf("accel: none\n");
+      ks[VK_CONTROL] = 0; SetKeyboardState(ks);
+    } else if (!strcmp(a, "events")) {   /* the list boxes' focus and selection events since the last "events" */
+      static HWINEVENTHOOK hk;
+      if (!hk) hk = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTIONWITHIN, NULL, on_event,
+                                    GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+      pump(50);
+      printf("events: %d\n", lb_events);
+      lb_events = 0;
     } else if (!strcmp(a, "counts")) printf("counts: beeps %ld | request_flush %d | mark_dirty %d\n", beeps(), flushes, dirties);
     else if (!strcmp(a, "pump")) pump(atoi(arg));
     else if (!strcmp(a, "dialog")) {     /* the next file or folder dialog: returns the path at once */
@@ -661,6 +865,7 @@ static int cmd_gui(const clap_plugin_t *p, const char *state, const char *action
   printf("closed\n");
   return 0;
 }
+#endif
 
 int main(int argc, char **argv) {
   const clap_plugin_entry_t *entry; const clap_plugin_factory_t *fac; const clap_plugin_t *p; int r;
@@ -685,6 +890,7 @@ int main(int argc, char **argv) {
   if (!entry || !entry->init(argv[1])) { printf("error: no clap_entry\n"); return 1; }
   fac = entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
   if (!fac || fac->get_plugin_count(fac) != 1) { printf("error: no factory\n"); return 1; }
+  g_fac = fac;
   p = fac->create_plugin(fac, &host, fac->get_plugin_descriptor(fac, 0)->id);
   if (!p || !p->init(p)) { printf("error: the plugin didn't start\n"); return 1; }
   if (!strcmp(argv[2], "state")) r = cmd_state(p, argv[3]);
@@ -693,6 +899,7 @@ int main(int argc, char **argv) {
     r = cmd_play(p, argv[3], argv[4], argv[5], argc > 6 ? atof(argv[6]) : 48000.0, argc > 7 && !strcmp(argv[7], "all"));
   else { printf("unknown command %s\n", argv[2]); r = 2; }
   if (!plugin_gone) p->destroy(p);
+  while (nextra) extra[--nextra]->destroy(extra[nextra]);   /* the instances Explode to tracks made */
   entry->deinit();
   free(evs);
   return r;

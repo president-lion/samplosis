@@ -259,6 +259,15 @@ extern char **environ;
    POSIX_SPAWN_CLOEXEC_DEFAULT closes every other descriptor); it runs in a process group of its own at a lower
    priority, so stopping it kills whatever it started too. The output is read with poll, every 50 ms asking cancel
    and checking the stall timer. */
+/* the child has ended (or can't be waited for), without reaping it: until it is reaped its id can't be reused, so
+   kill(-pid) reaches only its own group */
+static int child_ended(pid_t pid) {
+  siginfo_t si;
+  memset(&si, 0, sizeof si);
+  if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) < 0) return errno != EINTR;
+  return si.si_pid == pid;
+}
+
 static int run_tool(const wchar_t *exe, wchar_t *cmd, Out *o, int (*cancel)(void *), void *arg, ULONGLONG stall) {
   char *argv[64], exe8[4096];
   int nargs = 0, res = RUN_NO_START, i, outp[2] = {-1, -1}, errp[2] = {-1, -1}, status = 0;
@@ -303,7 +312,7 @@ static int run_tool(const wchar_t *exe, wchar_t *cmd, Out *o, int (*cancel)(void
     if (outp[0] >= 0) { pf[np].fd = outp[0]; pf[np].events = POLLIN; np++; }
     if (errp[0] >= 0) { pf[np].fd = errp[0]; pf[np].events = POLLIN; np++; }
     if (!np) break;                              /* both pipes closed: the child is ending */
-    if (!exited && waitpid(pid, &status, WNOHANG) == pid) { exited = GetTickCount64(); pid = -pid - 1; }
+    if (!exited && child_ended(pid)) exited = GetTickCount64();
     if (exited && GetTickCount64() - exited > 200) break;
     poll(pf, (nfds_t)np, exited ? 20 : 50);
     for (i = 0; i < np && res == RUN_DONE; i++) {
@@ -327,10 +336,13 @@ static int run_tool(const wchar_t *exe, wchar_t *cmd, Out *o, int (*cancel)(void
   if (pid > 0) {
     if (res != RUN_DONE) kill(-pid, SIGKILL);    /* stopped: the child and its group go now */
     ULONGLONG t0 = GetTickCount64();
-    while (waitpid(pid, &status, WNOHANG) == 0) {
-      if (GetTickCount64() - t0 > 10000) { kill(-pid, SIGKILL); waitpid(pid, &status, 0); break; }   /* won't end */
+    while (!child_ended(pid)) {
+      if (GetTickCount64() - t0 > 10000) { kill(-pid, SIGKILL); break; }   /* won't end */
       Sleep(10);
     }
+    kill(-pid, SIGKILL);                         /* what it started and left running goes too, as a Windows job's
+                                                    does; the child isn't reaped yet, so its id is still its group's */
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   }
   o->code = WIFEXITED(status) ? (DWORD)WEXITSTATUS(status) : 1;
 out:

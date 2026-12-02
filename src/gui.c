@@ -29,6 +29,9 @@
    of the other kind gives that player's error). A dropped file goes by its extension: an instrument (.sf2 .sf3 .sf4
    .sf2pack .sbk .dls .gig .sfz .dspreset .dslibrary .exs) loads into the SoundFont player, an audio file into the
    sampler, and the tab follows.
+   The Sampler's samples. Browse and Add samples choose several files at once (Browse replaces the samples, Add samples
+   adds them, a drop of several replaces them); the File combo box replaces the selected sample. The Samples list
+   selects one (Delete removes it), and Start key, End key and Velocity ("15,80") are that sample's.
    Everything here runs on the main thread (the window's). */
 #include "plat.h"
 #include <commctrl.h>
@@ -38,6 +41,8 @@
 #include <ole2.h>
 #include <initguid.h>
 #include <oleacc.h>
+#include <shlwapi.h>
+#include <wctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,18 +62,24 @@
 #define NCH 16                                /* MIDI channels */
 enum { ID_VAL = 100,                          /* + parameter id: its slider or combo box */
        ID_SAMPLE = 200, ID_BROWSE, ID_FILE, ID_STATUS, ID_SETTINGS,
-       ID_STRETCHER, ID_KEEPTONE, ID_DIR, ID_DIRBROWSE, ID_LIMIT, ID_USED, ID_CLEAR, ID_BACK,
+       ID_STRETCHER, ID_KEEPTONE, ID_DECLICK, ID_DIR, ID_DIRBROWSE, ID_LIMIT, ID_USED, ID_CLEAR, ID_BACK,
        ID_TABS, ID_FONT, ID_SFBROWSE, ID_SFFILE, ID_SFMODE, ID_SFPRESET, ID_SFCHANNEL, ID_SFSTATUS,
        ID_SFSETTINGS, ID_RAWRATE, ID_RAWCH, ID_RAWFMT, ID_RAWEND, ID_FFMPEG, ID_FFBROWSE,
+       ID_ZLIST, ID_ZADD, ID_ZREMOVE, ID_ZEXPLODE, ID_ZLO, ID_ZHI, ID_ZVEL, ID_UPDATE, ID_UPDSTATUS,
+       ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRMAP, ID_BRCANCEL, ID_KEYPAN,
        ID_EDIT = 300,                        /* + slider number: the edit box that stands in for it */
        ID_CHAN = 400,                         /* + channel - 1: its preset combo box */
        ID_OUT = 420,                          /* + channel - 1: its output combo box */
        ID_KNOB = 440 };                       /* + knob: its slider */
-enum { PG_SAMPLER = 0, PG_SETTINGS = 1, PG_FONT = 2, NPAGES = 3 };
+enum { PG_SAMPLER = 0, PG_SETTINGS = 1, PG_FONT = 2, PG_BROWSE = 3, NPAGES = 4 };
 #define PAGE_CTLS 128
 #define PAGE_STOPS 64
 #define SL_LIMIT (-1)                         /* the slider that isn't a parameter: the cache size limit */
 #define SL_KNOB0 (-2)                         /* SL_KNOB0 - i: the sliders of a Decent Sampler preset's knobs */
+#define SL_ZLO (-100)                         /* the selected sample's Start key and End key */
+#define SL_ZHI (-101)
+#define IS_KNOB(w) ((w) <= SL_KNOB0 && (w) > SL_KNOB0 - NKNOB)
+#define IS_ZONE(w) ((w) == SL_ZLO || (w) == SL_ZHI)
 #define NKNOB 16                              /* knob sliders on the SoundFont page */
 enum { T_REFRESH = 1, T_OPEN = 2 };
 #define WM_DROPPED (WM_APP + 1)
@@ -76,7 +87,9 @@ enum { T_REFRESH = 1, T_OPEN = 2 };
 typedef struct { IDropTarget t; struct Gui *g; int ok; } Drop;
 
 /* a value's slider and the edit box that stands in for it while typing */
-typedef struct { HWND tb, ed; int what; char said[64]; bool editing; const struct Gui *gui; } Slider;
+typedef struct { HWND tb, ed; int what; char said[96]; bool editing; const struct Gui *gui; } Slider;
+
+typedef struct { wchar_t *path; int kind; } BrItem;   /* a line of the file browser */
 
 typedef struct Gui {
   Plug *P;
@@ -84,12 +97,12 @@ typedef struct Gui {
   int page;                                   /* PG_SAMPLER, PG_SETTINGS or PG_FONT */
   HWND tabs;                                  /* the Player tab control: first on both main pages */
   bool setting_tab;                           /* the window moves the tab itself: not the user's choice */
-  HWND sample, browse, status, settings;
+  HWND sample, status, settings;
   HWND val[SMP_NALLPARAMS];                   /* each parameter's slider or combo box */
-  Slider sl[SMP_NALLPARAMS + 1 + NKNOB]; int nsl;
+  Slider sl[SMP_NALLPARAMS + 1 + NKNOB + 2]; int nsl;
   Slider *sl_of[SMP_NALLPARAMS];              /* a parameter's slider, or NULL (a choice) */
   IAccPropServices *aps;                      /* the words a screen reader reads for a slider; NULL: numbers */
-  HWND stretcher, keeptone, dir, dirbrowse, used, clear, back;
+  HWND stretcher, keeptone, declick, keypan, dir, dirbrowse, used, clear, back;
   Slider *limit;
   char dir_shown[1024], used_text[700];
   HWND rawrate, rawch, rawfmt, rawend, ffmpeg, ffbrowse;  /* how raw files read; where FFmpeg is */
@@ -116,7 +129,23 @@ typedef struct Gui {
   HWND last; bool had_focus, closing;
   char note[800]; ULONGLONG note_until;       /* a message the status box shows for a while (a file that won't load) */
   Drop drop; int ole_init, drop_registered;
-  wchar_t dropped[1100];                      /* the file a drop noted, loaded on WM_DROPPED */
+  wchar_t *dropped;                           /* the files a drop noted (each ending in a zero, the list in two),
+                                                 loaded on WM_DROPPED; NULL when none */
+  /* the Sampler's samples: the list, Add samples, Remove sample, the selected one's Start key, End key and
+     Velocity ("15,80") */
+  /* the file browser: Folder, the list (its label named for the folder), Preview while browsing, Cancel */
+  HWND brdir, brlab, brlist, brprev, brmap, brcancel;
+  BrItem *br; int nbr, capbr;                 /* the list's items, in its order */
+  wchar_t br_dir[1100];                       /* the folder listed; "" the drives */
+  wchar_t br_playing[1100];                   /* the file previewing, or "" */
+  wchar_t br_typed[64]; int br_typed_n; ULONGLONG br_typed_at;   /* a name being typed */
+  HWND upd, updstatus;                        /* Settings: Update Samplosis and what it found */
+  long upd_seen; bool upd_wait;               /* the checks finished when last shown; this window started one */
+  HWND zlist, zadd, zremove, zexplode, zvel;
+  Slider *zlo, *zhi;
+  uint64_t zlist_key;                         /* what the list shows now (its lines and count), to rebuild on change */
+  char file_base[1100];                       /* the selected sample's file when the Sampler's File box got the focus:
+                                                 Enter puts it back and adds the file shown */
   int modal;                                  /* file or folder dialogs open (see modal_begin) */
   long fails_seen;                            /* the plugin's failed background loads the window has told of */
   long notes_seen;                            /* and its loads stopped by a load of the other kind */
@@ -186,6 +215,9 @@ static void gb_text(double gb, char *out, int cap) {
 }
 static void set_limit(Gui *g, double gb);
 static void say_note(Gui *g, const char *msg);
+static void zones_show(Gui *g);
+static int zone_targets(Gui *g, int *out);
+static void refresh(Gui *g);
 
 /* ---- sliders ---- */
 /* a knob slider's knob (as the player has it now); 0 when there is none */
@@ -199,7 +231,8 @@ static bool knob_whole(const SmpKnobInfo *k) { return k->vtype != SF_KV_FLOAT; }
 static void sl_range(const Slider *s, double *lo, double *hi, double *step) {
   const SmpParamInfo *pi;
   if (s->what == SL_LIMIT) { *lo = LIMIT_LO; *hi = LIMIT_HI; *step = 1; return; }
-  if (s->what <= SL_KNOB0) {                    /* a knob: whole numbers step by 1, the rest by a hundredth */
+  if (IS_ZONE(s->what)) { *lo = 0; *hi = 127; *step = 1; return; }
+  if (IS_KNOB(s->what)) {                       /* a knob: whole numbers step by 1, the rest by a hundredth */
     SmpKnobInfo k;
     if (!knob_of(s, &k) || !(k.hi > k.lo)) { *lo = 0; *hi = 1; *step = 0.01; return; }
     *lo = k.lo; *hi = k.hi; *step = knob_whole(&k) ? 1 : (k.hi - k.lo) / 100;
@@ -210,18 +243,29 @@ static void sl_range(const Slider *s, double *lo, double *hi, double *step) {
 }
 static double sl_get(Gui *g, const Slider *s) {
   SmpSettings st;
-  if (s->what <= SL_KNOB0) return smp_plug_knob_get(g->P, SL_KNOB0 - s->what);
+  if (IS_KNOB(s->what)) return smp_plug_knob_get(g->P, SL_KNOB0 - s->what);
+  if (IS_ZONE(s->what)) {
+    int a, b, c, d;
+    smp_plug_zone_range(g->P, smp_plug_zone_selected(g->P), &a, &b, &c, &d);
+    return s->what == SL_ZLO ? a : b;
+  }
   if (s->what != SL_LIMIT) return smp_plug_get_param(g->P, s->what);
   smp_settings_get(&st);
   return st.cache_limit_gb;
 }
 static void sl_text(const Slider *s, double v, char *out, int cap) {
-  if (s->what <= SL_KNOB0) { SmpKnobInfo k; if (knob_of(s, &k)) smp_knob_text(&k, v, out, cap); else if (cap > 0) out[0] = 0; }
+  if (IS_KNOB(s->what)) { SmpKnobInfo k; if (knob_of(s, &k)) smp_knob_text(&k, v, out, cap); else if (cap > 0) out[0] = 0; }
+  else if (IS_ZONE(s->what)) {                 /* a note in every octave reads "every C" on both */
+    int pc = smp_plug_zone_key_class(s->gui->P, smp_plug_zone_selected(s->gui->P));
+    if (pc) { char n[80]; smp_note_class_name(pc, n, sizeof n); snprintf(out, (size_t)cap, "every %s", n); }
+    else smp_note_name((int)floor(v + 0.5), out, cap);
+  }
   else if (s->what == SL_LIMIT) gb_text(v, out, cap); else param_text(s->what, v, out, cap);
 }
 static int sl_parse(const Slider *s, const char *t, double *v) {
   char *e;
-  if (s->what <= SL_KNOB0) { SmpKnobInfo k; return knob_of(s, &k) && smp_knob_parse(&k, t, v); }
+  if (IS_KNOB(s->what)) { SmpKnobInfo k; return knob_of(s, &k) && smp_knob_parse(&k, t, v); }
+  if (IS_ZONE(s->what)) return smp_value_parse(SMP_P_NOTE_LO, t, v);
   if (s->what != SL_LIMIT) return smp_value_parse(s->what, t, v);
   *v = strtod(t, &e);
   while (*e == ' ') e++;
@@ -250,8 +294,23 @@ static void sl_set(Gui *g, Slider *s, double v) {
   sl_range(s, &lo, &hi, &step);
   if (v < lo) v = lo;                            /* past either end it stays at the end */
   if (v > hi) v = hi;
-  if (s->what <= SL_KNOB0) smp_plug_knob_set(g->P, SL_KNOB0 - s->what, v);
-  else if (s->what == SL_LIMIT) set_limit(g, v); else smp_plug_set_param(g->P, s->what, v);
+  if (IS_KNOB(s->what)) smp_plug_knob_set(g->P, SL_KNOB0 - s->what, v);
+  else if (IS_ZONE(s->what)) {                   /* every picked sample; a key past the other end takes it along */
+    int t[SMP_MULTI_MAX], nt = zone_targets(g, t), j, a, b, c, d, k = (int)floor(v + 0.5);
+    if (!nt) { beep(); return; }                 /* no sample to set it for */
+    for (j = 0; j < nt; j++) {
+      smp_plug_zone_range(g->P, t[j], &a, &b, &c, &d);
+      if (s->what == SL_ZLO) { a = k; if (b < a) b = a; } else { b = k; if (a > b) a = b; }
+      smp_plug_zone_set_range(g->P, t[j], a, b, c, d);
+    }
+    sl_show(g, g->zlo, true); sl_show(g, g->zhi, true);   /* "every C" on the other one ends too */
+    zones_show(g);
+  }
+  else if (s->what == SL_LIMIT) set_limit(g, v);
+  else {
+    smp_plug_set_param(g->P, s->what, v);
+    if (smp_param_per_sample(s->what)) zones_show(g);   /* the list says a free sample's pitches */
+  }
   sl_show(g, s, true);
 }
 /* Up and Down: a semitone, a cent, a dB, 10 ms, 1 %, 1 GB (by: 1, 10 or 0.1, and the sign); whole-number values
@@ -260,7 +319,8 @@ static void sl_nudge(Gui *g, Slider *s, double by) {
   double lo, hi, step, v;
   int kind = s->what <= SL_LIMIT ? -1 : smp_param_info(s->what)->kind;
   bool whole = kind == SMP_K_NOTE || kind == SMP_K_SEMI || kind == SMP_K_CENT || kind == SMP_K_COUNT || kind == SMP_K_PAN;
-  if (s->what <= SL_KNOB0) { SmpKnobInfo k; whole = knob_of(s, &k) && knob_whole(&k); }
+  if (IS_KNOB(s->what)) { SmpKnobInfo k; whole = knob_of(s, &k) && knob_whole(&k); }
+  if (IS_ZONE(s->what)) whole = true;
   sl_range(s, &lo, &hi, &step);
   step *= fabs(by);
   if (whole && step < 1) step = 1;
@@ -299,7 +359,15 @@ static void edit_end(Gui *g, Slider *s, bool apply, bool to_slider) {
     char t[128]; double v;
     get_text(s->ed, t, sizeof t);
     if (strcmp(t, s->said)) {
-      if (sl_parse(s, t, &v)) sl_set(g, s, v); else beep();
+      int pc = IS_ZONE(s->what) ? smp_note_class_parse(t) : 0;
+      if (pc) {                                  /* a key box: notes without octaves ("D F") are those in every octave */
+        int t[SMP_MULTI_MAX], nt = zone_targets(g, t), j;
+        if (!nt) beep();
+        for (j = 0; j < nt; j++) smp_plug_zone_set_key_class(g->P, t[j], pc);
+        sl_show(g, g->zlo, true); sl_show(g, g->zhi, true);
+        zones_show(g);
+      }
+      else if (sl_parse(s, t, &v)) sl_set(g, s, v); else beep();
     }
   }
   ShowWindow(s->tb, SW_SHOW);
@@ -310,6 +378,7 @@ static void edit_end(Gui *g, Slider *s, bool apply, bool to_slider) {
 
 static void show_param(Gui *g, int id, bool force) {
   double v = smp_plug_get_param(g->P, id);
+  if (!g->val[id]) return;                       /* not in the window: a sample's range (Start key, End key, Velocity) */
   if (is_choice(id)) {
     int k = (int)floor(v + 0.5);
     if (SendMessageW(g->val[id], CB_GETCURSEL, 0, 0) != k) SendMessageW(g->val[id], CB_SETCURSEL, (WPARAM)k, 0);
@@ -345,6 +414,7 @@ static int rate_index(int rate) {             /* the Raw sample rate entry for a
   return 0;
 }
 static void sel(HWND c, int k) { if (SendMessageW(c, CB_GETCURSEL, 0, 0) != k) SendMessageW(c, CB_SETCURSEL, (WPARAM)k, 0); }
+static void show_update(Gui *g);
 static void show_settings(Gui *g) {
   SmpSettings s; HWND foc = GetFocus();
   smp_settings_get(&s);
@@ -353,11 +423,26 @@ static void show_settings(Gui *g) {
   set_text(g->used, g->used_text);
   sel(g->stretcher, s.stretcher);
   sel(g->keeptone, s.keep_tone);
+  sel(g->declick, s.no_declick ? 0 : 1);
+  if ((SendMessageW(g->keypan, BM_GETCHECK, 0, 0) == BST_CHECKED) != (s.key_pan != 0))
+    SendMessageW(g->keypan, BM_SETCHECK, s.key_pan ? BST_CHECKED : BST_UNCHECKED, 0);
   sel(g->rawrate, rate_index(s.raw_rate));
   sel(g->rawch, s.raw_channels == 1 ? 0 : 1);
   sel(g->rawfmt, s.raw_format);
   sel(g->rawend, s.raw_endian);
   set_text(g->ffmpeg, g->ff_text);
+  show_update(g);
+}
+static void show_update(Gui *g) {             /* the Update box: checking, the last check's result, or the version */
+  char m[600]; long done = 0; int busy = smp_update_status(m, sizeof m, &done);
+  if (busy) snprintf(m, sizeof m, "Checking for a newer version...");
+  else if (!m[0]) snprintf(m, sizeof m, "This is Samplosis %s", smp_version());
+  set_text(g->updstatus, m);
+  if (!busy && done != g->upd_seen) {
+    g->upd_seen = done;
+    if (g->upd_wait && GetFocus() == g->upd) SetFocus(g->updstatus);   /* the screen reader reads the result */
+    g->upd_wait = false;
+  }
 }
 static void save_settings(Gui *g, const SmpSettings *s) {
   if (smp_settings_set(s)) beep();
@@ -390,6 +475,7 @@ static void choose(Gui *g, int id, int k) {
   smp_settings_get(&s);
   if (id == ID_STRETCHER) s.stretcher = k;
   else if (id == ID_KEEPTONE) s.keep_tone = k;
+  else if (id == ID_DECLICK) s.no_declick = !k;
   else if (id == ID_RAWRATE) s.raw_rate = r[k < n ? k : n - 1];
   else if (id == ID_RAWCH) s.raw_channels = k ? 2 : 1;
   else if (id == ID_RAWFMT) s.raw_format = k;
@@ -401,6 +487,13 @@ static void choose(Gui *g, int id, int k) {
     if (smp_plug_sample_path(g->P, path, sizeof path) == 1 && smp_is_raw_name(path))
       say_note(g, "Raw settings apply the next time a raw file loads");
   }
+}
+static void set_keypan(Gui *g) {              /* the Pan notes by key check box */
+  SmpSettings s;
+  smp_settings_get(&s);
+  s.key_pan = SendMessageW(g->keypan, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  if (smp_settings_set(&s)) beep();
+  show_settings(g);
 }
 static void clear_cache(Gui *g) {             /* every file not in use */
   smp_cache_trim(0);
@@ -423,7 +516,7 @@ static bool modal_end(Gui *g) {          /* true when the window closed meanwhil
 }
 
 /* tests: a dialog that returns a path at once, after closing the window (2) or destroying the plugin (3) first */
-static int test_dialog; static char test_path[1100]; static const clap_plugin_t *test_plugin;
+static int test_dialog; static char test_path[4400]; static const clap_plugin_t *test_plugin;
 SMP_API void smp_test_gui_dialog(const clap_plugin_t *p, int action, const char *path) {
   test_plugin = p; test_dialog = action;
   snprintf(test_path, sizeof test_path, "%s", path ? path : "");
@@ -435,6 +528,40 @@ static int stub_dialog(Gui *g, wchar_t *out, int cap) {
   else if (a == 3 && test_plugin) test_plugin->destroy(test_plugin);
   return MultiByteToWideChar(CP_UTF8, 0, test_path, -1, out, cap) > 0;
 }
+/* The files a multiple-choice dialog returned (the folder, then each name, each ending in a zero; or one full path),
+   or the stub's ("a|b"), as full paths: how many, in *out (each and the list freed by the caller) */
+static int split_files(const wchar_t *buf, bool stub, wchar_t ***out) {
+  wchar_t **list = NULL; int n = 0, cap = 0;
+  const wchar_t *dir = buf, *q;
+  *out = NULL;
+  if (stub) {                                  /* "a|b|c" */
+    const wchar_t *a = buf;
+    while (*a) {
+      const wchar_t *e = wcschr(a, L'|'); size_t len = e ? (size_t)(e - a) : wcslen(a);
+      if (n == cap) { wchar_t **nl = realloc(list, sizeof *list * (size_t)(cap = cap ? cap * 2 : 8)); if (!nl) break; list = nl; }
+      if ((list[n] = malloc((len + 1) * sizeof(wchar_t))) != NULL) { memcpy(list[n], a, len * sizeof(wchar_t)); list[n][len] = 0; n++; }
+      a = e ? e + 1 : a + len;
+    }
+    *out = list;
+    return n;
+  }
+  q = dir + wcslen(dir) + 1;
+  if (!*q) {                                   /* one file: its full path */
+    if ((list = malloc(sizeof *list)) && (list[0] = _wcsdup(dir))) { *out = list; return 1; }
+    free(list); return 0;
+  }
+  for (; *q; q += wcslen(q) + 1) {
+    size_t len = wcslen(dir) + wcslen(q) + 2;
+    if (n == cap) { wchar_t **nl = realloc(list, sizeof *list * (size_t)(cap = cap ? cap * 2 : 8)); if (!nl) break; list = nl; }
+    if ((list[n] = malloc(len * sizeof(wchar_t))) != NULL) {
+      swprintf(list[n], len, L"%s%s%s", dir, dir[wcslen(dir) - 1] == L'\\' ? L"" : L"\\", q);
+      n++;
+    }
+  }
+  *out = list;
+  return n;
+}
+static void free_files(wchar_t **list, int n) { int i; for (i = 0; i < n; i++) free(list[i]); free(list); }
 
 static int pick_folder(HWND owner, wchar_t *out, int cap) {
   IFileOpenDialog *d = NULL; IShellItem *it = NULL; PWSTR path = NULL; DWORD opt = 0; int ok = 0;
@@ -512,6 +639,150 @@ static void show_status(Gui *g) {
 }
 static void show_sample(Gui *g) {
   char t[1500]; smp_plug_sample_text(g->P, t, sizeof t); set_text(g->sample, t);
+}
+
+/* The Sampler's samples: the list (one line each, the selected one selected; "No samples loaded" when there are
+   none), rebuilt only when its lines change and never while it is being moved through; the Velocity box, unless it
+   is being typed in */
+static uint64_t fnv(uint64_t h, const char *t) { for (; *t; t++) { h ^= (unsigned char)*t; h *= 1099511628211ull; } return h; }
+static void zones_show(Gui *g) {
+  int n = smp_plug_zone_count(g->P), sel = smp_plug_zone_selected(g->P), i;
+  char line[1500], v[32]; uint64_t key = 1469598103934665603ull;
+  if (!g->zlist) return;
+  for (i = 0; i < n; i++) { smp_plug_zone_line(g->P, i, line, sizeof line); key = fnv(fnv(key, line), "\n"); }
+  key ^= (uint64_t)n;
+  if (key != g->zlist_key) {
+    g->zlist_key = key;
+    SendMessageW(g->zlist, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g->zlist, LB_RESETCONTENT, 0, 0);
+    if (!n) SendMessageW(g->zlist, LB_ADDSTRING, 0, (LPARAM)L"No samples loaded");
+    for (i = 0; i < n; i++) {
+      wchar_t w[1500];
+      smp_plug_zone_line(g->P, i, line, sizeof line);
+      MultiByteToWideChar(CP_UTF8, 0, line, -1, w, 1500);
+      SendMessageW(g->zlist, LB_ADDSTRING, 0, (LPARAM)w);
+    }
+    SendMessageW(g->zlist, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g->zlist, NULL, TRUE);
+  }
+  for (i = 0; i < (n ? n : 1); i++) {      /* the picked ones, and the caret on the selected one */
+    int want = n ? smp_plug_zone_picked(g->P, i) : 1;
+    if ((SendMessageW(g->zlist, LB_GETSEL, (WPARAM)i, 0) > 0) != want) SendMessageW(g->zlist, LB_SETSEL, (WPARAM)want, (LPARAM)i);
+  }
+  if (SendMessageW(g->zlist, LB_GETCARETINDEX, 0, 0) != (n ? sel : 0)) SendMessageW(g->zlist, LB_SETCARETINDEX, (WPARAM)(n ? sel : 0), FALSE);
+  if (!g->zlo->editing) sl_show(g, g->zlo, false);
+  if (!g->zhi->editing) sl_show(g, g->zhi, false);
+  if (GetFocus() != g->zvel) {
+    int a, b, c, d;
+    smp_plug_zone_range(g->P, sel, &a, &b, &c, &d);
+    snprintf(v, sizeof v, "%d,%d", c, d);
+    set_text(g->zvel, v);
+  }
+}
+/* "15,80", "15 80", "15-80" or "15 to 80" (either way round), or one number for both: 1 to 127 */
+static int vel_parse(const char *t, int *lo, int *hi) {
+  long a, b; char *e;
+  while (*t == ' ') t++;
+  a = strtol(t, &e, 10);
+  if (e == t) return 0;
+  t = e;
+  while (*t == ' ') t++;
+  if (!*t) b = a;
+  else {
+    if (*t == ',' || *t == '-') t++;
+    else if (!_strnicmp(t, "to", 2)) t += 2;
+    else if (t[-1] != ' ') return 0;
+    while (*t == ' ') t++;
+    b = strtol(t, &e, 10);
+    if (e == t) return 0;
+    t = e;
+    while (*t == ' ') t++;
+    if (*t) return 0;
+  }
+  if (a > b) { long x = a; a = b; b = x; }
+  if (a < 1 || b > 127) return 0;
+  *lo = (int)a; *hi = (int)b;
+  return 1;
+}
+/* the Velocity box was left or Enter pressed: what it says becomes the range; one that doesn't read beeps and the box
+   says the range again */
+static void vel_apply(Gui *g) {
+  char t[64], v[32]; int i = smp_plug_zone_selected(g->P), a, b, c, d, lo, hi;
+  get_text(g->zvel, t, sizeof t);
+  smp_plug_zone_range(g->P, i, &a, &b, &c, &d);
+  snprintf(v, sizeof v, "%d,%d", c, d);
+  if (!strcmp(t, v)) return;
+  if (i < 0 || !vel_parse(t, &lo, &hi)) { beep(); set_text(g->zvel, v); SendMessageW(g->zvel, EM_SETSEL, 0, -1); return; }
+  {                                            /* every picked sample, its keys as they are (every C stays) */
+    int t[SMP_MULTI_MAX], nt = zone_targets(g, t), j;
+    for (j = 0; j < nt; j++) {
+      int pc = smp_plug_zone_key_class(g->P, t[j]);
+      smp_plug_zone_range(g->P, t[j], &a, &b, &c, &d);
+      smp_plug_zone_set_range(g->P, t[j], a, b, lo, hi);
+      if (pc) smp_plug_zone_set_key_class(g->P, t[j], pc);
+    }
+  }
+  snprintf(v, sizeof v, "%d,%d", lo, hi);
+  set_text(g->zvel, v);
+  zones_show(g);
+}
+/* Explode to tracks: the result in the Status box, where the focus goes so it is read */
+static void zone_explode(Gui *g) {
+  char msg[300];
+  if (!smp_plug_explode(g->P, msg, sizeof msg)) beep();
+  refresh(g);                                  /* the list, and the status (the plugin's says msg) */
+  SetFocus(g->status);
+}
+static void zone_remove(Gui *g) {
+  if (smp_plug_zone_selected(g->P) < 0) { beep(); return; }
+  smp_plug_zone_remove_picked(g->P);
+  refresh(g);                                  /* the list, the Sample box, Root note */
+}
+/* what the list shows picked becomes the samples picked; the item with the caret becomes the selected one */
+static void zones_taken(Gui *g) {
+  int n = smp_plug_zone_count(g->P), i; LRESULT k = SendMessageW(g->zlist, LB_GETCARETINDEX, 0, 0);
+  for (i = 0; i < n; i++) smp_plug_zone_pick(g->P, i, SendMessageW(g->zlist, LB_GETSEL, (WPARAM)i, 0) > 0);
+  if (k >= 0 && k < n) smp_plug_zone_select(g->P, (int)k);
+  refresh(g);
+}
+/* the list's own keys beyond a list box's: Ctrl+A picks every sample, Ctrl+Up and Ctrl+Down move without picking,
+   Ctrl+Space picks or unpicks the one moved to. 1 when the key was one of these. */
+/* a list that picks several: Ctrl+A picks all, Ctrl+Up and Ctrl+Down move the cursor alone, Ctrl+Space picks or
+   unpicks the item it is on. true when it was one of those */
+static bool lb_ctrl_key(HWND lb, WPARAM w) {
+  int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0), k = (int)SendMessageW(lb, LB_GETCARETINDEX, 0, 0);
+  if (GetKeyState(VK_CONTROL) >= 0 || n <= 0) return false;
+  if (w == 'A') SendMessageW(lb, LB_SETSEL, TRUE, -1);
+  else if (w == VK_UP || w == VK_DOWN) {
+    k += w == VK_UP ? -1 : 1;
+    if (k < 0) k = 0;
+    if (k >= n) k = n - 1;
+    SendMessageW(lb, LB_SETCARETINDEX, (WPARAM)k, FALSE);
+  } else if (w == VK_SPACE) SendMessageW(lb, LB_SETSEL, SendMessageW(lb, LB_GETSEL, (WPARAM)k, 0) <= 0, k);
+  else return false;
+  return true;
+}
+/* a key that can't move a list's cursor (Down, Page Down or End on the last item; Up, Page Up or Home on the
+   first) and wouldn't change what is picked: true, and the list shouldn't get it. Given it, a list box selects the
+   same item again, and a screen reader reads it again. */
+static bool lb_stuck(HWND lb, WPARAM w) {
+  int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0), k = (int)SendMessageW(lb, LB_GETCARETINDEX, 0, 0);
+  bool down = w == VK_DOWN || w == VK_NEXT || w == VK_END, up = w == VK_UP || w == VK_PRIOR || w == VK_HOME;
+  if (n <= 0 || GetKeyState(VK_CONTROL) < 0 || !((down && k >= n - 1) || (up && k <= 0))) return false;
+  if (GetKeyState(VK_SHIFT) < 0) return true;  /* the picked run already reaches this end */
+  return SendMessageW(lb, LB_GETSELCOUNT, 0, 0) == 1 && SendMessageW(lb, LB_GETSEL, (WPARAM)k, 0) > 0;
+}
+static bool zones_key(Gui *g, WPARAM w) {
+  if (!smp_plug_zone_count(g->P) || !lb_ctrl_key(g->zlist, w)) return false;
+  zones_taken(g);
+  return true;
+}
+/* the samples a change in the window goes to: the picked ones, or the selected one; how many, in out */
+static int zone_targets(Gui *g, int *out) {
+  int n = smp_plug_zone_count(g->P), i, k = 0;
+  for (i = 0; i < n; i++) if (smp_plug_zone_picked(g->P, i)) out[k++] = i;
+  if (!k && smp_plug_zone_selected(g->P) >= 0) out[k++] = smp_plug_zone_selected(g->P);
+  return k;
 }
 
 /* the SoundFont player's settings, read from its state lines */
@@ -739,6 +1010,7 @@ static void sf_choose(Gui *g, int id, int k) {
 
 static void show_page(Gui *g, int page, HWND to);
 static void file_list(Gui *g, int kind, bool rescan);
+static void br_leave(Gui *g, HWND to);
 static void refresh(Gui *g) {
   int id;
   smp_plug_poll_load(g->P);                   /* a background load that finished is swapped in */
@@ -750,12 +1022,14 @@ static void refresh(Gui *g) {
     g->notes_seen = g->P->load_notes;
     say_note(g, g->P->load_note);
   }
-  if (g->P->e) smp_engine_collect(g->P->e);   /* replaced samples, when nothing is processing */
-  if (g->page != PG_SETTINGS && g->page != (smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER)) {
+  if (g->P->e) smp_multi_collect(g->P->e, !g->P->active);   /* replaced samples (all, when nothing processes) */
+  if (g->page == PG_BROWSE && smp_plug_plays(g->P)) br_leave(g, NULL);   /* the SoundFont plays now: no Add samples */
+  if (g->page != PG_SETTINGS && g->page != PG_BROWSE && g->page != (smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER)) {
     show_page(g, smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER, NULL);   /* the tab follows what plays (it refreshes) */
     return;
   }
   show_sample(g);
+  zones_show(g);
   if (g->page != PG_SETTINGS) file_list(g, g->page == PG_FONT, false);
   for (id = 0; id < SMP_NALLPARAMS; id++) show_param(g, id, false);
   show_status(g);
@@ -782,13 +1056,37 @@ enum { LOAD_SAMPLE, LOAD_FONT, LOAD_DROPPED };
    file's header), which then plays. */
 static void load_path_w(Gui *g, const wchar_t *w, int how) {
   char u[1100], err[700], msg[1900]; bool sf = how == LOAD_DROPPED ? font_name(w) : how == LOAD_FONT;
-  int ok;
+  int ok, sel = smp_plug_zone_selected(g->P);
+  const char *one = u;
   if (WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, NULL, NULL) <= 0) { beep(); return; }
-  ok = sf ? smp_plug_load_font_start(g->P, u, err, sizeof err) : smp_plug_load_start(g->P, u, how == LOAD_DROPPED, err, sizeof err);
+  /* the Sampler's File combo box: the file replaces the selected sample (its ranges stay) */
+  ok = sf ? smp_plug_load_font_start(g->P, u, err, sizeof err)
+          : smp_plug_load_many(g->P, &one, 1, sel >= 0 ? SMP_LOAD_ONE : SMP_LOAD_ALL, sel, how == LOAD_DROPPED, err, sizeof err);
   if (!ok) {                                  /* refused at once: "Can't load x: why. Still playing y." */
     smp_plug_cant_load(g->P, u, err, msg, sizeof msg);   /* one full stop between, as the background failure */
     say_note(g, msg); beep();
   } else g->note[0] = 0;
+  refresh(g);
+}
+
+/* several sample files at once (Browse, Add samples, a drop): how is SMP_LOAD_ALL or SMP_LOAD_ADD */
+static void load_paths_w(Gui *g, wchar_t **w, int n, int how, bool dropped) {
+  char **u = calloc((size_t)(n > 0 ? n : 1), sizeof *u), err[700], msg[1900]; int i, ok = 0, k = 0;
+  if (!u) { beep(); return; }
+  for (i = 0; i < n; i++) {
+    int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+    if (len <= 0 || !(u[k] = malloc((size_t)len))) continue;
+    WideCharToMultiByte(CP_UTF8, 0, w[i], -1, u[k], len, NULL, NULL);
+    k++;
+  }
+  if (k) ok = smp_plug_load_many(g->P, (const char *const *)u, k, how, -1, dropped, err, sizeof err);
+  else snprintf(err, sizeof err, "no file chosen");
+  if (!ok) {
+    smp_plug_cant_load(g->P, k ? u[0] : "", err, msg, sizeof msg);
+    say_note(g, msg); beep();
+  } else g->note[0] = 0;
+  for (i = 0; i < k; i++) free(u[i]);
+  free(u);
   refresh(g);
 }
 
@@ -911,9 +1209,33 @@ static void file_chosen(Gui *g, int kind, int k) {
   file_list(g, kind, true);                   /* the loaded file selected (again, when the load failed) */
 }
 
-static void browse_file(Gui *g, int kind) {
+/* Add samples (SMP_LOAD_ADD) on the Sampler page: several files may be chosen; the SoundFont page's Browse chooses
+   one */
+static void browse_file_as(Gui *g, int kind, int how);
+static void browse_file(Gui *g, int kind) { browse_file_as(g, kind, SMP_LOAD_ALL); }
+/* Enter on the Sampler's File combo box: the file shown joins the samples, and the selected sample goes back to the
+   file it had (trying files there changed it) */
+static void file_keep(Gui *g) {
+  HWND c = g->file[0]; wchar_t t[600], full[1800]; char u[1900], err[700], msg[1900];
+  int k = (int)SendMessageW(c, CB_GETCURSEL, 0, 0);
+  if (SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0)) SendMessageW(c, CB_SHOWDROPDOWN, FALSE, 0);
+  if (k < 0 || !g->file_live[0] || SendMessageW(c, CB_GETLBTEXTLEN, (WPARAM)k, 0) >= 600) { beep(); return; }
+  SendMessageW(c, CB_GETLBTEXT, (WPARAM)k, (LPARAM)t);
+  swprintf(full, 1800, L"%s\\%s", g->file_dir[0], t);
+  if (WideCharToMultiByte(CP_UTF8, 0, full, -1, u, sizeof u, NULL, NULL) <= 0) { beep(); return; }
+  if (!smp_plug_zone_keep(g->P, g->file_base, u, err, sizeof err)) {
+    smp_plug_cant_load(g->P, u, err, msg, sizeof msg);
+    say_note(g, msg); beep();
+  } else g->note[0] = 0;
+  if (smp_plug_sample_path(g->P, g->file_base, sizeof g->file_base) != 1) g->file_base[0] = 0;
+  refresh(g);
+  file_list(g, 0, true);                       /* on the selected sample's file again */
+}
+static void browse_file_as(Gui *g, int kind, int how) {
   const FileKind *K = &kinds[kind];
-  wchar_t file[1100] = L"", dirw[1100] = L""; char path[1100]; OPENFILENAMEW of; int ok;
+  enum { BIG = 65536 };
+  wchar_t *file = calloc(BIG, sizeof(wchar_t)), dirw[1100] = L""; char path[1100]; OPENFILENAMEW of; int ok, stub = test_dialog;
+  if (!file) { beep(); return; }
   if (K->path(g->P, path, sizeof path) && MultiByteToWideChar(CP_UTF8, 0, path, -1, dirw, 1100)) {
     wchar_t *s = wcsrchr(dirw, L'\\'), *s2 = wcsrchr(dirw, L'/');
     if (s2 > s) s = s2;
@@ -923,15 +1245,268 @@ static void browse_file(Gui *g, int kind) {
   of.lStructSize = sizeof of;
   of.hwndOwner = GetAncestor(g->win, GA_ROOT);
   of.lpstrFilter = K->filter ? K->filter : audio_filter();
-  of.lpstrFile = file; of.nMaxFile = 1100;
+  of.lpstrFile = file; of.nMaxFile = kind ? 1100 : BIG;
   of.lpstrInitialDir = dirw[0] ? dirw : NULL;
-  of.lpstrTitle = K->title;
-  of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+  of.lpstrTitle = kind ? K->title : how == SMP_LOAD_ADD ? L"Add samples" : L"Load samples";
+  of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | (kind ? 0 : OFN_ALLOWMULTISELECT);
   modal_begin(g);
-  ok = test_dialog ? stub_dialog(g, file, 1100) : GetOpenFileNameW(&of);
-  if (modal_end(g)) return;               /* the window (and maybe the plugin) went while the dialog was open */
-  if (ok) load_path_w(g, file, kind ? LOAD_FONT : LOAD_SAMPLE);   /* this page's player, whatever the file */
-  focus(kind ? g->sfbrowse : g->browse);
+  ok = stub ? stub_dialog(g, file, BIG) : GetOpenFileNameW(&of);
+  if (modal_end(g)) { free(file); return; }   /* the window (and maybe the plugin) went while the dialog was open */
+  if (ok && kind) load_path_w(g, file, LOAD_FONT);   /* this page's player, whatever the file */
+  else if (ok) {
+    wchar_t **list; int n = split_files(file, stub != 0, &list);
+    load_paths_w(g, list, n, how, false);
+    free_files(list, n);
+  }
+  free(file);
+  focus(kind ? g->sfbrowse : g->zadd);
+}
+
+/* ---- the file browser (Add samples): a page of the window, like Explorer's file list but only folders and sound
+   files. Enter opens a folder or drive, or adds the sound files picked; Backspace goes up (from a drive's top, to
+   the drives); typing a name jumps to it; Tab reaches Preview while browsing, which plays the sound under the
+   cursor through the plugin's output. Escape or Cancel goes back. The folder and the preview box are remembered. */
+enum { BR_UP, BR_DRIVE, BR_FOLDER, BR_FILE };
+typedef struct { wchar_t *name; bool dir; } BrName;
+static int br_cmp(const void *a, const void *b) {     /* folders first, then names as Explorer sorts them ("2" < "10") */
+  const BrName *x = a, *y = b;
+  if (x->dir != y->dir) return x->dir ? -1 : 1;
+  return StrCmpLogicalW(x->name, y->name);
+}
+static void br_clear(Gui *g) {
+  int i;
+  for (i = 0; i < g->nbr; i++) free(g->br[i].path);
+  g->nbr = 0;
+}
+/* an item; its text ends with where it is in the list ("boom.wav, 3 of 8"), as Explorer's lists are read */
+static void br_add(Gui *g, const wchar_t *path, int kind, const wchar_t *text, int total) {
+  wchar_t t[1300];
+  if (g->nbr == g->capbr) {
+    int nc = g->capbr ? g->capbr * 2 : 256; BrItem *nb = realloc(g->br, (size_t)nc * sizeof *nb);
+    if (!nb) return;
+    g->br = nb; g->capbr = nc;
+  }
+  if (!(g->br[g->nbr].path = _wcsdup(path ? path : L""))) return;
+  g->br[g->nbr++].kind = kind;
+  swprintf(t, 1300, L"%s, %d of %d", text, g->nbr, total);
+  SendMessageW(g->brlist, LB_ADDSTRING, 0, (LPARAM)t);
+}
+static bool is_root(const wchar_t *d) {               /* "C:\" or "\\server\share\" */
+  size_t n = wcslen(d); const wchar_t *p;
+  if (n == 3 && d[1] == L':') return true;
+  if (n > 2 && d[0] == L'\\' && d[1] == L'\\') { p = wcschr(d + 2, L'\\'); return p && (!(p = wcschr(p + 1, L'\\')) || !p[1]); }
+  return false;
+}
+static void br_parent(const wchar_t *d, wchar_t *out, int cap) {   /* "" (the drives) above a drive's top */
+  wchar_t *s;
+  if (is_root(d)) { out[0] = 0; return; }
+  swprintf(out, cap, L"%s", d);
+  s = wcsrchr(out, L'\\');
+  if (!s) { out[0] = 0; return; }
+  *s = 0;
+  if (wcslen(out) == 2 && out[1] == L':') wcscat(out, L"\\");
+  else if (is_root(out) || (out[0] == L'\\' && out[1] == L'\\' && !wcschr(out + 2, L'\\'))) {
+    if (!is_root(out)) out[0] = 0;               /* "\\server": no list of shares; the drives */
+  }
+}
+static const wchar_t *br_name(const wchar_t *d) {    /* "Voices" for D:\Music\Voices; the drive itself for its top */
+  const wchar_t *s = wcsrchr(d, L'\\');
+  return s && s[1] ? s + 1 : d;
+}
+static void br_save(Gui *g) {
+  SmpSettings s, t; bool on = SendMessageW(g->brprev, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  smp_settings_get(&s); t = s;
+  if (WideCharToMultiByte(CP_UTF8, 0, g->br_dir, -1, t.browse_dir, sizeof t.browse_dir, NULL, NULL) <= 0) t.browse_dir[0] = 0;
+  t.browse_preview = on;
+  t.no_map = SendMessageW(g->brmap, BM_GETCHECK, 0, 0) != BST_CHECKED;
+  if (strcmp(t.browse_dir, s.browse_dir) || t.browse_preview != s.browse_preview || t.no_map != s.no_map) smp_settings_set(&t);
+}
+/* the sound under the cursor plays while Preview while browsing is checked; anything else stops it */
+static void br_preview(Gui *g) {
+  int k = (int)SendMessageW(g->brlist, LB_GETCARETINDEX, 0, 0);
+  bool on = g->page == PG_BROWSE && SendMessageW(g->brprev, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  if (on && k >= 0 && k < g->nbr && g->br[k].kind == BR_FILE) {
+    char u[1100];
+    if (!wcscmp(g->br[k].path, g->br_playing)) return;
+    if (WideCharToMultiByte(CP_UTF8, 0, g->br[k].path, -1, u, sizeof u, NULL, NULL) <= 0) return;
+    smp_plug_preview(g->P, u);
+    swprintf(g->br_playing, 1100, L"%s", g->br[k].path);
+  } else if (g->br_playing[0]) {
+    smp_plug_preview(g->P, NULL);
+    g->br_playing[0] = 0;
+  }
+}
+static void br_pick(Gui *g, int k) {                  /* only item k picked, the cursor on it */
+  SendMessageW(g->brlist, LB_SETSEL, FALSE, -1);
+  SendMessageW(g->brlist, LB_SETSEL, TRUE, k);
+  SendMessageW(g->brlist, LB_SETCARETINDEX, (WPARAM)k, FALSE);
+}
+/* lists dir ("" the drives), the cursor on the item whose path is select (the folder just left), else the first.
+   false (and a beep) when the folder can't be read: the list stays as it was */
+static bool br_show(Gui *g, const wchar_t *dir, const wchar_t *select) {
+  BrName *names = NULL; int n = 0, cap = 0, i, k = 0; wchar_t full[1200], text[1200];
+  UINT old_mode = 0;
+  SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);   /* no "insert a disk" boxes */
+  if (dir[0]) {
+    WIN32_FIND_DATAW d; HANDLE h; size_t dl = wcslen(dir);
+    if (dl + 3 >= 1100) { SetThreadErrorMode(old_mode, NULL); beep(); return false; }
+    swprintf(full, 1200, L"%s%s*", dir, dir[dl - 1] == L'\\' ? L"" : L"\\");
+    h = FindFirstFileExW(full, FindExInfoBasic, &d, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) {
+      SetThreadErrorMode(old_mode, NULL); beep(); return false;
+    }
+    if (h != INVALID_HANDLE_VALUE) {
+      do {
+        bool isdir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (d.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+        if (!wcscmp(d.cFileName, L".") || !wcscmp(d.cFileName, L"..")) continue;
+        if (!isdir && !audio_name(d.cFileName)) continue;
+        if (n == cap) {
+          BrName *nn = realloc(names, (size_t)(cap = cap ? cap * 2 : 256) * sizeof *nn);
+          if (!nn) break;
+          names = nn;
+        }
+        if ((names[n].name = _wcsdup(d.cFileName)) != NULL) names[n++].dir = isdir;
+      } while (FindNextFileW(h, &d));
+      FindClose(h);
+    }
+    qsort(names, (size_t)n, sizeof *names, br_cmp);
+  }
+  SendMessageW(g->brlist, WM_SETREDRAW, FALSE, 0);
+  SendMessageW(g->brlist, LB_RESETCONTENT, 0, 0);
+  br_clear(g);
+  if (dir[0]) {
+    wchar_t up[1100]; size_t dl = wcslen(dir);
+    br_parent(dir, up, 1100);
+    br_add(g, up, BR_UP, L"Up one folder", n + 1);
+    for (i = 0; i < n; i++) {
+      swprintf(full, 1200, L"%s%s%s", dir, dir[dl - 1] == L'\\' ? L"" : L"\\", names[i].name);
+      if (names[i].dir) { swprintf(text, 1200, L"%s, folder", names[i].name); br_add(g, full, BR_FOLDER, text, n + 1); }
+      else br_add(g, full, BR_FILE, names[i].name, n + 1);
+      free(names[i].name);
+    }
+  } else {
+    wchar_t drives[512], *r; int nd = 0;
+    DWORD dn = GetLogicalDriveStringsW(511, drives);
+    for (r = drives; dn && dn < 511 && *r; r += wcslen(r) + 1) nd++;
+    for (r = drives; dn && dn < 511 && *r; r += wcslen(r) + 1) {
+      wchar_t vol[MAX_PATH + 1] = L""; UINT t = GetDriveTypeW(r);
+      if ((t == DRIVE_FIXED || t == DRIVE_RAMDISK) && !GetVolumeInformationW(r, vol, MAX_PATH + 1, NULL, NULL, NULL, NULL, 0))
+        vol[0] = 0;                               /* removable, CD and network drives aren't asked: they can be slow */
+      swprintf(text, 1200, vol[0] ? L"%.2s %s, drive" : L"%.2s%s, drive", r, vol);
+      br_add(g, r, BR_DRIVE, text, nd);
+    }
+  }
+  free(names);
+  SendMessageW(g->brlist, WM_SETREDRAW, TRUE, 0);
+  InvalidateRect(g->brlist, NULL, TRUE);
+  SetThreadErrorMode(old_mode, NULL);
+  swprintf(g->br_dir, 1100, L"%s", dir);
+  {                                            /* the list's name: the folder's, "C:" for a drive's top */
+    wchar_t lab[300]; size_t ln;
+    swprintf(lab, 300, L"%s", dir[0] ? br_name(dir) : L"Drives");
+    ln = wcslen(lab);
+    if (ln > 1 && lab[ln - 1] == L'\\') lab[ln - 1] = 0;
+    SetWindowTextW(g->brlab, lab);
+  }
+  SetWindowTextW(g->brdir, dir);
+  if (select) for (i = 0; i < g->nbr; i++) if (!_wcsicmp(g->br[i].path, select)) { k = i; break; }
+  if (g->nbr) br_pick(g, k);
+  g->br_typed_n = 0;
+  br_preview(g);
+  return true;
+}
+static void br_up(Gui *g) {
+  wchar_t up[1100], from[1100];
+  if (!g->br_dir[0]) { beep(); return; }           /* the drives: nothing above */
+  swprintf(from, 1100, L"%s", g->br_dir);
+  br_parent(from, up, 1100);
+  br_show(g, up, from);
+}
+/* back to the Sampler page (on `to`), the preview stopped and the folder remembered */
+static void br_leave(Gui *g, HWND to) {
+  smp_plug_preview(g->P, NULL); g->br_playing[0] = 0;
+  br_save(g);
+  show_page(g, PG_SAMPLER, to);
+}
+/* Enter on the list: on a folder, drive or the way up, it opens (unless it is part of a pick with sound files in
+   it, as after Ctrl+A); otherwise the picked sound files join the samples */
+static void br_enter(Gui *g) {
+  int k = (int)SendMessageW(g->brlist, LB_GETCARETINDEX, 0, 0), n, i, nf = 0, *sel; wchar_t **files;
+  if (k < 0 || k >= g->nbr) { beep(); return; }
+  n = (int)SendMessageW(g->brlist, LB_GETSELCOUNT, 0, 0);
+  sel = calloc((size_t)(n > 0 ? n : 1), sizeof *sel); files = calloc((size_t)(n > 0 ? n : 1), sizeof *files);
+  if (!sel || !files) { free(sel); free(files); beep(); return; }
+  if (n > 0) n = (int)SendMessageW(g->brlist, LB_GETSELITEMS, (WPARAM)n, (LPARAM)sel);
+  for (i = 0; i < n; i++) if (sel[i] >= 0 && sel[i] < g->nbr && g->br[sel[i]].kind == BR_FILE) files[nf++] = g->br[sel[i]].path;
+  free(sel);
+  if (g->br[k].kind != BR_FILE && (!SendMessageW(g->brlist, LB_GETSEL, (WPARAM)k, 0) || !nf)) {
+    free(files);
+    if (g->br[k].kind == BR_UP) br_up(g);
+    else { wchar_t p[1100]; swprintf(p, 1100, L"%s", g->br[k].path); br_show(g, p, NULL); }
+    return;
+  }
+  if (!nf) { free(files); beep(); return; }
+  smp_plug_preview(g->P, NULL); g->br_playing[0] = 0;
+  load_paths_w(g, files, nf, SMP_LOAD_ADD, false);
+  free(files);
+  br_leave(g, g->zlist);
+}
+/* typing a name: the first item from the cursor on that starts with what was typed in the last second; the same
+   letter again goes on to the next one with it */
+static void br_type(Gui *g, wchar_t c) {
+  ULONGLONG now = GetTickCount64(); int k = (int)SendMessageW(g->brlist, LB_GETCARETINDEX, 0, 0), i, len;
+  bool same = true; wchar_t t[1200];
+  if (now - g->br_typed_at > 1000) g->br_typed_n = 0;
+  g->br_typed_at = now;
+  if (g->br_typed_n < 63) g->br_typed[g->br_typed_n++] = c;
+  g->br_typed[g->br_typed_n] = 0;
+  for (i = 1; i < g->br_typed_n; i++) if (towlower(g->br_typed[i]) != towlower(g->br_typed[0])) same = false;
+  len = same ? 1 : g->br_typed_n;
+  if (!g->nbr) { beep(); return; }
+  for (i = same ? 1 : 0; i <= g->nbr; i++) {
+    int j = ((k < 0 ? 0 : k) + i) % g->nbr;
+    if (SendMessageW(g->brlist, LB_GETTEXTLEN, (WPARAM)j, 0) >= 1200) continue;
+    SendMessageW(g->brlist, LB_GETTEXT, (WPARAM)j, (LPARAM)t);
+    if (!_wcsnicmp(t, g->br_typed, (size_t)len)) { br_pick(g, j); br_preview(g); return; }
+  }
+  beep();
+}
+/* Enter in the Folder box: a folder typed or pasted opens; a sound file opens its folder, on it */
+static void br_go(Gui *g) {
+  wchar_t t[1100], x[1100], full[1100], *q = t; DWORD a; size_t n;
+  GetWindowTextW(g->brdir, t, 1100);
+  while (*q == L' ' || *q == L'"') q++;
+  n = wcslen(q); while (n && (q[n - 1] == L' ' || q[n - 1] == L'"')) q[--n] = 0;
+  if (!*q) { br_show(g, L"", g->br_dir); focus(g->brlist); return; }
+  if (!ExpandEnvironmentStringsW(q, x, 1100) || !GetFullPathNameW(x, 1100, full, NULL)) { beep(); return; }
+  n = wcslen(full);
+  if (n > 3 && full[n - 1] == L'\\' && !is_root(full)) full[--n] = 0;
+  a = GetFileAttributesW(full);
+  if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) { if (br_show(g, full, NULL)) focus(g->brlist); return; }
+  if (a != INVALID_FILE_ATTRIBUTES && audio_name(full)) {
+    wchar_t up[1100]; br_parent(full, up, 1100);
+    if (br_show(g, up, full)) focus(g->brlist);
+    return;
+  }
+  beep();
+}
+/* Add samples: the browser opens on the folder last browsed, else the selected sample's, else the drives */
+static void br_open(Gui *g) {
+  SmpSettings s; wchar_t d[1100] = L"", sel[1100] = L""; char path[1100]; DWORD a;
+  smp_settings_get(&s);
+  SendMessageW(g->brprev, BM_SETCHECK, s.browse_preview ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(g->brmap, BM_SETCHECK, s.no_map ? BST_UNCHECKED : BST_CHECKED, 0);
+  if (s.browse_dir[0] && MultiByteToWideChar(CP_UTF8, 0, s.browse_dir, -1, d, 1100) &&
+      (a = GetFileAttributesW(d)) != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+  } else if (smp_plug_sample_path(g->P, path, sizeof path) && MultiByteToWideChar(CP_UTF8, 0, path, -1, sel, 1100)) {
+    br_parent(sel, d, 1100);
+    if ((a = GetFileAttributesW(d)) == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) d[0] = sel[0] = 0;
+  } else d[0] = 0;
+  g->br_playing[0] = 0;
+  if (!br_show(g, d, sel[0] ? sel : NULL)) br_show(g, L"", NULL);
+  show_page(g, PG_BROWSE, g->brlist);
+  br_preview(g);
 }
 
 /* ---- drag and drop: a file dropped anywhere on the window loads ---- */
@@ -951,9 +1526,29 @@ static HRESULT STDMETHODCALLTYPE d_over(IDropTarget *t, DWORD k, POINTL p, DWORD
   (void)k; (void)p; *eff = ((Drop *)t)->ok ? DROPEFFECT_COPY : DROPEFFECT_NONE; return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE d_leave(IDropTarget *t) { ((Drop *)t)->ok = 0; return S_OK; }
+/* Dropped files: an instrument first loads that instrument (the SoundFont player plays); otherwise every file loads
+   as the Sampler's samples, in place of those it has (and the Sampler plays) */
+static void drop_files(Gui *g, wchar_t **list, int n) {
+  if (n <= 0) return;
+  if (font_name(list[0])) load_path_w(g, list[0], LOAD_DROPPED);
+  else load_paths_w(g, list, n, SMP_LOAD_ALL, true);
+}
+/* the files of a drop, as full paths (freed with free_files) */
+static int hdrop_files(HDROP h, wchar_t ***out) {
+  UINT n = DragQueryFileW(h, 0xFFFFFFFF, NULL, 0), i; int k = 0;
+  wchar_t **list = n ? calloc(n, sizeof *list) : NULL;
+  *out = list;
+  for (i = 0; list && i < n && i < SMP_MULTI_MAX; i++) {
+    UINT len = DragQueryFileW(h, i, NULL, 0);
+    if (!len || !(list[k] = malloc((len + 1) * sizeof(wchar_t)))) continue;
+    if (DragQueryFileW(h, i, list[k], len + 1)) k++; else free(list[k]);
+  }
+  return k;
+}
 static void drop_hdrop(Gui *g, HDROP h) {
-  wchar_t w[1100];
-  if (DragQueryFileW(h, 0, w, 1100)) load_path_w(g, w, LOAD_DROPPED);
+  wchar_t **list; int n = hdrop_files(h, &list);
+  drop_files(g, list, n);
+  free_files(list, n);
 }
 /* The drop only notes the file and posts WM_DROPPED: the load (maybe a decode) runs after the drag has returned, so
    Explorer or the Media Explorer isn't kept waiting, and nothing loads inside OLE's drag loop. */
@@ -963,10 +1558,15 @@ static HRESULT STDMETHODCALLTYPE d_drop(IDropTarget *t, IDataObject *o, DWORD k,
   if (o && d->g && !d->g->closing && SUCCEEDED(o->lpVtbl->GetData(o, &hdrop_fmt, &m))) {
     HDROP h = (HDROP)GlobalLock(m.hGlobal);
     if (h) {
-      if (DragQueryFileW(h, 0, d->g->dropped, 1100) && d->g->win) {
+      wchar_t **list; int n = hdrop_files(h, &list), i; size_t len = 1;
+      for (i = 0; i < n; i++) len += wcslen(list[i]) + 1;
+      if (n && d->g->win && !d->g->dropped && (d->g->dropped = calloc(len, sizeof(wchar_t))) != NULL) {
+        wchar_t *at = d->g->dropped;
+        for (i = 0; i < n; i++) { wcscpy(at, list[i]); at += wcslen(list[i]) + 1; }
         PostMessageW(d->g->win, WM_DROPPED, 0, 0);
         *eff = DROPEFFECT_COPY;
       }
+      free_files(list, n);
       GlobalUnlock(m.hGlobal);
     }
     ReleaseStgMedium(&m);
@@ -1018,8 +1618,9 @@ static void show_page(Gui *g, int page, HWND to) {
   HWND f = GetFocus(); int i, q;
   if (page == PG_SETTINGS) { rescan_used(g); find_ffmpeg(g, 0); show_settings(g); }
   if (page == PG_FONT) { SfCfg c; sf_cfg(g, &c); g->sf_one = c.one != 0; }
+  if (g->page == PG_BROWSE && page != PG_BROWSE && g->br_playing[0]) { smp_plug_preview(g->P, NULL); g->br_playing[0] = 0; }
   g->page = page;
-  if (page != PG_SETTINGS) {                  /* the tab control shows the page's tab */
+  if (page == PG_SAMPLER || page == PG_FONT) {   /* the tab control shows the page's tab */
     int k = page == PG_FONT ? 1 : 0;
     g->setting_tab = true;
     if (SendMessageW(g->tabs, TCM_GETCURFOCUS, 0, 0) != k) SendMessageW(g->tabs, TCM_SETCURFOCUS, (WPARAM)k, 0);
@@ -1043,7 +1644,13 @@ static void set_tab(Gui *g, int which) {
 static void click(Gui *g, int id) {
   int m;
   switch (id) {
-    case ID_BROWSE: browse_file(g, 0); break;
+    case ID_ZADD: br_open(g); break;
+    case ID_BRCANCEL: br_leave(g, g->zadd); break;
+    case ID_BRPREVIEW: br_save(g); br_preview(g); break;
+    case ID_BRMAP: br_save(g); break;
+    case ID_KEYPAN: set_keypan(g); break;
+    case ID_ZREMOVE: zone_remove(g); break;
+    case ID_ZEXPLODE: zone_explode(g); break;
     case ID_SFBROWSE: browse_file(g, 1); break;
     case ID_SETTINGS: case ID_SFSETTINGS: show_page(g, PG_SETTINGS, NULL); break;
     case ID_BACK:                             /* to the main page that plays, on its Settings button */
@@ -1053,6 +1660,9 @@ static void click(Gui *g, int id) {
     case ID_DIRBROWSE: browse_folder(g); break;
     case ID_FFBROWSE: browse_ffmpeg(g); break;
     case ID_CLEAR: clear_cache(g); break;
+    case ID_UPDATE:
+      if (smp_update_start()) { g->upd_wait = true; show_update(g); } else beep();   /* one is running */
+      break;
   }
 }
 
@@ -1071,11 +1681,14 @@ static LRESULT CALLBACK ctl_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
   if (g->closing) return DefSubclassProc(h, m, w, l);
   if (m == WM_SETFOCUS) { g->last = h; g->had_focus = true; }
   if (m == WM_SETFOCUS && (id == ID_FILE || id == ID_SFFILE)) file_list(g, id == ID_SFFILE, true);   /* new files show */
+  if (m == WM_SETFOCUS && id == ID_FILE && smp_plug_sample_path(g->P, g->file_base, sizeof g->file_base) != 1) g->file_base[0] = 0;
+  if (m == WM_KEYDOWN && w == VK_RETURN && id == ID_FILE) { file_keep(g); return 0; }
+  if (m == WM_CHAR && (w == '\r' || w == '\n') && id == ID_FILE) return 0;
   if (m == WM_KILLFOCUS && !(w && IsChild(g->win, (HWND)w))) g->had_focus = false;   /* gone out of the window */
   shift = GetKeyState(VK_SHIFT) < 0; ctrl = GetKeyState(VK_CONTROL) < 0;
   s = slider_of(g, h);
   if (m == WM_KEYDOWN && w == VK_TAB && ctrl) {           /* Ctrl+Tab, Ctrl+Shift+Tab: the next or previous tab */
-    if (g->page != PG_SETTINGS) {
+    if (g->page == PG_SAMPLER || g->page == PG_FONT) {
       int n = (int)SendMessageW(g->tabs, TCM_GETITEMCOUNT, 0, 0), k = (int)SendMessageW(g->tabs, TCM_GETCURSEL, 0, 0);
       if (s && h == s->ed) edit_end(g, s, true, false);  /* a value being typed is read first */
       if (n > 0) set_tab(g, ((k < 0 ? 0 : k) + (shift ? n - 1 : 1)) % n);
@@ -1107,12 +1720,37 @@ static LRESULT CALLBACK ctl_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id
     if (m == WM_CHAR && w > ' ' && w != 127) { edit_begin(g, s, (wchar_t)w); return 0; }   /* typing starts the box */
     if (m == WM_CHAR) return 0;
   }
+  if (g->page == PG_BROWSE && m == WM_KEYDOWN && w == VK_ESCAPE) { br_leave(g, g->zadd); return 0; }
+  if (g->page == PG_BROWSE && m == WM_CHAR && w == 27) return 0;
+  if (id == ID_BRLIST && m == WM_KEYDOWN) {
+    if (w == VK_RETURN) { br_enter(g); return 0; }
+    if (w == VK_BACK) { br_up(g); return 0; }
+    if (lb_ctrl_key(h, w)) { br_preview(g); return 0; }
+    if (lb_stuck(h, w)) return 0;
+  }
+  if (id == ID_BRLIST && m == WM_CHAR) {
+    if (w == 1 || w == 8 || w == '\r' || w == '\n' || (w == ' ' && ctrl)) return 0;   /* Ctrl+A, Backspace, Enter */
+    if (w > ' ' || (w == ' ' && g->br_typed_n && GetTickCount64() - g->br_typed_at <= 1000)) { br_type(g, (wchar_t)w); return 0; }
+  }
+  if (id == ID_BRDIR && m == WM_KEYDOWN && w == VK_RETURN) { br_go(g); return 0; }
+  if (m == WM_KEYDOWN && w == VK_DELETE && id == ID_ZLIST) { zone_remove(g); return 0; }
+  if (m == WM_KEYDOWN && id == ID_ZLIST && (zones_key(g, w) || lb_stuck(h, w))) return 0;
+  if (m == WM_CHAR && id == ID_ZLIST && (w == 1 || (w == ' ' && GetKeyState(VK_CONTROL) < 0))) return 0;   /* Ctrl+A, Ctrl+Space */
+  if (m == WM_KEYDOWN && w == VK_ESCAPE && id == ID_ZVEL) {   /* as it was */
+    char v[32]; int a, b, c, d;
+    smp_plug_zone_range(g->P, smp_plug_zone_selected(g->P), &a, &b, &c, &d);
+    snprintf(v, sizeof v, "%d,%d", c, d);
+    set_text(h, v); SendMessageW(h, EM_SETSEL, 0, -1);
+    return 0;
+  }
   if (m == WM_KEYDOWN && w == VK_RETURN) {
     if (id == ID_DIR) { apply_dir(g); SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
+    if (id == ID_ZVEL) { vel_apply(g); SendMessageW(h, EM_SETSEL, 0, -1); return 0; }
     if (is_class(h, L"Button")) { SendMessageW(h, BM_CLICK, 0, 0); return 0; }
     if (is_class(h, L"Edit")) return 0;
   }
   if (m == WM_KILLFOCUS && id == ID_DIR) apply_dir(g);
+  if (m == WM_KILLFOCUS && id == ID_ZVEL) vel_apply(g);
   return DefSubclassProc(h, m, w, l);
 }
 
@@ -1122,14 +1760,15 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   switch (m) {
     case WM_TIMER:
       if (w == T_OPEN) { KillTimer(h, T_OPEN); if (!GetFocus() || GetFocus() == h || GetAncestor(GetFocus(), GA_ROOT) == GetAncestor(h, GA_ROOT)) focus(g->order[g->page][0]); }
-      else refresh(g);
+      else { smp_plug_preview_collect(g->P); refresh(g); }   /* and frees what the preview let go */
       return 0;
     case WM_COMMAND: {
       int id = LOWORD(w), code = HIWORD(w);
       if (code == CBN_SELCHANGE && id >= ID_VAL && id < ID_VAL + SMP_NALLPARAMS) {
         LRESULT k = SendMessageW((HWND)l, CB_GETCURSEL, 0, 0);
         if (k >= 0) smp_plug_set_param(g->P, id - ID_VAL, (double)k);
-      } else if (code == CBN_SELCHANGE && (id == ID_STRETCHER || id == ID_KEEPTONE || id == ID_RAWRATE ||
+        if (k >= 0 && smp_param_per_sample(id - ID_VAL)) zones_show(g);   /* the list says each sample's mode */
+      } else if (code == CBN_SELCHANGE && (id == ID_STRETCHER || id == ID_KEEPTONE || id == ID_DECLICK || id == ID_RAWRATE ||
                                            id == ID_RAWCH || id == ID_RAWFMT || id == ID_RAWEND)) {
         LRESULT k = SendMessageW((HWND)l, CB_GETCURSEL, 0, 0);
         if (k >= 0) choose(g, id, (int)k);
@@ -1140,6 +1779,13 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       } else if (code == CBN_SELCHANGE && (id == ID_SFMODE || id == ID_SFPRESET || id == ID_SFCHANNEL ||
                                            (id >= ID_CHAN && id < ID_CHAN + NCH) || (id >= ID_OUT && id < ID_OUT + NCH))) {
         sf_choose(g, id, (int)SendMessageW((HWND)l, CB_GETCURSEL, 0, 0));
+      } else if (code == LBN_SELCHANGE && id == ID_ZLIST) {   /* samples picked in the list */
+        zones_taken(g);
+      } else if (code == LBN_SELCHANGE && id == ID_BRLIST) {  /* the browser's cursor moved: its preview */
+        g->br_typed_n = 0;
+        br_preview(g);
+      } else if (code == LBN_DBLCLK && id == ID_BRLIST) {
+        br_enter(g);
       } else if (code == BN_CLICKED) click(g, id);
       return 0;
     }
@@ -1158,7 +1804,15 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_SETFOCUS: keep_focus(g); return 0;
     case WM_DROPFILES: drop_hdrop(g, (HDROP)w); DragFinish((HDROP)w); return 0;
-    case WM_DROPPED: if (g->dropped[0]) { wchar_t f[1100]; wcscpy(f, g->dropped); g->dropped[0] = 0; load_path_w(g, f, LOAD_DROPPED); } return 0;
+    case WM_DROPPED:
+      if (g->dropped) {
+        wchar_t *buf = g->dropped, *at, *list[SMP_MULTI_MAX]; int n = 0;
+        g->dropped = NULL;
+        for (at = buf; *at && n < SMP_MULTI_MAX; at += wcslen(at) + 1) list[n++] = at;
+        drop_files(g, list, n);
+        free(buf);
+      }
+      return 0;
   }
   return DefWindowProcW(h, m, w, l);
 }
@@ -1228,12 +1882,61 @@ static HWND param_box(Gui *g, int page, int id, int x, int y, int lw, int cw) {
   return c;
 }
 
-#define N_REST (SMP_NPARAMS - 2)
+#define N_REST (SMP_NPARAMS - 2 - 4)                  /* not Keep length and Mode, nor the four ranges */
 #define REST_ROWS ((N_REST + 1) / 2)
-#define W_HEIGHT_S (8 + (4 + REST_ROWS + 2) * ROW + 8)   /* the Sampler page: the tabs, 3 rows, the rest in two
-                                                             columns, Status and Settings */
+#define W_HEIGHT_S (8 + (8 + REST_ROWS + 2) * ROW + 8)   /* the Sampler page: the tabs, 3 rows, the samples (4
+                                                             rows), the rest in two columns, Status and Settings */
 #define W_HEIGHT_F (8 + 23 * ROW + 26 + 8)   /* the SoundFont page with every knob: Settings 23 rows down */
 #define W_HEIGHT (W_HEIGHT_S > W_HEIGHT_F ? W_HEIGHT_S : W_HEIGHT_F)
+
+/* REAPER's own shortcuts come before a plugin window's keys: its message loop takes Ctrl+A (select all items) and
+   the other Ctrl keys for itself, so a list here never saw them. The lists' Ctrl keys (Ctrl+A, Ctrl+Up, Ctrl+Down,
+   Ctrl+Space), while one of them has the focus, are handed to the list as the message is taken from the queue (a
+   WH_GETMESSAGE hook on this thread, which runs before the host's loop sees the message), and also claimed through
+   REAPER's "accelerator" hook (its API, through the cockos.reaper_extension host extension). Every other key is
+   left to the host, as before. One of each for every open window. */
+typedef struct { int caller_version; HWND hwnd_main; int (*Register)(const char *, void *); void *(*GetFunc)(const char *); } RprInfo;
+typedef struct Accel { int (*translate)(MSG *, struct Accel *); bool is_local; void *user; } Accel;
+static HWND accel_wins[64]; static int naccel;
+static int (*accel_register)(const char *, void *);
+static HHOOK key_hook;
+static int accel_key(MSG *m, Accel *a) {
+  wchar_t c[32] = L""; int i;
+  (void)a;
+  if (m->message != WM_KEYDOWN && m->message != WM_KEYUP && m->message != WM_CHAR) return 0;
+  for (i = 0; i < naccel; i++) if (accel_wins[i] && IsChild(accel_wins[i], m->hwnd)) break;
+  if (i == naccel || GetKeyState(VK_CONTROL) >= 0) return 0;
+  if (!GetClassNameW(m->hwnd, c, 32) || _wcsicmp(c, L"ListBox")) return 0;
+  if (m->message == WM_CHAR) return m->wParam == 1 || m->wParam == ' ' ? -1 : 0;   /* Ctrl+A's and Ctrl+Space's */
+  return m->wParam == 'A' || m->wParam == VK_UP || m->wParam == VK_DOWN || m->wParam == VK_SPACE ? -1 : 0;   /* to the list */
+}
+static Accel accel = {accel_key, true, NULL};
+/* a list's Ctrl key, taken from the queue: the list gets it now and the host's loop gets nothing */
+static LRESULT CALLBACK key_hook_proc(int code, WPARAM wp, LPARAM lp) {
+  MSG *m = (MSG *)lp;
+  if (code == HC_ACTION && wp == PM_REMOVE && (m->message == WM_KEYDOWN || m->message == WM_CHAR) && accel_key(m, NULL) == -1) {
+    if (m->message == WM_KEYDOWN) SendMessageW(m->hwnd, WM_KEYDOWN, m->wParam, m->lParam);
+    m->message = WM_NULL;
+  }
+  return CallNextHookEx(key_hook, code, wp, lp);
+}
+static void accel_add(Gui *g) {
+  const RprInfo *R = g->P && g->P->host && g->P->host->get_extension
+                     ? g->P->host->get_extension(g->P->host, "cockos.reaper_extension") : NULL;
+  if (naccel >= 64) return;
+  if (!naccel) {
+    key_hook = SetWindowsHookExW(WH_GETMESSAGE, key_hook_proc, NULL, GetCurrentThreadId());
+    if (R && R->Register && R->Register("accelerator", &accel)) accel_register = R->Register;
+  }
+  accel_wins[naccel++] = g->win;
+}
+static void accel_remove(HWND w) {
+  int i;
+  for (i = 0; i < naccel; i++) if (accel_wins[i] == w) { accel_wins[i] = accel_wins[--naccel]; break; }
+  if (naccel) return;
+  if (accel_register) { accel_register("-accelerator", &accel); accel_register = NULL; }
+  if (key_hook) { UnhookWindowsHookEx(key_hook); key_hook = NULL; }
+}
 
 static bool build(Gui *g, HWND parent) {
   HINSTANCE hi = module();
@@ -1249,6 +1952,7 @@ static bool build(Gui *g, HWND parent) {
                            0, 0, W_WIDTH, W_HEIGHT, parent, NULL, hi, NULL);
   if (!g->win) return false;
   SetWindowLongPtrW(g->win, GWLP_USERDATA, (LONG_PTR)g);
+  accel_add(g);                                /* in REAPER: the lists get their Ctrl keys */
   memset(&nm, 0, sizeof nm); nm.cbSize = sizeof nm;
   SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
   g->font = CreateFontIndirectW(&nm.lfMessageFont);
@@ -1272,14 +1976,26 @@ static bool build(Gui *g, HWND parent) {
   y += ROW;
   g->sample = labelled(g, 0, "Sample", L"EDIT", T | ES_AUTOHSCROLL | ES_READONLY, 8, y, 120, W_WIDTH - 140, 24, ID_SAMPLE);
   y += ROW;
-  g->browse = ctl(g, 0, L"BUTTON", L"Browse", T | BS_PUSHBUTTON, 132, y, 100, 26, ID_BROWSE);
-  g->file[0] = labelled(g, PG_SAMPLER, "File", L"COMBOBOX", T | CBS_DROPDOWNLIST | WS_VSCROLL, 240, y, 40, 470, 320, ID_FILE);
+  g->file[0] = labelled(g, PG_SAMPLER, "File", L"COMBOBOX", T | CBS_DROPDOWNLIST | WS_VSCROLL, 8, y, 120, 470, 320, ID_FILE);
   y += ROW;
+  /* the samples: the list, three rows high, with Add samples and Remove sample beside it, Velocity under them;
+     Start key and End key below (Tab: the list, the buttons, Start key, End key, Velocity) */
+  g->zlist = labelled(g, PG_SAMPLER, "Samples", L"LISTBOX", T | LBS_NOTIFY | LBS_EXTENDEDSEL | WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT,
+                      8, y, 120, 340, 3 * ROW - 6, ID_ZLIST);
+  g->zadd = ctl(g, PG_SAMPLER, L"BUTTON", L"Add samples", T | BS_PUSHBUTTON, 476, y, 136, 26, ID_ZADD);
+  g->zremove = ctl(g, PG_SAMPLER, L"BUTTON", L"Remove sample", T | BS_PUSHBUTTON, 476, y + ROW, 136, 26, ID_ZREMOVE);
+  g->zexplode = ctl(g, PG_SAMPLER, L"BUTTON", L"Explode to tracks", T | BS_PUSHBUTTON, 616, y, 136, 26, ID_ZEXPLODE);
+  g->zlo = slider(g, PG_SAMPLER, "Start key", SL_ZLO, 8, y + 3 * ROW, 120, 236, ID_ZLO);
+  g->zhi = slider(g, PG_SAMPLER, "End key", SL_ZHI, 384, y + 3 * ROW, 160, 200, ID_ZHI);
+  g->zvel = labelled(g, PG_SAMPLER, "Velocity", L"EDIT", T | ES_AUTOHSCROLL, 548, y + 2 * ROW, 60, 96, 24, ID_ZVEL);
+  SendMessageW(g->zvel, EM_SETLIMITTEXT, 30, 0);
+  y += 4 * ROW;
   param_box(g, PG_SAMPLER, SMP_P_KEEP_LENGTH, 8, y, 120, 130);
   param_box(g, PG_SAMPLER, SMP_P_MODE, 384, y, 160, 130);
   y += ROW;
   for (id = 0, k = 0; id < SMP_NPARAMS; id++) {
     if (id == SMP_P_KEEP_LENGTH || id == SMP_P_MODE) continue;
+    if (id == SMP_P_NOTE_LO || id == SMP_P_NOTE_HI || id == SMP_P_VEL_LO || id == SMP_P_VEL_HI) continue;   /* each sample's: Start key, End key, Velocity */
     param_box(g, PG_SAMPLER, id, k % 2 ? 384 : 8, y + (k / 2) * ROW, k % 2 ? 160 : 120, k % 2 ? 200 : 236);
     k++;
   }
@@ -1347,6 +2063,13 @@ static bool build(Gui *g, HWND parent) {
   SendMessageW(g->keeptone, CB_ADDSTRING, 0, (LPARAM)L"Off");
   SendMessageW(g->keeptone, CB_ADDSTRING, 0, (LPARAM)L"On");
   y += ROW;
+  g->declick = labelled(g, 1, "Declick", L"COMBOBOX", T | CBS_DROPDOWNLIST | WS_VSCROLL, 8, y, 140, 260, 200, ID_DECLICK);
+  cb_add(g->declick, "Off");
+  cb_add(g->declick, "On");
+  y += ROW;
+  g->keypan = ctl(g, 1, L"BUTTON", L"Pan notes by key, as if in front of the instrument", T | BS_AUTOCHECKBOX, 152, y,
+                  420, 24, ID_KEYPAN);
+  y += ROW;
   g->dir = labelled(g, 1, "Cache folder", L"EDIT", T | ES_AUTOHSCROLL, 8, y, 140, 470, 24, ID_DIR);
   SendMessageW(g->dir, EM_SETLIMITTEXT, 1000, 0);
   g->dirbrowse = ctl(g, 1, L"BUTTON", L"Browse folder", T | BS_PUSHBUTTON, 630, y, 120, 26, ID_DIRBROWSE);
@@ -1381,7 +2104,27 @@ static bool build(Gui *g, HWND parent) {
   y += ROW;
   g->clear = ctl(g, 1, L"BUTTON", L"Clear cache", T | BS_PUSHBUTTON, 152, y, 120, 26, ID_CLEAR);
   y += ROW;
+  g->upd = ctl(g, 1, L"BUTTON", L"Update Samplosis", T | BS_PUSHBUTTON, 152, y, 140, 26, ID_UPDATE);
+  y += ROW;
+  g->updstatus = labelled(g, 1, "Update", L"EDIT", T | ES_AUTOHSCROLL | ES_READONLY, 8, y, 140, 470, 24, ID_UPDSTATUS);
+  smp_update_status(NULL, 0, &g->upd_seen);   /* a check finished before this window opened isn't its */
+  y += ROW;
   g->back = ctl(g, 1, L"BUTTON", L"Back", T | BS_PUSHBUTTON, 152, y, 120, 26, ID_BACK);
+
+  /* the file browser */
+  y = 8;
+  g->brdir = labelled(g, PG_BROWSE, "Folder", L"EDIT", T | ES_AUTOHSCROLL, 8, y, 120, W_WIDTH - 140, 24, ID_BRDIR);
+  SendMessageW(g->brdir, EM_SETLIMITTEXT, 1000, 0);
+  y += ROW;
+  g->brlab = ctl(g, PG_BROWSE, L"STATIC", L"Drives", SS_LEFT | SS_NOPREFIX, 8, y + 4, 120, 20, -1);
+  g->brlist = ctl(g, PG_BROWSE, L"LISTBOX", L"", T | LBS_NOTIFY | LBS_EXTENDEDSEL | WS_VSCROLL | WS_BORDER |
+                  LBS_NOINTEGRALHEIGHT, 132, y, W_WIDTH - 140, 18 * ROW, ID_BRLIST);
+  y += 18 * ROW + 6;
+  g->brprev = ctl(g, PG_BROWSE, L"BUTTON", L"Preview while browsing", T | BS_AUTOCHECKBOX, 132, y, 260, 24, ID_BRPREVIEW);
+  g->brmap = ctl(g, PG_BROWSE, L"BUTTON", L"Set start and end keys from file names", T | BS_AUTOCHECKBOX, 400, y, 352, 24,
+                 ID_BRMAP);
+  y += ROW;
+  g->brcancel = ctl(g, PG_BROWSE, L"BUTTON", L"Cancel", T | BS_PUSHBUTTON, 132, y, 120, 26, ID_BRCANCEL);
 
   for (id = 0; id < SMP_NALLPARAMS; id++) show_param(g, id, true);
   show_page(g, smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER, NULL);   /* opens on the tab that plays */
@@ -1399,6 +2142,7 @@ void smp_gui_close(Plug *P) {
   Gui *g = P ? P->gui : NULL;
   if (!g) return;
   g->closing = true;
+  if (g->br_playing[0]) smp_plug_preview(P, NULL);   /* the browser's preview stops with it */
   P->gui = NULL; g->P = NULL;                 /* the plugin may be freed right after this */
   if (g->win) {
     KillTimer(g->win, T_REFRESH); KillTimer(g->win, T_OPEN);
@@ -1411,6 +2155,7 @@ void smp_gui_close(Plug *P) {
       g->aps->lpVtbl->ClearHwndProps(g->aps, g->tabs, (DWORD)OBJID_CLIENT, CHILDID_SELF, props, 1);
     }
     if (g->drop_registered) RevokeDragDrop(g->win);
+    accel_remove(g->win);
     DestroyWindow(g->win); g->win = NULL;
   }
   if (!g->modal) gui_free(g);                 /* else the dialog's caller frees it when the dialog returns */
@@ -1420,6 +2165,8 @@ static void gui_free(Gui *g) {
   if (g->aps) g->aps->lpVtbl->Release(g->aps);
   if (g->ole_init) OleUninitialize();
   if (g->font) DeleteObject(g->font);
+  free(g->dropped);
+  br_clear(g); free(g->br);
   memset(g, 0xDD, sizeof *g);                 /* a use after free shows up as garbage, not as old values */
   free(g);
 }
