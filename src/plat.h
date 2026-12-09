@@ -4,7 +4,7 @@
 #ifndef SMP_PLAT_H
 #define SMP_PLAT_H
 #ifdef _WIN32
-#include "plat.h"
+#include <windows.h>
 #else
 #include "plat_posix.h"
 #endif
