@@ -625,7 +625,7 @@ end on
 """
 
 
-def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None):
+def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None, wave=None):
     libdir = tmp_path / "Library"
     inst = libdir / "Instruments"
     inst.mkdir(parents=True, exist_ok=True)
@@ -635,7 +635,7 @@ def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None):
         right = sine(n, 880.0)
         write_wav(inst / "a.wav", np.stack([left, right], axis=1))
     else:
-        write_wav(inst / "a.wav", sine(n, 440.0))
+        write_wav(inst / "a.wav", sine(n, 440.0) if wave is None else wave)
     return write_k5_nki(inst / (name + ".nki"), name=name,
                         groups=[(group_pub("G0"), b"")],
                         zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
@@ -2164,6 +2164,217 @@ end on
     finally:
         lib.smp_ksp_state_free(st)
         lib.smp_ksp_free(p)
+
+
+def _ksp_insert_fx_note(fx_type, param_lines, slot=6, note_len=50000):
+    setup = "\n".join("  set_engine_par(%s,-1,%d,$NI_INSERT_BUS)" % (p, slot) for p in param_lines)
+    return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,%s,-1,%d,$NI_INSERT_BUS)
+%s
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,%d)
+end on
+""" % (fx_type, slot, setup, note_len)
+
+
+def _hf_rms(x, hz=1500.0):
+    m = x.mean(axis=1)
+    m = (m - m.mean()) * np.hanning(len(m))
+    spec = np.abs(np.fft.rfft(m))
+    freqs = np.fft.rfftfreq(len(m), 1.0 / OUT)
+    return float(np.sqrt(np.mean(np.square(spec[freqs >= hz]))))
+
+
+def _saw_wave(n=None, freq=220.0, amp=0.4):
+    n = n or RATE // 2
+    t = np.arange(n, dtype=np.float64) / RATE
+    return amp * (2.0 * ((freq * t) % 1.0) - 1.0)
+
+
+def _render_fx(lib, tmp_path, tag, fx_type, params, secs=0.35, slot=6, note_len=50000, wave=None):
+    script = _ksp_insert_fx_note(fx_type, params, slot, note_len)
+    nki = _simple_scripted_nki(tmp_path, "Fx_" + tag, script, wave=wave)
+    return _render(lib, nki, 0, tmp_path, "fx_" + tag, secs=secs, events="midi 144 60 100 0\n")
+
+
+def _fx_param(name, value):
+    return "$ENGINE_PAR_%s, %s" % (name, value)
+
+
+def _replika_params(rtype, extra=()):
+    return [
+        _fx_param("SEND_EFFECT_DRY_LEVEL", 0), _fx_param("SEND_EFFECT_OUTPUT_GAIN", 396851),
+        _fx_param("RDL_TIME_UNIT", "$NI_SYNC_UNIT_ABS"), _fx_param("RDL_TIME", 100000),
+        _fx_param("RDL_FEEDBACK", 500000), _fx_param("RDL_LOWCUT", 0),
+        _fx_param("RDL_HIGHCUT", 1000000), _fx_param("RDL_SATURATION", 0),
+        _fx_param("RDL_DEPTH", 0), _fx_param("RDL_TYPE", rtype),
+    ] + list(extra)
+
+
+def test_ksp_replika_types_tone_and_stereo(lib, tmp_path):
+    """Replika's type models, high-cut tone and pan/width controls audibly change the delay."""
+    xs = {}
+    for t in range(5):
+        xs[t] = _render_fx(lib, tmp_path, "rdl%d" % t, "$EFFECT_TYPE_REPLIKA", _replika_params(t), secs=0.42)
+        assert _rms(xs[t][int(0.09 * OUT):int(0.32 * OUT)]) > 0.005, t
+    for t in range(1, 5):
+        assert _rms(xs[t][int(0.09 * OUT):int(0.32 * OUT)] -
+                    xs[0][int(0.09 * OUT):int(0.32 * OUT)]) > 0.002, t
+    saw = _saw_wave()
+    dark = _render_fx(lib, tmp_path, "rdl_dark", "$EFFECT_TYPE_REPLIKA",
+                      _replika_params(0, [_fx_param("RDL_HIGHCUT", 180000)]), secs=0.32, wave=saw)
+    bright = _render_fx(lib, tmp_path, "rdl_bright", "$EFFECT_TYPE_REPLIKA",
+                        _replika_params(0, [_fx_param("RDL_HIGHCUT", 1000000)]), secs=0.32, wave=saw)
+    assert _hf_rms(dark[int(0.09 * OUT):]) < _hf_rms(bright[int(0.09 * OUT):]) * 0.75
+    left = _render_fx(lib, tmp_path, "rdl_left", "$EFFECT_TYPE_REPLIKA",
+                      _replika_params(0, [_fx_param("RDL_PAN", 0)]), secs=0.32)
+    right = _render_fx(lib, tmp_path, "rdl_right", "$EFFECT_TYPE_REPLIKA",
+                       _replika_params(0, [_fx_param("RDL_PAN", 1000000)]), secs=0.32)
+    ls = slice(int(0.09 * OUT), int(0.32 * OUT))
+    assert _rms(left[ls, 0]) > _rms(left[ls, 1]) * 2.0
+    assert _rms(right[ls, 1]) > _rms(right[ls, 0]) * 2.0
+
+
+def _rv2_params(extra=()):
+    return [
+        _fx_param("SEND_EFFECT_DRY_LEVEL", 0), _fx_param("SEND_EFFECT_OUTPUT_GAIN", 396851),
+        _fx_param("RV2_TIME", 800000), _fx_param("RV2_SIZE", 500000),
+        _fx_param("RV2_DAMPING", 300000), _fx_param("RV2_PREDELAY", 0),
+        _fx_param("RV2_HIGHCUT", 1000000), _fx_param("RV2_LOWSHELF", 0),
+        _fx_param("RV2_STEREO", 500000), _fx_param("RV2_DIFF", 500000),
+        _fx_param("RV2_MOD", 0), _fx_param("RV2_TYPE", "$NI_REVERB2_TYPE_ROOM"),
+    ] + list(extra)
+
+
+def _irc_params(extra=()):
+    return [
+        _fx_param("SEND_EFFECT_DRY_LEVEL", 0), _fx_param("SEND_EFFECT_OUTPUT_GAIN", 396851),
+        _fx_param("IRC_PREDELAY", 0), _fx_param("IRC_LENGTH_RATIO_ER", 500000),
+        _fx_param("IRC_LENGTH_RATIO_LR", 500000), _fx_param("IRC_FREQ_LOWPASS_ER", 1000000),
+        _fx_param("IRC_FREQ_HIGHPASS_ER", 0), _fx_param("IRC_FREQ_LOWPASS_LR", 1000000),
+        _fx_param("IRC_FREQ_HIGHPASS_LR", 0), _fx_param("IRC_ER_LR_BOUNDARY", 500000),
+        _fx_param("IRC_AUTO_GAIN", 500000), _fx_param("IRC_REVERSE", 0),
+    ] + list(extra)
+
+
+def test_ksp_rv2_model_modulation_and_irc_controls(lib, tmp_path):
+    """Reverb2 room/hall, diffusion, modulation and stereo width, plus IRC early/late, boundary,
+    auto-gain, filtering and reverse controls all affect the rendered reverb."""
+    room = _render_fx(lib, tmp_path, "rv2_room", "$EFFECT_TYPE_REVERB2", _rv2_params(), secs=0.75, slot=7)
+    hall = _render_fx(lib, tmp_path, "rv2_hall", "$EFFECT_TYPE_REVERB2",
+                      _rv2_params([_fx_param("RV2_TYPE", "$NI_REVERB2_TYPE_HALL")]), secs=0.75, slot=7)
+    tail = slice(int(0.28 * OUT), int(0.68 * OUT))
+    assert _rms(room[tail]) > 0.002 and _rms(hall[tail]) > _rms(room[tail]) * 1.05
+    mod = _render_fx(lib, tmp_path, "rv2_mod", "$EFFECT_TYPE_REVERB2",
+                     _rv2_params([_fx_param("RV2_MOD", 1000000)]), secs=0.75, slot=7)
+    assert _rms(mod[tail] - room[tail]) > 0.0005
+    diff = _render_fx(lib, tmp_path, "rv2_diff", "$EFFECT_TYPE_REVERB2",
+                      _rv2_params([_fx_param("RV2_DIFF", 1000000)]), secs=0.75, slot=7)
+    assert _rms(diff[tail] - room[tail]) > 0.0005
+    mono = _render_fx(lib, tmp_path, "rv2_mono", "$EFFECT_TYPE_REVERB2",
+                      _rv2_params([_fx_param("RV2_STEREO", 0)]), secs=0.75, slot=7)
+    wide = _render_fx(lib, tmp_path, "rv2_wide", "$EFFECT_TYPE_REVERB2",
+                      _rv2_params([_fx_param("RV2_STEREO", 1000000)]), secs=0.75, slot=7)
+    assert _rms(wide[tail, 0] - wide[tail, 1]) > _rms(mono[tail, 0] - mono[tail, 1])
+
+    base = _render_fx(lib, tmp_path, "irc_base", "$EFFECT_TYPE_IRC", _irc_params(), secs=0.8, slot=7)
+    short_lr = _render_fx(lib, tmp_path, "irc_short", "$EFFECT_TYPE_IRC",
+                          _irc_params([_fx_param("IRC_LENGTH_RATIO_LR", 100000)]), secs=0.8, slot=7)
+    long_lr = _render_fx(lib, tmp_path, "irc_long", "$EFFECT_TYPE_IRC",
+                         _irc_params([_fx_param("IRC_LENGTH_RATIO_LR", 950000)]), secs=0.8, slot=7)
+    late = slice(int(0.3 * OUT), int(0.7 * OUT))
+    assert _rms(long_lr[late]) > _rms(short_lr[late]) * 1.5
+    rev = _render_fx(lib, tmp_path, "irc_rev", "$EFFECT_TYPE_IRC",
+                     _irc_params([_fx_param("IRC_REVERSE", 1)]), secs=0.8, slot=7)
+    assert _rms(rev[late] - base[late]) > 0.001
+    ag_lo = _render_fx(lib, tmp_path, "irc_ag_lo", "$EFFECT_TYPE_IRC",
+                       _irc_params([_fx_param("IRC_AUTO_GAIN", 0)]), secs=0.8, slot=7)
+    ag_hi = _render_fx(lib, tmp_path, "irc_ag_hi", "$EFFECT_TYPE_IRC",
+                       _irc_params([_fx_param("IRC_AUTO_GAIN", 1000000)]), secs=0.8, slot=7)
+    assert _rms(ag_hi[tail]) > _rms(ag_lo[tail]) * 2.0
+    early = slice(int(0.012 * OUT), int(0.17 * OUT))
+    er = _render_fx(lib, tmp_path, "irc_er", "$EFFECT_TYPE_IRC",
+                    _irc_params([_fx_param("IRC_LENGTH_RATIO_ER", 1000000)]), secs=0.8, slot=7)
+    assert _rms(er[early] - base[early]) > 0.0005
+    bound = _render_fx(lib, tmp_path, "irc_bound", "$EFFECT_TYPE_IRC",
+                       _irc_params([_fx_param("IRC_ER_LR_BOUNDARY", 0)]), secs=0.8, slot=7)
+    assert _rms(bound[early] - base[early]) > 0.0005
+    saw = _saw_wave()
+    dark = _render_fx(lib, tmp_path, "irc_dark", "$EFFECT_TYPE_IRC",
+                      _irc_params([_fx_param("IRC_FREQ_LOWPASS_LR", 180000)]), secs=0.8, slot=7, wave=saw)
+    bright = _render_fx(lib, tmp_path, "irc_bright", "$EFFECT_TYPE_IRC",
+                        _irc_params([_fx_param("IRC_FREQ_LOWPASS_LR", 1000000)]), secs=0.8, slot=7, wave=saw)
+    assert _hf_rms(dark[tail]) < _hf_rms(bright[tail]) * 0.8
+
+
+def test_ksp_modulation_and_dynamics_effect_fidelity(lib, tmp_path):
+    """Tempo-synced chorus/flanger/phaser and compressor, limiter and tape saturation parameters are audible."""
+    def mod_script(fx_type, lines):
+        return _render_fx(lib, tmp_path, "mod_" + fx_type.split("_")[-1].lower(), fx_type, lines,
+                          secs=0.28, slot=6)
+    ch_abs = mod_script("$EFFECT_TYPE_CHORUS", [
+        _fx_param("CH_DEPTH", 800000), _fx_param("CH_SPEED", 500000),
+        _fx_param("CH_SPEED_UNIT", "$NI_SYNC_UNIT_ABS"), _fx_param("CH_PHASE", 500000),
+        _fx_param("CHORAL_MIX", 1000000), _fx_param("CHORAL_VOICES", 500000)])
+    ch_sync = mod_script("$EFFECT_TYPE_CHORUS", [
+        _fx_param("CH_DEPTH", 800000), _fx_param("CH_SPEED", 500000),
+        _fx_param("CH_SPEED_UNIT", "$NI_SYNC_UNIT_QUARTER"), _fx_param("CH_PHASE", 500000),
+        _fx_param("CHORAL_MIX", 1000000), _fx_param("CHORAL_VOICES", 500000)])
+    assert _rms(ch_abs - ch_sync) > 0.002
+    fl_a = mod_script("$EFFECT_TYPE_FLANGER", [
+        _fx_param("FL_DEPTH", 800000), _fx_param("FL_SPEED", 400000),
+        _fx_param("FL_FEEDBACK", 700000), _fx_param("FL_COLOR", 0)])
+    fl_b = mod_script("$EFFECT_TYPE_FLANGER", [
+        _fx_param("FL_DEPTH", 800000), _fx_param("FL_SPEED", 400000),
+        _fx_param("FL_FEEDBACK", 700000), _fx_param("FL_COLOR", 1000000)])
+    assert _rms(fl_a - fl_b) > 0.0005
+    ph_a = mod_script("$EFFECT_TYPE_PHASER", [
+        _fx_param("PH_DEPTH", 800000), _fx_param("PH_SPEED", 400000),
+        _fx_param("PH_FEEDBACK", 600000), _fx_param("PHASIS_CENTER", 0)])
+    ph_b = mod_script("$EFFECT_TYPE_PHASER", [
+        _fx_param("PH_DEPTH", 800000), _fx_param("PH_SPEED", 400000),
+        _fx_param("PH_FEEDBACK", 600000), _fx_param("PHASIS_CENTER", 1000000)])
+    assert _rms(ph_a - ph_b) > 0.002
+
+    comp_hi = _render_fx(lib, tmp_path, "comp_hi", "$EFFECT_TYPE_COMPRESSOR", [
+        _fx_param("THRESHOLD", 900000), _fx_param("RATIO", 850000),
+        _fx_param("COMP_ATTACK", 0), _fx_param("COMP_DECAY", 150000),
+        _fx_param("COMP_LINK", 1), _fx_param("SCOMP_MAKEUP", 500000)], secs=0.2)
+    comp_lo = _render_fx(lib, tmp_path, "comp_lo", "$EFFECT_TYPE_COMPRESSOR", [
+        _fx_param("THRESHOLD", 100000), _fx_param("RATIO", 850000),
+        _fx_param("COMP_ATTACK", 0), _fx_param("COMP_DECAY", 150000),
+        _fx_param("COMP_LINK", 1), _fx_param("SCOMP_MAKEUP", 500000)], secs=0.2)
+    assert _rms(comp_lo) < _rms(comp_hi) * 0.5
+    comp_type = _render_fx(lib, tmp_path, "comp_type", "$EFFECT_TYPE_COMPRESSOR", [
+        _fx_param("THRESHOLD", 100000), _fx_param("RATIO", 850000),
+        _fx_param("COMP_ATTACK", 0), _fx_param("COMP_DECAY", 150000),
+        _fx_param("COMP_LINK", 1), _fx_param("SCOMP_MAKEUP", 500000),
+        _fx_param("COMP_TYPE", "$NI_COMP_TYPE_PRO")], secs=0.2)
+    assert _rms(comp_type - comp_lo) > 1e-5
+
+    lim_base = _render_fx(lib, tmp_path, "lim_base", "$EFFECT_TYPE_LIMITER", [
+        _fx_param("LIM_IN_GAIN", 500000), _fx_param("LIM_RELEASE", 150000)], secs=0.2)
+    lim_hot = _render_fx(lib, tmp_path, "lim_hot", "$EFFECT_TYPE_LIMITER", [
+        _fx_param("LIM_IN_GAIN", 950000), _fx_param("LIM_RELEASE", 150000)], secs=0.2)
+    p0 = float(np.max(np.abs(lim_base)))
+    p1 = float(np.max(np.abs(lim_hot)))
+    assert p1 > p0 * 1.2 and p1 < 1.1, (p0, p1)
+
+    tape_clean = _render_fx(lib, tmp_path, "tape_clean", "$EFFECT_TYPE_TAPE_SAT", [
+        _fx_param("TP_GAIN", 500000), _fx_param("TP_WARMTH", 0),
+        _fx_param("TP_HF_ROLLOFF", 0), _fx_param("TP_QUALITY", 1000000)], secs=0.2)
+    tape_drive = _render_fx(lib, tmp_path, "tape_drive", "$EFFECT_TYPE_TAPE_SAT", [
+        _fx_param("TP_GAIN", 850000), _fx_param("TP_WARMTH", 800000),
+        _fx_param("TP_HF_ROLLOFF", 700000), _fx_param("TP_QUALITY", 300000)], secs=0.2)
+    assert _rms(tape_drive - tape_clean) > 0.002
+    tape_bright = _render_fx(lib, tmp_path, "tape_bright", "$EFFECT_TYPE_TAPE_SAT", [
+        _fx_param("TP_GAIN", 850000), _fx_param("TP_WARMTH", 500000),
+        _fx_param("TP_HF_ROLLOFF", 0), _fx_param("TP_QUALITY", 500000)], secs=0.2)
+    tape_dark = _render_fx(lib, tmp_path, "tape_dark", "$EFFECT_TYPE_TAPE_SAT", [
+        _fx_param("TP_GAIN", 850000), _fx_param("TP_WARMTH", 500000),
+        _fx_param("TP_HF_ROLLOFF", 1000000), _fx_param("TP_QUALITY", 500000)], secs=0.2)
+    assert _hf_rms(tape_dark) < _hf_rms(tape_bright) * 0.8
 
 
 def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):

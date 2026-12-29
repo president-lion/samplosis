@@ -1593,17 +1593,29 @@ static int script_group_slot_par(int par) {
 }
 /* which effect kind a send-bus slot takes from a parameter's name (0: not a send effect parameter) */
 static int send_effect_kind(int par, int slot) {
-  if (par >= KSP_EP_RDL_TYPE && par <= KSP_EP_RDL_SATURATION) return KSP_EFX_REPLIKA;
+  if ((par >= KSP_EP_RDL_TYPE && par <= KSP_EP_RDL_SATURATION) ||
+      (par >= KSP_EP_RDL_MODULATION && par <= KSP_EP_RDL_PINGPONG_FLIP)) return KSP_EFX_REPLIKA;
   if (par >= KSP_EP_DL_TIME && par <= KSP_EP_DL_FEEDBACK) return KSP_EFX_DELAY;
-  if (par >= KSP_EP_IRC_PREDELAY && par <= KSP_EP_IRC_REVERSE) return KSP_EFX_IRC;
-  if (par >= KSP_EP_RV2_TIME && par <= KSP_EP_RV2_DIFF) return KSP_EFX_REVERB2;
-  if (par == KSP_EP_RV_COLOUR || par == KSP_EP_RV_STEREO) return KSP_EFX_REVERB2;
-  if (par >= KSP_EP_CH_DEPTH && par <= KSP_EP_CH_SPEED_UNIT) return KSP_EFX_CHORUS;
-  if (par >= KSP_EP_FL_DEPTH && par <= KSP_EP_FL_COLOR) return KSP_EFX_FLANGER;
-  if (par >= KSP_EP_PH_DEPTH && par <= KSP_EP_PH_FEEDBACK) return KSP_EFX_PHASER;
+  if (par == KSP_EP_IRC_PREDELAY || par == KSP_EP_IRC_LEN_ER || par == KSP_EP_IRC_LP_ER ||
+      par == KSP_EP_IRC_HP_ER || par == KSP_EP_IRC_LEN_LR || par == KSP_EP_IRC_LP_LR ||
+      par == KSP_EP_IRC_HP_LR || par == KSP_EP_IRC_ER_LR_BOUNDARY || par == KSP_EP_IRC_AUTO_GAIN ||
+      par == KSP_EP_IRC_REVERSE) return KSP_EFX_IRC;
+  if (par == KSP_EP_RV2_TIME || par == KSP_EP_RV2_SIZE || par == KSP_EP_RV2_DAMPING ||
+      par == KSP_EP_RV2_PREDELAY || par == KSP_EP_RV2_HIGHCUT || par == KSP_EP_RV2_LOWSHELF ||
+      par == KSP_EP_RV2_STEREO || par == KSP_EP_RV2_TYPE || par == KSP_EP_RV2_MOD ||
+      par == KSP_EP_RV2_DIFF || par == KSP_EP_RV_COLOUR || par == KSP_EP_RV_STEREO) return KSP_EFX_REVERB2;
+  if (par == KSP_EP_CH_DEPTH || par == KSP_EP_CH_SPEED || par == KSP_EP_CH_PHASE ||
+      par == KSP_EP_CH_SPEED_UNIT || (par >= KSP_EP_CH_FEEDBACK && par <= KSP_EP_CH_INVERT)) return KSP_EFX_CHORUS;
+  if ((par >= KSP_EP_FL_DEPTH && par <= KSP_EP_FL_COLOR) || par == KSP_EP_FL_MIX ||
+      par == KSP_EP_FL_DAMPING) return KSP_EFX_FLANGER;
+  if ((par >= KSP_EP_PH_DEPTH && par <= KSP_EP_PH_FEEDBACK) || par == KSP_EP_PH_MIX ||
+      par == KSP_EP_PH_CENTER || par == KSP_EP_PH_NOTCHES || par == KSP_EP_PH_SPREAD) return KSP_EFX_PHASER;
   if (par == KSP_EP_GN_GAIN) return KSP_EFX_GAINER;
-  if (par == KSP_EP_TP_GAIN || par == KSP_EP_TP_WARMTH) return KSP_EFX_TAPE_SAT;
-  if (par == KSP_EP_LIM_IN_GAIN || par == KSP_EP_LIM_RELEASE) return KSP_EFX_LIMITER;
+  if (par == KSP_EP_TP_GAIN || par == KSP_EP_TP_WARMTH || par == KSP_EP_TP_QUALITY || par == KSP_EP_TP_HF)
+    return KSP_EFX_TAPE_SAT;
+  if (par == KSP_EP_LIM_IN_GAIN || par == KSP_EP_LIM_RELEASE || par == KSP_EP_LIM_THRESHOLD)
+    return KSP_EFX_LIMITER;
+  if (par >= KSP_EP_COMP_THRESHOLD && par <= KSP_EP_COMP_HQ) return KSP_EFX_COMPRESSOR;
   if (par == KSP_EP_SEND_OUTPUT_GAIN || par == KSP_EP_SEND_DRY_LEVEL ||
       par == KSP_EP_SEND_BYPASS || par == KSP_EP_EFFECT_BYPASS)
     return slot == 0 ? KSP_EFX_REPLIKA : KSP_EFX_REVERB2;

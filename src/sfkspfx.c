@@ -51,11 +51,20 @@ enum {
   P_EQ_G1, P_EQ_G2, P_EQ_G3, P_EQ_F1, P_EQ_BW1, P_EQ_F2, P_EQ_BW2, P_EQ_F3, P_EQ_BW3,
   P_TP_GAIN, P_TP_WARMTH, P_TP_QUALITY, P_TP_HF, P_LIM_IN, P_LIM_REL,
   P_SEND0, P_SEND1, P_SEND2, P_SEND3, P_SEND4, P_SEND5, P_SEND6, P_SEND7,
+  P_RDL_MOD, P_RDL_PAN, P_RDL_WIDTH, P_RDL_LR_OFFSET, P_RDL_FEEL, P_RDL_ACCENT,
+  P_RDL_TAPEAGE, P_RDL_BBDTYPE, P_RDL_FLUTTER, P_RDL_NOISE, P_RDL_DENSE, P_RDL_QUALITY,
+  P_RDL_PINGPONG_FLIP,
+  P_CH_FEEDBACK, P_CH_MIX, P_CH_DELAY, P_CH_WIDTH, P_CH_MODE, P_CH_VOICES, P_CH_SCATTER, P_CH_INVERT,
+  P_FL_MIX, P_FL_DAMPING, P_FL_SPEED_UNIT,
+  P_PH_MIX, P_PH_CENTER, P_PH_NOTCHES, P_PH_SPREAD, P_PH_SPEED_UNIT,
+  P_COMP_THRESH, P_COMP_RATIO, P_COMP_ATTACK, P_COMP_RELEASE, P_COMP_MAKEUP, P_COMP_MIX,
+  P_COMP_LINK, P_COMP_TYPE, P_COMP_INPUT, P_COMP_HQ,
+  P_LIM_THRESH,
   P_N
 };
 
 typedef struct {
-  float *b; int n, i; float last;
+  float *b; int n, base, cap, i; float last;
 } KfxComb;
 
 typedef struct {
@@ -72,11 +81,14 @@ typedef struct {
   double eq_z1[2][3], eq_z2[2][3];
   /* limiter/compressor and tape saturation state */
   double lim_gain[2];
-  double tp_lp[2];
+  double tp_lp[2], tp_out_lp[2];
+  double comp_env[2];
   /* delay / chorus / flanger */
   float *dl[2]; int dlen, dw;
-  float fb_lp[2], fb_hp[2];
-  float fl_fb[2];
+  float fb_lp[2], fb_hp[2], dl_in_lp[2], dl_in_hp[2];
+  float dl_ap[2][2], dl_ap_out[2][2];
+  float fl_fb[2], fl_tone[2];
+  uint32_t dl_rng;
   double lfo_phase;
   int running;
   /* phaser all-pass state */
@@ -85,8 +97,9 @@ typedef struct {
   KfxComb comb[2][KFX_NCOMB];
   KfxAp ap[2][KFX_NAP];
   float *pre[2]; int prelen, prei;
-  float rev_lp[2], rev_hp[2];
-  float rev_fb, rev_damp;
+  float rev_lp[2], rev_hp[2], rev_er_lp[2], rev_er_hp[2];
+  float rev_fb, rev_damp, rev_diff, rev_mod_depth, rev_size_mul, rev_width;
+  double rev_phase; int rev_rphase;
   /* convolution IR (IRC with a loaded sample): direct for short IRs, partitioned FFT for long ones */
   int ir_len, ir_direct;
   int ir_blk, ir_n, ir_parts, ir_blocks;
@@ -129,7 +142,7 @@ static void slot_defaults(KFxSlot *s) {
   s->p[P_IRC_BOUNDARY] = 500000.0; s->p[P_IRC_AUTOGAIN] = 500000.0; s->p[P_IRC_REVERSE] = 0.0;
   s->p[P_RV2_TIME] = 500000.0; s->p[P_RV2_SIZE] = 500000.0; s->p[P_RV2_DAMPING] = 300000.0;
   s->p[P_RV2_PREDELAY] = 0.0; s->p[P_RV2_HIGHCUT] = 1000000.0; s->p[P_RV2_LOWSHELF] = 0.0;
-  s->p[P_RV2_STEREO] = 500000.0; s->p[P_RV2_TYPE] = 0.0; s->p[P_RV2_MOD] = 0.0; s->p[P_RV2_DIFF] = 0.0;
+  s->p[P_RV2_STEREO] = 500000.0; s->p[P_RV2_TYPE] = 0.0; s->p[P_RV2_MOD] = 0.0; s->p[P_RV2_DIFF] = 500000.0;
   s->p[P_RV_COLOUR] = 0.0; s->p[P_RV_STEREO] = 500000.0;
   s->p[P_DL_TIME] = 350000.0; s->p[P_DL_TIME_UNIT] = KSP_SYNC_ABS;
   s->p[P_DL_DAMPING] = 300000.0; s->p[P_DL_PAN] = 0.0; s->p[P_DL_FEEDBACK] = 350000.0;
@@ -146,7 +159,23 @@ static void slot_defaults(KFxSlot *s) {
   s->p[P_EQ_BW1] = s->p[P_EQ_BW2] = s->p[P_EQ_BW3] = 500000.0;
   s->p[P_TP_GAIN] = 500000.0; s->p[P_TP_WARMTH] = 500000.0;
   s->p[P_TP_QUALITY] = 500000.0; s->p[P_TP_HF] = 500000.0;
-  s->p[P_LIM_IN] = 500000.0; s->p[P_LIM_REL] = 300000.0;
+  s->p[P_LIM_IN] = 500000.0; s->p[P_LIM_REL] = 300000.0; s->p[P_LIM_THRESH] = 500000.0;
+  s->p[P_RDL_MOD] = 0.0; s->p[P_RDL_PAN] = 500000.0; s->p[P_RDL_WIDTH] = 500000.0;
+  s->p[P_RDL_LR_OFFSET] = 0.0; s->p[P_RDL_FEEL] = 500000.0; s->p[P_RDL_ACCENT] = 500000.0;
+  s->p[P_RDL_TAPEAGE] = 500000.0; s->p[P_RDL_BBDTYPE] = 500000.0;
+  s->p[P_RDL_FLUTTER] = 0.0; s->p[P_RDL_NOISE] = 0.0; s->p[P_RDL_DENSE] = 0.0;
+  s->p[P_RDL_QUALITY] = 500000.0; s->p[P_RDL_PINGPONG_FLIP] = 0.0;
+  s->p[P_CH_FEEDBACK] = 0.0; s->p[P_CH_MIX] = 1000000.0; s->p[P_CH_DELAY] = 500000.0;
+  s->p[P_CH_WIDTH] = 500000.0; s->p[P_CH_MODE] = 0.0; s->p[P_CH_VOICES] = 500000.0;
+  s->p[P_CH_SCATTER] = 0.0; s->p[P_CH_INVERT] = 0.0;
+  s->p[P_FL_MIX] = 1000000.0; s->p[P_FL_DAMPING] = 500000.0; s->p[P_FL_SPEED_UNIT] = 0.0;
+  s->p[P_PH_MIX] = 1000000.0; s->p[P_PH_CENTER] = 500000.0; s->p[P_PH_NOTCHES] = 500000.0;
+  s->p[P_PH_SPREAD] = 500000.0; s->p[P_PH_SPEED_UNIT] = 0.0;
+  s->p[P_COMP_THRESH] = 500000.0; s->p[P_COMP_RATIO] = 300000.0;
+  s->p[P_COMP_ATTACK] = 100000.0; s->p[P_COMP_RELEASE] = 200000.0;
+  s->p[P_COMP_MAKEUP] = 500000.0; s->p[P_COMP_MIX] = 1000000.0; s->p[P_COMP_LINK] = 1.0;
+  s->p[P_COMP_TYPE] = 0.0; s->p[P_COMP_INPUT] = 500000.0; s->p[P_COMP_HQ] = 0.0;
+  s->dl_rng = 0x13579bdfu;
 }
 
 static void slot_ir_free(KFxSlot *s) {
@@ -208,10 +237,12 @@ static int slot_alloc_reverb(KFxSlot *s, double rate) {
   if (s->comb[0][0].b) return 1;
   for (ch = 0; ch < 2; ch++) {
     for (k = 0; k < KFX_NCOMB; k++) {
+      int cap;
       n = (int)((kfx_comb_tun[k] + (ch ? KFX_SPREAD : 0)) * sc + 0.5);
       if (n < 1) n = 1;
-      s->comb[ch][k].n = n;
-      if (!(s->comb[ch][k].b = (float *)calloc((size_t)n, sizeof(float)))) { slot_free_bufs(s); return 0; }
+      cap = n + n / 2 + 8;
+      s->comb[ch][k].n = n; s->comb[ch][k].base = n; s->comb[ch][k].cap = cap;
+      if (!(s->comb[ch][k].b = (float *)calloc((size_t)cap, sizeof(float)))) { slot_free_bufs(s); return 0; }
     }
     for (k = 0; k < KFX_NAP; k++) {
       n = (int)((kfx_ap_tun[k] + (ch ? KFX_SPREAD : 0)) * sc + 0.5);
@@ -232,18 +263,25 @@ static void slot_clear_state(KFxSlot *s) {
   { int b; for (ch = 0; ch < 2; ch++) for (b = 0; b < 3; b++) s->eq_z1[ch][b] = s->eq_z2[ch][b] = 0; }
   s->lim_gain[0] = s->lim_gain[1] = 1.0;
   s->tp_lp[0] = s->tp_lp[1] = 0.0;
+  s->tp_out_lp[0] = s->tp_out_lp[1] = 0.0;
+  s->comp_env[0] = s->comp_env[1] = 0.0;
   s->fb_lp[0] = s->fb_lp[1] = s->fb_hp[0] = s->fb_hp[1] = 0;
-  s->fl_fb[0] = s->fl_fb[1] = 0;
+  s->dl_in_lp[0] = s->dl_in_lp[1] = s->dl_in_hp[0] = s->dl_in_hp[1] = 0;
+  s->dl_ap[0][0] = s->dl_ap[0][1] = s->dl_ap[1][0] = s->dl_ap[1][1] = 0;
+  s->dl_ap_out[0][0] = s->dl_ap_out[0][1] = s->dl_ap_out[1][0] = s->dl_ap_out[1][1] = 0;
+  s->fl_fb[0] = s->fl_fb[1] = 0; s->fl_tone[0] = s->fl_tone[1] = 0;
   { int j; for (j = 0; j < 2; j++) { int k; s->ph_fb[j] = 0; for (k = 0; k < 4; k++) s->ph_z[j][k] = 0; } }
   s->rev_lp[0] = s->rev_lp[1] = s->rev_hp[0] = s->rev_hp[1] = 0;
-  s->lfo_phase = 0; s->running = 0; s->dw = 0; s->prei = 0;
+  s->rev_er_lp[0] = s->rev_er_lp[1] = s->rev_er_hp[0] = s->rev_er_hp[1] = 0;
+  s->rev_phase = 0; s->rev_rphase = 0;
+  s->lfo_phase = 0; s->running = 0; s->dw = 0; s->prei = 0; s->dl_rng = 0x13579bdfu;
   slot_ir_clear(s);
   for (ch = 0; ch < 2; ch++) {
     if (s->dl[ch]) memset(s->dl[ch], 0, sizeof(float) * (size_t)s->dlen);
     if (s->pre[ch]) memset(s->pre[ch], 0, sizeof(float) * (size_t)s->prelen);
     for (k = 0; k < KFX_NCOMB; k++) {
       s->comb[ch][k].i = 0; s->comb[ch][k].last = 0;
-      if (s->comb[ch][k].b) memset(s->comb[ch][k].b, 0, sizeof(float) * (size_t)s->comb[ch][k].n);
+      if (s->comb[ch][k].b) memset(s->comb[ch][k].b, 0, sizeof(float) * (size_t)s->comb[ch][k].cap);
     }
     for (k = 0; k < KFX_NAP; k++) {
       s->ap[ch][k].i = 0;
@@ -361,6 +399,19 @@ void kspfx_set_param(KspFx *fx, int slot, int par, double value) {
     case KSP_EP_RDL_DEPTH: s->p[P_RDL_DEPTH] = value; break;
     case KSP_EP_RDL_RATE: s->p[P_RDL_RATE] = value; break;
     case KSP_EP_RDL_SATURATION: s->p[P_RDL_SATURATION] = value; break;
+    case KSP_EP_RDL_MODULATION: s->p[P_RDL_MOD] = value; break;
+    case KSP_EP_RDL_PAN: s->p[P_RDL_PAN] = value; break;
+    case KSP_EP_RDL_WIDTH: s->p[P_RDL_WIDTH] = value; break;
+    case KSP_EP_RDL_LR_OFFSET: s->p[P_RDL_LR_OFFSET] = value; break;
+    case KSP_EP_RDL_FEEL: s->p[P_RDL_FEEL] = value; break;
+    case KSP_EP_RDL_ACCENT: s->p[P_RDL_ACCENT] = value; break;
+    case KSP_EP_RDL_TAPEAGE: s->p[P_RDL_TAPEAGE] = value; break;
+    case KSP_EP_RDL_BBDTYPE: s->p[P_RDL_BBDTYPE] = value; break;
+    case KSP_EP_RDL_FLUTTER: s->p[P_RDL_FLUTTER] = value; break;
+    case KSP_EP_RDL_NOISE: s->p[P_RDL_NOISE] = value; break;
+    case KSP_EP_RDL_DENSE: s->p[P_RDL_DENSE] = value; break;
+    case KSP_EP_RDL_QUALITY: s->p[P_RDL_QUALITY] = value; break;
+    case KSP_EP_RDL_PINGPONG_FLIP: s->p[P_RDL_PINGPONG_FLIP] = value; break;
     case KSP_EP_IRC_PREDELAY: s->p[P_IRC_PREDELAY] = value; break;
     case KSP_EP_IRC_LEN_ER: s->p[P_IRC_LEN_ER] = value; break;
     case KSP_EP_IRC_LP_ER: s->p[P_IRC_LP_ER] = value; break;
@@ -383,15 +434,42 @@ void kspfx_set_param(KspFx *fx, int slot, int par, double value) {
     case KSP_EP_CH_SPEED: s->p[P_CH_SPEED] = value; break;
     case KSP_EP_CH_PHASE: s->p[P_CH_PHASE] = value; break;
     case KSP_EP_CH_SPEED_UNIT: s->p[P_CH_SPEED_UNIT] = value; break;
+    case KSP_EP_CH_FEEDBACK: s->p[P_CH_FEEDBACK] = value; break;
+    case KSP_EP_CH_MIX: s->p[P_CH_MIX] = value; break;
+    case KSP_EP_CH_DELAY: s->p[P_CH_DELAY] = value; break;
+    case KSP_EP_CH_WIDTH: s->p[P_CH_WIDTH] = value; break;
+    case KSP_EP_CH_MODE: s->p[P_CH_MODE] = value; break;
+    case KSP_EP_CH_VOICES: s->p[P_CH_VOICES] = value; break;
+    case KSP_EP_CH_SCATTER: s->p[P_CH_SCATTER] = value; break;
+    case KSP_EP_CH_INVERT: s->p[P_CH_INVERT] = value; break;
     case KSP_EP_FL_DEPTH: s->p[P_FL_DEPTH] = value; break;
     case KSP_EP_FL_SPEED: s->p[P_FL_SPEED] = value; break;
+    case KSP_EP_FL_SPEED_UNIT: s->p[P_FL_SPEED_UNIT] = value; break;
     case KSP_EP_FL_PHASE: s->p[P_FL_PHASE] = value; break;
     case KSP_EP_FL_FEEDBACK: s->p[P_FL_FEEDBACK] = value; break;
     case KSP_EP_FL_COLOR: s->p[P_FL_COLOR] = value; break;
+    case KSP_EP_FL_MIX: s->p[P_FL_MIX] = value; break;
+    case KSP_EP_FL_DAMPING: s->p[P_FL_DAMPING] = value; break;
     case KSP_EP_PH_DEPTH: s->p[P_PH_DEPTH] = value; break;
     case KSP_EP_PH_SPEED: s->p[P_PH_SPEED] = value; break;
+    case KSP_EP_PH_SPEED_UNIT: s->p[P_PH_SPEED_UNIT] = value; break;
     case KSP_EP_PH_PHASE: s->p[P_PH_PHASE] = value; break;
     case KSP_EP_PH_FEEDBACK: s->p[P_PH_FEEDBACK] = value; break;
+    case KSP_EP_PH_MIX: s->p[P_PH_MIX] = value; break;
+    case KSP_EP_PH_CENTER: s->p[P_PH_CENTER] = value; break;
+    case KSP_EP_PH_NOTCHES: s->p[P_PH_NOTCHES] = value; break;
+    case KSP_EP_PH_SPREAD: s->p[P_PH_SPREAD] = value; break;
+    case KSP_EP_COMP_THRESHOLD: s->p[P_COMP_THRESH] = value; break;
+    case KSP_EP_COMP_RATIO: s->p[P_COMP_RATIO] = value; break;
+    case KSP_EP_COMP_ATTACK: s->p[P_COMP_ATTACK] = value; break;
+    case KSP_EP_COMP_RELEASE: s->p[P_COMP_RELEASE] = value; break;
+    case KSP_EP_COMP_MAKEUP: s->p[P_COMP_MAKEUP] = value; break;
+    case KSP_EP_COMP_MIX: s->p[P_COMP_MIX] = value; break;
+    case KSP_EP_COMP_LINK: s->p[P_COMP_LINK] = value; break;
+    case KSP_EP_COMP_TYPE: s->p[P_COMP_TYPE] = value; break;
+    case KSP_EP_COMP_INPUT: s->p[P_COMP_INPUT] = value; break;
+    case KSP_EP_COMP_HQ: s->p[P_COMP_HQ] = value; break;
+    case KSP_EP_LIM_THRESHOLD: s->p[P_LIM_THRESH] = value; break;
     case KSP_EP_RV2_TYPE: s->p[P_RV2_TYPE] = value; break;
     case KSP_EP_RV2_MOD: s->p[P_RV2_MOD] = value; break;
     case KSP_EP_RV2_DIFF: s->p[P_RV2_DIFF] = value; break;
@@ -707,41 +785,137 @@ static float delay_tap(const KFxSlot *s, int ch, double d) {
   return a + (b - a) * fr;
 }
 
+static double lfo_rate_hz(double unit, double speed, double bpm, double rate) {
+  double beats = 0, s = kclamp(speed, 0.0, 1.0), hz;
+  (void)rate;
+  if (fabs(unit - KSP_SYNC_ABS) < 0.5) return 0.05 + s * 4.95;
+  switch ((int)(unit + 0.5)) {
+    case KSP_SYNC_WHOLE: beats = 4; break;
+    case KSP_SYNC_WHOLE_TRIPLET: beats = 4 * 2.0 / 3.0; break;
+    case KSP_SYNC_WHOLE_DOTTED: beats = 6; break;
+    case KSP_SYNC_HALF: beats = 2; break;
+    case KSP_SYNC_HALF_TRIPLET: beats = 4.0 / 3.0; break;
+    case KSP_SYNC_HALF_DOTTED: beats = 3; break;
+    case KSP_SYNC_QUARTER: beats = 1; break;
+    case KSP_SYNC_QUARTER_TRIPLET: beats = 2.0 / 3.0; break;
+    case KSP_SYNC_QUARTER_DOTTED: beats = 1.5; break;
+    case KSP_SYNC_8TH: beats = 0.5; break;
+    case KSP_SYNC_8TH_TRIPLET: beats = 1.0 / 3.0; break;
+    case KSP_SYNC_8TH_DOTTED: beats = 0.75; break;
+    case KSP_SYNC_16TH: beats = 0.25; break;
+    case KSP_SYNC_16TH_TRIPLET: beats = 1.0 / 6.0; break;
+    case KSP_SYNC_16TH_DOTTED: beats = 0.375; break;
+    case KSP_SYNC_32ND: beats = 0.125; break;
+    case KSP_SYNC_32ND_TRIPLET: beats = 1.0 / 12.0; break;
+    case KSP_SYNC_32ND_DOTTED: beats = 0.1875; break;
+    case KSP_SYNC_64TH: beats = 0.0625; break;
+    case KSP_SYNC_64TH_TRIPLET: beats = 1.0 / 24.0; break;
+    case KSP_SYNC_64TH_DOTTED: beats = 0.09375; break;
+    default: beats = 0.5; break;
+  }
+  if (bpm < 20) bpm = 20; if (bpm > 999) bpm = 999;
+  hz = bpm / (beats * 60.0);
+  return kclamp(hz, 0.02, 20.0);
+}
+static float kfx_ap1(float x, float *z, double a) {
+  float y = (float)(-a * x + *z);
+  *z = kflush((float)(x + a * y));
+  return y;
+}
 static void delay_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate, int legacy) {
   double tsec = delay_seconds(s, legacy, bpm, rate);
   double fb = kclamp(s->p[legacy ? P_DL_FEEDBACK : P_RDL_FEEDBACK] / 1000000.0, 0, 0.98) * 0.98;
   double lowv = kclamp(s->p[legacy ? P_DL_DAMPING : P_RDL_LOWCUT] / 1000000.0, 0, 1);
   double highv = legacy ? 1.0 - kclamp(s->p[P_DL_DAMPING] / 1000000.0, 0, 1)
                         : kclamp(s->p[P_RDL_HIGHCUT] / 1000000.0, 0, 1);
-  double lc_hz, hc_hz, lpk, hpk, dry, wet, depth, rate_hz, sat;
-  int stereo = 1, ping = 0, i, ch;
-  double d0, d1;
+  double lc_hz, hc_hz, lpk, hpk, dry, wet, depth, rate_hz, sat, tone;
+  int stereo = 1, ping = 0, i, ch, rtype = 0;
+  double d0, d1, mod_s, w_width, w_pan, ap_a1 = 0, ap_a2 = 0;
   if (!s->dl[0]) { if (!slot_alloc_delay(s, rate)) return; }
+  if (!legacy) {
+    rtype = (int)(s->p[P_RDL_TYPE] + 0.5);
+    if (rtype < 0) rtype = 0; else if (rtype > 4) rtype = 4;
+  }
   lc_hz = legacy ? 20.0 : (20.0 + lowv * 800.0);
   hc_hz = legacy ? 800.0 + highv * 19200.0 : (800.0 + highv * 19200.0);
-  lc_hz = kclamp(lc_hz, 10.0, 0.45 * rate); hc_hz = kclamp(hc_hz, lc_hz + 10.0, 0.45 * rate);
+  tone = 1.0;
+  {
+    double age = kclamp(s->p[P_RDL_TAPEAGE] / 1000000.0, 0, 1);
+    if (rtype == 1) tone = 0.72 - age * 0.24;             /* tape warms/darkens repeats */
+    else if (rtype == 2) tone = 0.50 - age * 0.22;         /* vintage rolls off more */
+    else if (rtype == 4) tone = 0.62 - age * 0.12;         /* analogue BBD */
+  }
+  hc_hz *= tone;
+  lc_hz = kclamp(lc_hz, 10.0, 0.45 * rate);
+  hc_hz = kclamp(hc_hz, lc_hz + 10.0, 0.45 * rate);
   lpk = 1.0 - exp(-2.0 * KFX_PI * lc_hz / rate);          /* one-pole high-pass coefficient */
   hpk = 1.0 - exp(-2.0 * KFX_PI * hc_hz / rate);          /* one-pole low-pass coefficient */
   dry = ksp_gain(s->p[P_DRY]);
   wet = ksp_gain(s->p[P_GAIN]);
   depth = kclamp(s->p[P_RDL_DEPTH] / 1000000.0, 0, 1);
   rate_hz = 0.05 + kclamp(s->p[P_RDL_RATE] / 1000000.0, 0, 1) * 8.0;
+  rate_hz *= 0.6 + kclamp(s->p[P_RDL_FEEL] / 1000000.0, 0, 1) * 0.8;
   sat = kclamp(s->p[P_RDL_SATURATION] / 1000000.0, 0, 1);
   if (!legacy) { stereo = s->p[P_RDL_STEREO] > 0.5; ping = s->p[P_RDL_PINGPONG] > 0.5; }
+  if (rtype == 1) sat = fmax(sat, 0.22 + kclamp(s->p[P_RDL_TAPEAGE] / 1000000.0, 0, 1) * 0.30);
+  else if (rtype == 2) sat = fmax(sat, 0.34 + kclamp(s->p[P_RDL_TAPEAGE] / 1000000.0, 0, 1) * 0.32);
+  else if (rtype == 4) sat = fmax(sat, 0.14 + kclamp(s->p[P_RDL_BBDTYPE] / 1000000.0, 0, 1) * 0.16);
+  if (rtype == 1 || rtype == 2 || rtype == 4) sat = kclamp(sat * (0.8 + s->p[P_RDL_ACCENT] / 1000000.0 * 0.4), 0, 1);
+  mod_s = depth * 0.005;
+  if (rtype == 1) mod_s += 0.0012 + kclamp(s->p[P_RDL_FLUTTER] / 1000000.0, 0, 1) * 0.0025;
+  else if (rtype == 2) mod_s += 0.0007;
+  else if (rtype == 4) mod_s += 0.0016;
+  if (!legacy) mod_s += kclamp(s->p[P_RDL_MOD] / 1000000.0, 0, 1) * 0.004;
+  w_width = legacy ? 1.0 : kclamp(s->p[P_RDL_WIDTH] / 500000.0, 0.0, 2.0);
+  w_pan = legacy ? 0.0 : kclamp((s->p[P_RDL_PAN] - 500000.0) / 500000.0, -1.0, 1.0);
   d0 = kclamp(tsec * rate, 1.0, (double)s->dlen - 2.0);
   d1 = stereo ? kclamp(d0 * 1.02 + 3.0, 1.0, (double)s->dlen - 2.0) : d0;
+  if (!legacy) {
+    double lr = kclamp(s->p[P_RDL_LR_OFFSET] / 1000000.0, 0, 1) * 0.05 * rate;
+    d1 = kclamp(d1 + lr, 1.0, (double)s->dlen - 2.0);
+  }
+  if (rtype == 3) {
+    double hz1 = 700.0, hz2 = 2400.0, t1, t2;
+    hz1 = kclamp(hz1, 20.0, 0.4 * rate); hz2 = kclamp(hz2, 20.0, 0.4 * rate);
+    t1 = tan(KFX_PI * hz1 / rate); t2 = tan(KFX_PI * hz2 / rate);
+    ap_a1 = (t1 - 1.0) / (t1 + 1.0); ap_a2 = (t2 - 1.0) / (t2 + 1.0);
+  }
   for (i = 0; i < n; i++) {
-    float in[2]; double rd[2];
-    double lf = 0;
+    float in[2]; double rd[2], lf[2];
+    double noise_l = 0, noise_r = 0;
     if (!s->running) { slot_clear_state(s); s->running = 1; }
     s->lfo_phase += rate_hz / rate;
     if (s->lfo_phase >= 1.0) s->lfo_phase -= 1.0;
-    lf = sin(2.0 * KFX_PI * s->lfo_phase) * depth * 0.005 * rate;
-    rd[0] = delay_tap(s, 0, d0 + lf);
-    rd[1] = delay_tap(s, 1, d1 + lf);
+    lf[0] = sin(2.0 * KFX_PI * s->lfo_phase) * mod_s * rate;
+    lf[1] = sin(2.0 * KFX_PI * (s->lfo_phase + ((rtype == 1 || rtype == 2 || rtype == 4) ? 0.37 : 0.0))) *
+            mod_s * rate;
+    rd[0] = delay_tap(s, 0, d0 + lf[0]);
+    rd[1] = delay_tap(s, 1, d1 + lf[1]);
     in[0] = l[i]; in[1] = r[i];
-    l[i] = (float)(in[0] * dry + rd[0] * wet);
-    r[i] = (float)(in[1] * dry + rd[1] * wet);
+    if (rtype == 3) {
+      int q;
+      for (q = 0; q < 2; q++) {
+        float d = (float)rd[q];
+        d = kfx_ap1(d, &s->dl_ap_out[q][0], ap_a1);
+        d = kfx_ap1(d, &s->dl_ap_out[q][1], ap_a2);
+        rd[q] = d;
+      }
+    }
+    {
+      double m = (rd[0] + rd[1]) * 0.5, sd = (rd[0] - rd[1]) * 0.5 * w_width;
+      double ol = m + sd, orr = m - sd;
+      if (w_pan > 0) ol *= 1.0 - w_pan; else if (w_pan < 0) orr *= 1.0 + w_pan;
+      l[i] = (float)(in[0] * dry + ol * wet);
+      r[i] = (float)(in[1] * dry + orr * wet);
+      rd[0] = ol; rd[1] = orr;
+    }
+    if (!legacy && s->p[P_RDL_NOISE] > 0) {
+      double amp = kclamp(s->p[P_RDL_NOISE] / 1000000.0, 0, 1) * 0.015;
+      s->dl_rng = s->dl_rng * 1664525u + 1013904223u;
+      noise_l = ((double)(s->dl_rng >> 8) / 8388608.0 - 1.0) * amp;
+      s->dl_rng = s->dl_rng * 1664525u + 1013904223u;
+      noise_r = ((double)(s->dl_rng >> 8) / 8388608.0 - 1.0) * amp;
+    }
     for (ch = 0; ch < 2; ch++) {
       double fb_in = rd[ch];
       float x;
@@ -753,7 +927,20 @@ static void delay_run(KFxSlot *s, float *l, float *r, int n, double bpm, double 
       s->fb_hp[ch] = kflush((float)(s->fb_hp[ch] + lpk * (fb_in - s->fb_hp[ch])));
       fb_in = fb_in - s->fb_hp[ch];
       s->fb_lp[ch] = kflush((float)(s->fb_lp[ch] + hpk * (fb_in - s->fb_lp[ch])));
-      x = (float)(in[ch] + (ping ? s->fb_lp[1 - ch] : s->fb_lp[ch]) * fb);
+      if (rtype == 3) {
+        float d = s->fb_lp[ch];
+        d = kfx_ap1(d, &s->dl_ap[ch][0], ap_a1);
+        d = kfx_ap1(d, &s->dl_ap[ch][1], ap_a2);
+        s->fb_lp[ch] = kflush(d);
+      }
+      {
+        double inf = in[ch];
+        s->dl_in_hp[ch] = kflush((float)(s->dl_in_hp[ch] + lpk * (inf - s->dl_in_hp[ch])));
+        inf -= s->dl_in_hp[ch];
+        s->dl_in_lp[ch] = kflush((float)(s->dl_in_lp[ch] + hpk * (inf - s->dl_in_lp[ch])));
+        inf = s->dl_in_lp[ch];
+        x = (float)(inf + (ping ? s->fb_lp[1 - ch] : s->fb_lp[ch]) * fb + (ch ? noise_r : noise_l));
+      }
       s->dl[ch][s->dw] = kflush(x);
     }
     if (++s->dw >= s->dlen) s->dw = 0;
@@ -766,77 +953,185 @@ static float reverb_side(KFxSlot *s, int side, float in) {
   float sum = 0; int k;
   for (k = 0; k < KFX_NCOMB; k++) {
     KfxComb *c = &s->comb[side][k];
-    float out = c->b[c->i];
+    int len = c->n, ridx;
+    float out;
+    if (s->rev_size_mul != 1.0f && c->base > 0) {
+      len = (int)(c->base * s->rev_size_mul + 0.5);
+      if (len < 8) len = 8;
+      if (len > c->cap) len = c->cap;
+    }
+    if (c->i >= len) c->i %= len;
+    ridx = c->i;
+    if (s->rev_mod_depth > 0.0f) {
+      double ph = s->rev_phase + k * 0.73 + (side ? 1.17 : 0.0);
+      ridx -= (int)(sin(ph) * s->rev_mod_depth + (sin(ph) >= 0 ? 0.5 : -0.5));
+      while (ridx < 0) ridx += len;
+      while (ridx >= len) ridx -= len;
+    }
+    out = c->b[ridx];
     c->last = kflush(out * (1.0f - s->rev_damp) + c->last * s->rev_damp);
     c->b[c->i] = kflush(in + c->last * s->rev_fb);
-    if (++c->i >= c->n) c->i = 0;
+    if (++c->i >= len) c->i = 0;
     sum += out;
   }
   for (k = 0; k < KFX_NAP; k++) {
     KfxAp *a = &s->ap[side][k];
     float b = a->b[a->i], out = b - sum;
-    a->b[a->i] = kflush(sum + b * 0.5f);
+    a->b[a->i] = kflush(sum + b * s->rev_diff);
     if (++a->i >= a->n) a->i = 0;
     sum = out;
   }
   return sum;
 }
 
-static void reverb_run(KFxSlot *s, float *l, float *r, int n, double rate, int is_irc) {
+/* mode: 0 = Reverb2 / plate, 1 = legacy Reverb, 2 = algorithmic IRC (convolution when an IR is loaded) */
+static void reverb_run(KFxSlot *s, float *l, float *r, int n, double rate, int mode) {
+  static const double er_frac[6] = { 0.07, 0.15, 0.27, 0.41, 0.58, 0.79 };
+  static const float er_gl[6] = { 0.62f, -0.42f, 0.36f, 0.27f, -0.20f, 0.13f };
+  static const float er_gr[6] = { -0.48f, 0.55f, 0.31f, -0.25f, 0.18f, -0.10f };
   double room, damp, predelay_s, lp_hz, hp_hz, dry, wet;
-  float lpk, hpk;
-  int i, preframes;
-  if (is_irc && s->ir_len > 0) { ir_run(s, l, r, n, rate); return; }
+  double er_lp_hz = 20000.0, er_hp_hz = 20.0, er_window_s = 0.0;
+  double er_gain = 0.0, lr_gain = 1.0, wet_scale = 1.0, width = 1.0;
+  double rev_len_mul = 1.0, diff = 0.5, mod_depth = 0.0;
+  float lpk, hpk, er_lpk = 0, er_hpk = 0;
+  int i, preframes, er_frames = 0, reverse = 0, irc = mode == 2;
+  if (irc && s->ir_len > 0) { ir_run(s, l, r, n, rate); return; }
   if (!s->comb[0][0].b) { if (!slot_alloc_reverb(s, rate)) return; }
-  if (is_irc) {
+  if (irc) {
     double ler = kclamp(s->p[P_IRC_LEN_ER] / 1000000.0, 0, 1);
     double llr = kclamp(s->p[P_IRC_LEN_LR] / 1000000.0, 0, 1);
     double lper = kclamp(s->p[P_IRC_LP_ER] / 1000000.0, 0, 1);
     double lplr = kclamp(s->p[P_IRC_LP_LR] / 1000000.0, 0, 1);
     double hper = kclamp(s->p[P_IRC_HP_ER] / 1000000.0, 0, 1);
     double hplr = kclamp(s->p[P_IRC_HP_LR] / 1000000.0, 0, 1);
-    room = kclamp(llr * 0.7 + ler * 0.3, 0, 1);
+    double bound = kclamp(s->p[P_IRC_BOUNDARY] / 1000000.0, 0, 1);
+    room = kclamp(0.25 + 0.75 * llr, 0, 1);
     damp = 0.2;
     predelay_s = kclamp(s->p[P_IRC_PREDELAY] / 1000000.0, 0, 1) * KFX_PRE_MAX;
-    lp_hz = 200.0 * pow(100.0, kclamp(lplr * 0.7 + lper * 0.3, 0, 1));
-    hp_hz = 20.0 + kclamp(hplr * 0.7 + hper * 0.3, 0, 1) * 1980.0;
-  } else {
-    room = kclamp(s->p[P_RV2_TIME] / 1000000.0, 0, 1);
+    lp_hz = 200.0 * pow(100.0, lplr);
+    hp_hz = 20.0 + hplr * 1980.0;
+    er_lp_hz = 500.0 * pow(40.0, lper);
+    er_hp_hz = 20.0 + hper * 1980.0;
+    er_window_s = 0.018 + ler * 0.10;
+    er_gain = 1.10 - 0.80 * bound;
+    lr_gain = 0.55 + 0.70 * bound;
+    wet_scale = 0.5 + kclamp(s->p[P_IRC_AUTOGAIN] / 1000000.0, 0, 1);
+    reverse = s->p[P_IRC_REVERSE] > 0.5;
+    rev_len_mul = 0.72 + 0.56 * llr;
+    diff = 0.45; mod_depth = 0.0; width = 1.0;
+  } else if (mode == 1) {
+    double rr = kclamp(s->p[P_RV2_SIZE] / 1000000.0, 0, 1);
+    double tt = kclamp(s->p[P_RV2_TIME] / 1000000.0, 0, 1);
+    double colour = kclamp(s->p[P_RV_COLOUR] / 1000000.0, 0, 1);
+    room = kclamp(rr * 0.65 + tt * 0.35, 0, 1);
     damp = kclamp(s->p[P_RV2_DAMPING] / 1000000.0, 0, 1) * 0.8;
     predelay_s = kclamp(s->p[P_RV2_PREDELAY] / 1000000.0, 0, 1) * KFX_PRE_MAX;
-    lp_hz = 200.0 * pow(100.0, kclamp(s->p[P_RV2_HIGHCUT] / 1000000.0, 0, 1));
+    lp_hz = 200.0 * pow(100.0, kclamp(s->p[P_RV2_HIGHCUT] / 1000000.0, 0, 1)) * pow(0.18, colour);
     hp_hz = 20.0 + kclamp(s->p[P_RV2_LOWSHELF] / 1000000.0, 0, 1) * 1980.0;
+    rev_len_mul = 0.55 + 0.9 * rr;
+    width = kclamp(s->p[P_RV_STEREO] / 500000.0, 0, 2);
+    diff = 0.5; mod_depth = 0.0;
+  } else {
+    double tt = kclamp(s->p[P_RV2_TIME] / 1000000.0, 0, 1);
+    double sz = kclamp(s->p[P_RV2_SIZE] / 1000000.0, 0, 1);
+    int rvtype = (int)(s->p[P_RV2_TYPE] + 0.5);
+    if (rvtype < 0) rvtype = 0;
+    room = kclamp(tt * (rvtype == 1 ? 1.05 : 0.90), 0, 1);
+    damp = kclamp(s->p[P_RV2_DAMPING] / 1000000.0, 0, 1) * 0.8 + (rvtype == 1 ? 0.04 : 0.0);
+    predelay_s = kclamp(s->p[P_RV2_PREDELAY] / 1000000.0, 0, 1) * KFX_PRE_MAX * (rvtype == 1 ? 1.15 : 0.9);
+    lp_hz = 200.0 * pow(100.0, kclamp(s->p[P_RV2_HIGHCUT] / 1000000.0, 0, 1)) *
+            (rvtype == 1 ? 0.78 : 1.08);
+    hp_hz = 20.0 + kclamp(s->p[P_RV2_LOWSHELF] / 1000000.0, 0, 1) * 1980.0;
+    rev_len_mul = 0.5 + sz;
+    diff = kclamp(0.5 + (kclamp(s->p[P_RV2_DIFF] / 1000000.0, 0, 1) - 0.5) * 0.7, 0.1, 0.9);
+    mod_depth = kclamp(s->p[P_RV2_MOD] / 1000000.0, 0, 1) * 3.5;
+    width = kclamp(s->p[P_RV2_STEREO] / 500000.0, 0, 2);
   }
   lp_hz = kclamp(lp_hz, 200.0, 0.45 * rate);
   hp_hz = kclamp(hp_hz, 10.0, 0.45 * rate);
   lpk = (float)(1.0 - exp(-2.0 * KFX_PI * hp_hz / rate));
   hpk = (float)(1.0 - exp(-2.0 * KFX_PI * lp_hz / rate));
+  if (irc) {
+    er_lp_hz = kclamp(er_lp_hz, 300.0, 0.45 * rate);
+    er_hp_hz = kclamp(er_hp_hz, 10.0, 0.45 * rate);
+    er_lpk = (float)(1.0 - exp(-2.0 * KFX_PI * er_hp_hz / rate));
+    er_hpk = (float)(1.0 - exp(-2.0 * KFX_PI * er_lp_hz / rate));
+  }
   dry = ksp_gain(s->p[P_DRY]);
   wet = ksp_gain(s->p[P_GAIN]);
+  if (!s->running) { slot_clear_state(s); s->running = 1; }
   s->rev_fb = (float)(0.7 + 0.28 * room);
   s->rev_damp = (float)damp;
+  s->rev_diff = (float)diff;
+  s->rev_mod_depth = (float)mod_depth;
+  s->rev_size_mul = (float)rev_len_mul;
   preframes = (int)(predelay_s * rate + 0.5);
   if (preframes >= s->prelen) preframes = s->prelen - 1;
-  if (!s->running) { slot_clear_state(s); s->running = 1; }
+  if (preframes < 0) preframes = 0;
+  if (irc) {
+    int maxer = s->prelen - preframes - 3;
+    if (maxer < 8) maxer = 8;
+    er_frames = (int)(er_window_s * rate + 0.5);
+    if (er_frames > maxer) er_frames = maxer;
+    if (er_frames < 4) er_frames = 4;
+  }
   for (i = 0; i < n; i++) {
     float inl = l[i], inr = r[i], sum, ol, orr;
-    double wl, wr;
-    /* pre-delayed mono input */
-    s->pre[0][s->prei] = inl; s->pre[1][s->prei] = inr;
-    {
-      int ri = s->prei - preframes; if (ri < 0) ri += s->prelen;
-      sum = (s->pre[0][ri] + s->pre[1][ri]) * 0.015f;
+    double wl, wr, late_l, late_r, erl = 0.0, err = 0.0;
+    int w = s->prei, ri;
+    /* write the input ring continuously: it provides pre-delay, early reflections and reverse input */
+    s->pre[0][w] = inl; s->pre[1][w] = inr;
+    ri = w - preframes; if (ri < 0) ri += s->prelen;
+    late_l = s->pre[0][ri]; late_r = s->pre[1][ri];
+    if (irc && reverse) {
+      int seg = s->prelen / 2, age;
+      if (seg < 2) seg = 2;
+      age = 2 * s->rev_rphase + 1 + preframes;
+      if (age >= s->prelen) age %= s->prelen;
+      ri = w - age; if (ri < 0) ri += s->prelen;
+      late_l = s->pre[0][ri]; late_r = s->pre[1][ri];
+      if (++s->rev_rphase >= seg) s->rev_rphase = 0;
+    }
+    if (irc) {
+      int j;
+      for (j = 0; j < 6; j++) {
+        int del = preframes + (int)(er_frac[j] * (double)er_frames + 0.5);
+        int idx;
+        if (del >= s->prelen) del = s->prelen - 1;
+        idx = w - del; if (idx < 0) idx += s->prelen;
+        erl += (double)s->pre[0][idx] * er_gl[j];
+        err += (double)s->pre[1][idx] * er_gr[j];
+      }
+      s->rev_er_lp[0] = kflush((float)(s->rev_er_lp[0] + er_hpk * (erl - s->rev_er_lp[0])));
+      s->rev_er_hp[0] = kflush((float)(s->rev_er_hp[0] + er_lpk * (s->rev_er_lp[0] - s->rev_er_hp[0])));
+      s->rev_er_lp[1] = kflush((float)(s->rev_er_lp[1] + er_hpk * (err - s->rev_er_lp[1])));
+      s->rev_er_hp[1] = kflush((float)(s->rev_er_hp[1] + er_lpk * (s->rev_er_lp[1] - s->rev_er_hp[1])));
+      erl = s->rev_er_lp[0] - s->rev_er_hp[0];
+      err = s->rev_er_lp[1] - s->rev_er_hp[1];
     }
     if (++s->prei >= s->prelen) s->prei = 0;
+    s->rev_phase += 2.0 * KFX_PI * 0.45 / rate;
+    if (s->rev_phase >= 2.0 * KFX_PI) s->rev_phase -= 2.0 * KFX_PI;
+    sum = (float)((late_l + late_r) * 0.015);
     wl = reverb_side(s, 0, sum);
     wr = reverb_side(s, 1, sum);
-    /* low/high pass on the wet signal */
+    /* low/high pass on the late wet signal */
     s->rev_lp[0] = kflush((float)(s->rev_lp[0] + hpk * (wl - s->rev_lp[0])));
     s->rev_hp[0] = kflush((float)(s->rev_hp[0] + lpk * (s->rev_lp[0] - s->rev_hp[0])));
     ol = (float)(s->rev_lp[0] - s->rev_hp[0]);
     s->rev_lp[1] = kflush((float)(s->rev_lp[1] + hpk * (wr - s->rev_lp[1])));
     s->rev_hp[1] = kflush((float)(s->rev_hp[1] + lpk * (s->rev_lp[1] - s->rev_hp[1])));
     orr = (float)(s->rev_lp[1] - s->rev_hp[1]);
+    if (irc) {
+      wl = (double)erl * er_gain + (double)ol * lr_gain;
+      wr = (double)err * er_gain + (double)orr * lr_gain;
+      ol = (float)wl; orr = (float)wr;
+    }
+    if (width != 1.0) {
+      double m = (ol + orr) * 0.5, sd = (ol - orr) * 0.5 * width;
+      ol = (float)(m + sd); orr = (float)(m - sd);
+    }
+    ol = (float)(ol * wet_scale); orr = (float)(orr * wet_scale);
     l[i] = (float)(inl * dry + ol * wet);
     r[i] = (float)(inr * dry + orr * wet);
   }
@@ -844,42 +1139,71 @@ static void reverb_run(KFxSlot *s, float *l, float *r, int n, double rate, int i
 
 /* ---- chorus / flanger / phaser / gainer ---- */
 
-static void chorus_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+static void chorus_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
   double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
   double depth = kclamp(s->p[P_CH_DEPTH] / 1000000.0, 0, 1);
   double speed = kclamp(s->p[P_CH_SPEED] / 1000000.0, 0, 1);
   double phase = kclamp(s->p[P_CH_PHASE] / 1000000.0, 0, 1);
-  double hz = 0.05 + speed * 5.0;
-  int i, ch;
+  double mix = kclamp(s->p[P_CH_MIX] / 1000000.0, 0, 1);
+  double fb = kclamp(s->p[P_CH_FEEDBACK] / 1000000.0, 0, 0.7) * 0.5;
+  double delay_c = kclamp(s->p[P_CH_DELAY] / 1000000.0, 0, 1);
+  double width = kclamp(s->p[P_CH_WIDTH] / 500000.0, 0, 2);
+  double scatter = kclamp(s->p[P_CH_SCATTER] / 1000000.0, 0, 1);
+  double mode = s->p[P_CH_MODE];
+  double hz = lfo_rate_hz(s->p[P_CH_SPEED_UNIT], speed, bpm, rate);
+  double base_ms = 4.0 + delay_c * 14.0;
+  double depth_ms = 1.5 + depth * 6.5;
+  int voices = 2 + (int)(kclamp(s->p[P_CH_VOICES] / 1000000.0, 0, 1) * 2.99);
+  int i, ch, v;
+  if (voices < 1) voices = 1; if (voices > 4) voices = 4;
   if (!s->dl[0]) { if (!slot_alloc_delay(s, rate)) return; }
   if (!s->running) { slot_clear_state(s); s->running = 1; }
+  if (mode < 0.5) mode = 0.0; else mode = 1.0;
   for (i = 0; i < n; i++) {
     float in[2] = { l[i], r[i] }, out[2];
+    double wl[2];
     s->lfo_phase += hz / rate;
     if (s->lfo_phase >= 1.0) s->lfo_phase -= 1.0;
     for (ch = 0; ch < 2; ch++) {
-      double ph = s->lfo_phase + (ch ? phase : 0.0);
-      double lf = sin(2.0 * KFX_PI * ph);
-      double d = (0.012 + depth * 0.008 * lf) * rate;
-      float rd;
-      if (d < 1.0) d = 1.0;
-      if (d > (double)s->dlen - 2.0) d = (double)s->dlen - 2.0;
-      rd = delay_tap(s, ch, d);
-      out[ch] = (float)(in[ch] * dry + rd * wet);
-      s->dl[ch][s->dw] = kflush(in[ch]);
+      double acc = 0.0;
+      for (v = 0; v < voices; v++) {
+        double po = (double)v * (0.29 + 0.11 * scatter) + (mode > 0.5 ? 0.17 : 0.0);
+        double ph = s->lfo_phase + (ch ? phase : 0.0) + po;
+        double lf = 0.5 + 0.5 * sin(2.0 * KFX_PI * ph);
+        double d = (base_ms * (1.0 + 0.12 * v) + depth_ms * lf) * 0.001 * rate;
+        if (d < 1.0) d = 1.0;
+        if (d > (double)s->dlen - 2.0) d = (double)s->dlen - 2.0;
+        acc += delay_tap(s, ch, d);
+      }
+      wl[ch] = acc / (double)voices;
+    }
+    {
+      double m = (wl[0] + wl[1]) * 0.5, sd = (wl[0] - wl[1]) * 0.5 * width;
+      wl[0] = m + sd; wl[1] = m - sd;
+    }
+    if (s->p[P_CH_INVERT] > 0.5) wl[1] = -wl[1];
+    for (ch = 0; ch < 2; ch++) {
+      double rd = wl[ch];
+      out[ch] = (float)(in[ch] * dry + rd * wet * mix);
+      s->dl[ch][s->dw] = kflush((float)(in[ch] + rd * fb));
     }
     if (++s->dw >= s->dlen) s->dw = 0;
     l[i] = out[0]; r[i] = out[1];
   }
 }
 
-static void flanger_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+static void flanger_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
   double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
   double depth = kclamp(s->p[P_FL_DEPTH] / 1000000.0, 0, 1);
   double speed = kclamp(s->p[P_FL_SPEED] / 1000000.0, 0, 1);
   double phase = kclamp(s->p[P_FL_PHASE] / 1000000.0, 0, 1);
   double fb = kclamp(s->p[P_FL_FEEDBACK] / 1000000.0, 0, 0.95) * 0.95;
-  double hz = 0.05 + speed * 5.0;
+  double mix = kclamp(s->p[P_FL_MIX] / 1000000.0, 0, 1);
+  double colour = kclamp(s->p[P_FL_COLOR] / 1000000.0, 0, 1);
+  double damping = kclamp(s->p[P_FL_DAMPING] / 1000000.0, 0, 1);
+  double tone_hz = 1800.0 + colour * 12200.0 - damping * 1000.0;
+  double tone_c = 1.0 - exp(-2.0 * KFX_PI * kclamp(tone_hz, 200.0, 0.45 * rate) / rate);
+  double hz = lfo_rate_hz(s->p[P_FL_SPEED_UNIT], speed, bpm, rate);
   int i, ch;
   if (!s->dl[0]) { if (!slot_alloc_delay(s, rate)) return; }
   if (!s->running) { slot_clear_state(s); s->running = 1; }
@@ -890,26 +1214,32 @@ static void flanger_run(KFxSlot *s, float *l, float *r, int n, double rate) {
     for (ch = 0; ch < 2; ch++) {
       double ph = s->lfo_phase + (ch ? phase : 0.0);
       double lf = 0.5 + 0.5 * sin(2.0 * KFX_PI * ph);
-      double d = (0.001 + depth * 0.005 * lf) * rate;
+      double d = (0.0005 + depth * 0.0060 * lf) * rate;
       float rd;
       if (d < 1.0) d = 1.0;
       if (d > (double)s->dlen - 2.0) d = (double)s->dlen - 2.0;
       rd = delay_tap(s, ch, d);
-      out[ch] = (float)(in[ch] * dry + rd * wet);
-      s->dl[ch][s->dw] = kflush(in[ch] + rd * (float)fb);
+      s->fl_tone[ch] = kflush((float)(s->fl_tone[ch] + tone_c * (rd - s->fl_tone[ch])));
+      out[ch] = (float)(in[ch] * dry + rd * wet * mix);
+      s->dl[ch][s->dw] = kflush(in[ch] + s->fl_tone[ch] * (float)fb);
     }
     if (++s->dw >= s->dlen) s->dw = 0;
     l[i] = out[0]; r[i] = out[1];
   }
 }
 
-static void phaser_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+static void phaser_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
   double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
   double depth = kclamp(s->p[P_PH_DEPTH] / 1000000.0, 0, 1);
   double speed = kclamp(s->p[P_PH_SPEED] / 1000000.0, 0, 1);
   double phase = kclamp(s->p[P_PH_PHASE] / 1000000.0, 0, 1);
   double fb = kclamp(s->p[P_PH_FEEDBACK] / 1000000.0, 0, 0.95) * 0.9;
-  double hz = 0.05 + speed * 5.0;
+  double mix = kclamp(s->p[P_PH_MIX] / 1000000.0, 0, 1);
+  double center = kclamp(s->p[P_PH_CENTER] / 1000000.0, 0, 1);
+  double notches = kclamp(s->p[P_PH_NOTCHES] / 1000000.0, 0, 1);
+  double spread = kclamp(s->p[P_PH_SPREAD] / 1000000.0, 0, 1);
+  double center_hz = 180.0 * pow(10.0, center);
+  double hz = lfo_rate_hz(s->p[P_PH_SPEED_UNIT], speed, bpm, rate);
   int i, ch, k;
   if (!s->running) { slot_clear_state(s); s->running = 1; }
   for (i = 0; i < n; i++) {
@@ -917,9 +1247,10 @@ static void phaser_run(KFxSlot *s, float *l, float *r, int n, double rate) {
     s->lfo_phase += hz / rate;
     if (s->lfo_phase >= 1.0) s->lfo_phase -= 1.0;
     for (ch = 0; ch < 2; ch++) {
-      double ph = s->lfo_phase + (ch ? phase : 0.0);
+      double ph = s->lfo_phase + (ch ? (phase * 0.5 + spread * 0.25) : 0.0);
       double lf = 0.5 + 0.5 * sin(2.0 * KFX_PI * ph);
-      double hz_ap = 250.0 + depth * (600.0 + 1600.0 * lf);
+      double octaves = (0.35 + depth * 2.5) * (0.6 + notches * 0.8);
+      double hz_ap = center_hz * pow(2.0, (lf - 0.5) * octaves);
       double t = tan(KFX_PI * kclamp(hz_ap, 20.0, 0.4 * rate) / rate);
       double a = (t - 1.0) / (t + 1.0);
       double x = in[ch] + s->ph_fb[ch] * fb;
@@ -927,12 +1258,12 @@ static void phaser_run(KFxSlot *s, float *l, float *r, int n, double rate) {
       for (k = 0; k < 4; k++) {
         double z = s->ph_z[ch][k];
         double ny = -a * y + z;
-        s->ph_z[ch][k] = (float)(y - a * ny);
+        s->ph_z[ch][k] = (float)(y + a * ny);
         y = ny;
       }
       if (fabs(y) < 1e-18) y = 0;
       s->ph_fb[ch] = (float)y;
-      out[ch] = (float)(in[ch] * dry + y * wet);
+      out[ch] = (float)(in[ch] * dry + y * wet * mix);
     }
     l[i] = out[0]; r[i] = out[1];
   }
@@ -970,38 +1301,104 @@ static double eq_norm_db(double v, double range) {
 static void tape_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   double drive = pow(10.0, eq_norm_db(s->p[P_TP_GAIN], 18.0) / 20.0);
   double warm = kclamp(s->p[P_TP_WARMTH] / 1000000.0, 0.0, 1.0);
-  double lp = exp(-2.0 * KFX_PI * (20000.0 - 16000.0 * warm) / rate);
-  double makeup = 1.0 / (drive > 1.0 ? drive : 1.0);
+  double hf = kclamp(s->p[P_TP_HF] / 1000000.0, 0.0, 1.0);
+  double quality = kclamp(s->p[P_TP_QUALITY] / 1000000.0, 0.0, 1.0);
+  double hf_hz = (20000.0 - 17500.0 * hf) * (1.0 - warm * 0.35);
+  double lp;
+  double drive_eff = drive * (0.78 + quality * 0.44);
+  double bias = warm * 0.12;
+  double makeup = drive > 1.0 ? 1.0 / drive : 1.0;
+  double low_amt = warm * 0.38 + quality * 0.08;
   int i;
+  hf_hz = kclamp(hf_hz, 800.0, 0.45 * rate);
+  lp = exp(-2.0 * KFX_PI * hf_hz / rate);
   for (i = 0; i < n; i++) {
     double a = l[i], b = r[i];
+    double la, lb, sa, sb;
     s->tp_lp[0] = s->tp_lp[0] * lp + a * (1.0 - lp);
     s->tp_lp[1] = s->tp_lp[1] * lp + b * (1.0 - lp);
-    a = tanh(a * drive) * makeup + (s->tp_lp[0] - a) * warm * 0.3;
-    b = tanh(b * drive) * makeup + (s->tp_lp[1] - b) * warm * 0.3;
-    l[i] = (float)a; r[i] = (float)b;
+    la = s->tp_lp[0]; lb = s->tp_lp[1];
+    sa = tanh(a * drive_eff + bias) - tanh(bias);
+    sb = tanh(b * drive_eff + bias) - tanh(bias);
+    a = sa * makeup + (la - a) * low_amt;
+    b = sb * makeup + (lb - b) * low_amt;
+    s->tp_out_lp[0] = s->tp_out_lp[0] * lp + a * (1.0 - lp);
+    s->tp_out_lp[1] = s->tp_out_lp[1] * lp + b * (1.0 - lp);
+    l[i] = (float)s->tp_out_lp[0]; r[i] = (float)s->tp_out_lp[1];
   }
 }
-static void limiter_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+static double comp_gain_db(double env, double thresh_db, double ratio, double knee) {
+  double lev_db, over, gr;
+  if (env < 1e-9) env = 1e-9;
+  lev_db = 20.0 * log10(env);
+  over = lev_db - thresh_db;
+  if (over <= -knee * 0.5) gr = 0.0;
+  else if (over < knee * 0.5) gr = -(1.0 - 1.0 / ratio) * (over + knee * 0.5) * (over + knee * 0.5) / (2.0 * knee);
+  else gr = -over * (1.0 - 1.0 / ratio);
+  return gr;
+}
+static void compressor_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double thresh_db = -60.0 + 60.0 * kclamp(s->p[P_COMP_THRESH] / 1000000.0, 0, 1);
+  double ratio = 1.0 + 19.0 * kclamp(s->p[P_COMP_RATIO] / 1000000.0, 0, 1);
+  double attack_ms = 0.1 + 49.9 * kclamp(s->p[P_COMP_ATTACK] / 1000000.0, 0, 1);
+  double release_ms = 5.0 + 995.0 * kclamp(s->p[P_COMP_RELEASE] / 1000000.0, 0, 1);
+  double makeup = pow(10.0, eq_norm_db(s->p[P_COMP_MAKEUP], 24.0) / 20.0);
+  double mix = kclamp(s->p[P_COMP_MIX] / 1000000.0, 0, 1);
+  int link = s->p[P_COMP_LINK] > 0.5;
+  int type = (int)(s->p[P_COMP_TYPE] + 0.5);
+  double knee, att, rls;
+  int i, ch;
+  if (type < 0 || type > 2) type = 0;
+  knee = type == 2 ? 2.0 : type == 1 ? 6.0 : 9.0;
+  if (type == 1) { attack_ms *= 0.8; release_ms *= 0.85; }
+  else if (type == 2) { attack_ms *= 0.6; release_ms *= 1.15; ratio *= 1.08; }
+  if (s->p[P_COMP_HQ] > 0.5) { attack_ms *= 0.75; }
+  att = 1.0 - exp(-1.0 / (attack_ms * 0.001 * rate));
+  rls = 1.0 - exp(-1.0 / (release_ms * 0.001 * rate));
+  for (i = 0; i < n; i++) {
+    double dl = l[i], dr = r[i], pk, gr_l, gr_r, gl, gr;
+    double al = fabs(dl), ar = fabs(dr);
+    if (link) {
+      pk = al > ar ? al : ar;
+      al = pk; ar = pk;
+    }
+    for (ch = 0; ch < 2; ch++) {
+      double target = ch ? ar : al;
+      double env = s->comp_env[ch];
+      env += (target > env ? att : rls) * (target - env);
+      if (env < 1e-12) env = 0.0;
+      s->comp_env[ch] = env;
+    }
+    gr_l = comp_gain_db(s->comp_env[0], thresh_db, ratio, knee);
+    gr_r = comp_gain_db(s->comp_env[1], thresh_db, ratio, knee);
+    gl = pow(10.0, gr_l / 20.0) * makeup;
+    gr = pow(10.0, gr_r / 20.0) * makeup;
+    if (mix < 1.0) {
+      double wl = dl * gl, wr = dr * gr;
+      l[i] = (float)(dl * (1.0 - mix) + wl * mix);
+      r[i] = (float)(dr * (1.0 - mix) + wr * mix);
+    } else {
+      l[i] = (float)(dl * gl);
+      r[i] = (float)(dr * gr);
+    }
+  }
+}
+static void limiter_run(KFxSlot *s, float *l, float *r, int n, double rate, int transparent) {
   double in = pow(10.0, eq_norm_db(s->p[P_LIM_IN], 18.0) / 20.0);
   double rel = kclamp(s->p[P_LIM_REL] / 1000000.0, 0.0, 1.0);
-  double att = 1.0 - exp(-1.0 / (0.001 * rate));
-  double rls = 1.0 - exp(-1.0 / ((0.02 + rel * 1.5) * rate));
-  double thr = 0.95;
+  double rls = 1.0 - exp(-1.0 / ((0.015 + rel * (transparent ? 0.9 : 1.5)) * rate));
+  double tsh = kclamp(0.95 + (kclamp(s->p[P_LIM_THRESH] / 1000000.0, 0, 1) - 0.5) * 0.5, 0.3, 0.99);
+  double thr = tsh * (transparent ? 0.98 : 0.96);
   int i;
   for (i = 0; i < n; i++) {
     double a = l[i] * in, b = r[i] * in;
     double pk = fabs(a) > fabs(b) ? fabs(a) : fabs(b);
-    int ch;
-    for (ch = 0; ch < 2; ch++) {
-      double g = s->lim_gain[ch], want = pk > thr ? thr / pk : 1.0;
-      if (want < g) g += (want - g) * att;
-      else g += (want - g) * rls;
-      if (g < 0.0) g = 0.0;
-      s->lim_gain[ch] = g;
-      if (ch == 0) a *= g; else b *= g;
-    }
-    l[i] = (float)a; r[i] = (float)b;
+    double g = s->lim_gain[0], want = pk > thr ? thr / pk : 1.0;
+    if (want < g) g = want;                  /* instant attack, smooth release */
+    else g += (want - g) * rls;
+    if (g < 0.0) g = 0.0;
+    s->lim_gain[0] = g;
+    l[i] = (float)(a * g); r[i] = (float)(b * g);
   }
 }
 
@@ -1080,18 +1477,20 @@ static void kfx_run_slot(KFxSlot *s, float *l, float *r, int n, double bpm, doub
     case KSP_EFX_STEREO: stereo_run(s, l, r, n); break;
     case KSP_EFX_REPLIKA: delay_run(s, l, r, n, bpm, rate, 0); break;
     case KSP_EFX_DELAY: delay_run(s, l, r, n, bpm, rate, 1); break;
-    case KSP_EFX_IRC: reverb_run(s, l, r, n, rate, 1); break;
-    case KSP_EFX_REVERB2: case KSP_EFX_REVERB: reverb_run(s, l, r, n, rate, 0); break;
-    case KSP_EFX_CHORUS: chorus_run(s, l, r, n, rate); break;
-    case KSP_EFX_FLANGER: flanger_run(s, l, r, n, rate); break;
-    case KSP_EFX_PHASER: phaser_run(s, l, r, n, rate); break;
+    case KSP_EFX_IRC: reverb_run(s, l, r, n, rate, 2); break;
+    case KSP_EFX_REVERB2: reverb_run(s, l, r, n, rate, 0); break;
+    case KSP_EFX_REVERB: reverb_run(s, l, r, n, rate, 1); break;
+    case KSP_EFX_CHORUS: chorus_run(s, l, r, n, bpm, rate); break;
+    case KSP_EFX_FLANGER: flanger_run(s, l, r, n, bpm, rate); break;
+    case KSP_EFX_PHASER: phaser_run(s, l, r, n, bpm, rate); break;
     case KSP_EFX_GAINER: gainer_run(s, l, r, n); break;
     case KSP_EFX_INVERTER: inverter_run(s, l, r, n); break;
     case KSP_EFX_SOLID_GEQ: eq3_run(s, l, r, n, rate); break;
     case KSP_EFX_PLATEREVERB: case KSP_EFX_RAUM: reverb_run(s, l, r, n, rate, 0); break;
     case KSP_EFX_TAPE_SAT: tape_run(s, l, r, n, rate); break;
-    case KSP_EFX_LIMITER: case KSP_EFX_LIMITER_TC: case KSP_EFX_COMPRESSOR:
-      limiter_run(s, l, r, n, rate); break;
+    case KSP_EFX_COMPRESSOR: compressor_run(s, l, r, n, rate); break;
+    case KSP_EFX_LIMITER: limiter_run(s, l, r, n, rate, 0); break;
+    case KSP_EFX_LIMITER_TC: limiter_run(s, l, r, n, rate, 1); break;
     case KSP_EFX_DISTORTION: case KSP_EFX_DSTORTION: case KSP_EFX_SKREAMER:
       tape_run(s, l, r, n, rate); break;
     default: break;
