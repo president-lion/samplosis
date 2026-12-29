@@ -1002,7 +1002,7 @@ static char *nki_read_file(const wchar_t *full, size_t max, size_t *len, char *w
   return (char *)b;
 }
 
-/* a zlib stream in an old NKI: decompress it and check for the K2_ XML */
+/* a zlib stream in an old NKI: decompress it and check for the K2_ or K1 NiSS XML */
 static char *k2_try_inflate(const uint8_t *b, size_t n, size_t *outlen) {
   size_t got = 0, i;
   void *o;
@@ -1010,7 +1010,8 @@ static char *k2_try_inflate(const uint8_t *b, size_t n, size_t *outlen) {
   if (!o) return NULL;
   if (got > 16 && got <= NKI_MAX_XML) {
     for (i = 0; i + 4 <= got; i++)
-      if (!memcmp((const char *)o + i, "<K2_", 4)) { *outlen = got; return (char *)o; }
+      if (!memcmp((const char *)o + i, "<K2_", 4) ||
+          (i + 6 <= got && !memcmp((const char *)o + i, "<NiSS_", 6))) { *outlen = got; return (char *)o; }
   }
   mz_free(o);
   return NULL;
@@ -1416,6 +1417,310 @@ static int parse_k2(Nki *n, char *xml, size_t len, char *why, int wcap) {
   k2_parse_scripts(n, &d, prg);
   kx_free(&d);
   return 1;
+}
+
+/* ==================== old Kontakt 1 NiSS XML ==================== */
+
+static int k1_version(const char *s) {
+  unsigned maj = 0, min = 0;
+  if (!s || sscanf(s, "%x.%x", &maj, &min) != 2) return 0;
+  return (int)((maj << 8) | (min & 0xff));
+}
+static const char *k1_v(const KxDoc *d, int e, const char *name) {
+  const char *v = kx_v(d, e, name);
+  int p;
+  if (v) return v;
+  p = kx_child(d, e, "Parameters");
+  return p >= 0 ? kx_v(d, p, name) : NULL;
+}
+static double k1_d(const KxDoc *d, int e, const char *name, double def) {
+  double v;
+  return kx_num(k1_v(d, e, name), &v) ? v : def;
+}
+static int k1_i(const KxDoc *d, int e, const char *name, int def) {
+  double v;
+  return kx_num(k1_v(d, e, name), &v) ? (int)floor(v + (v >= 0 ? 0.5 : -0.5)) : def;
+}
+static int k1_yes(const KxDoc *d, int e, const char *name, int def) {
+  const char *v = k1_v(d, e, name);
+  if (!v) return def;
+  return !_stricmp(v, "yes") || !strcmp(v, "1");
+}
+
+static void k1_parse_start(Nki *n, NkiGroup *g, const KxDoc *d, int c) {
+  const char *mode = k1_v(d, c, "mode");
+  const char *seq = k1_v(d, c, "sequencerOnly");
+  if (seq && !_stricmp(seq, "yes")) g->sequencer_only = 1;
+  if (!mode || !*mode) return;
+  if (!strcmp(mode, "cycle_round_robin") || !strcmp(mode, "cycle_random")) {
+    if (g->start_mode == 0) {
+      g->start_mode = !strcmp(mode, "cycle_random") ? 4 : 3;
+      { int cc = k1_i(d, c, "cycleClass", 0); g->cycle_class = cc < 0 ? 0 : cc; }
+    }
+  } else if (!strcmp(mode, "on_key")) {
+    if (g->key_switch < 0) {
+      int kmin = -1, kmax = -1;
+      if (k1_v(d, c, "key_min") || k1_v(d, c, "key_max")) {
+        kmin = k1_i(d, c, "key_min", -1);
+        kmax = k1_i(d, c, "key_max", -1);
+      } else {
+        kmin = k1_i(d, c, "key", -1);
+        kmax = kmin;
+      }
+      if (kmin >= 0 && kmin <= 127) {
+        g->start_mode = 1; g->key_switch = kmin;
+        g->sw_hi = kmax >= kmin && kmax <= 127 ? kmax : kmin;
+      }
+    }
+  } else if (strcmp(mode, "always")) n->ig_other_start = 1;
+}
+
+static void k1_parse_env(Nki *n, NkiGroup *g, const KxDoc *d, int env) {
+  const char *type = kx_attr(d, env, "type");
+  double a = k1_d(d, env, "attack", 0), h = k1_d(d, env, "hold", 0), dec = k1_d(d, env, "decay", 0);
+  double r = k1_d(d, env, "release", 0), s = k1_d(d, env, "sustain", 1);
+  if (!type || !strcmp(type, "ahdsr")) {
+    g->env_valid = 1;
+    g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
+    g->env_decay = nki_clampd(dec / 1000.0, 0, 60); g->env_release = nki_clampd(r / 1000.0, 0, 60);
+    g->env_sustain = nki_clampd(s, 0, 1);
+    if (k1_yes(d, env, "noteOffLessMode", 0)) g->one_shot = 1;
+  } else if (!strcmp(type, "ahd")) {
+    g->env_valid = 1;
+    g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
+    g->env_decay = nki_clampd(dec / 1000.0, 0, 60); g->env_release = nki_clampd(dec / 1000.0, 0, 60);
+    g->env_sustain = 0;
+  } else if (!strcmp(type, "dbd")) {
+    double d1 = k1_d(d, env, "decay1", 0), br = k1_d(d, env, "break", 0), d2 = k1_d(d, env, "decay2", 0);
+    g->env_valid = 1; g->env_attack = g->env_hold = g->env_release = 0; g->env_sustain = 0;
+    g->env_decay = nki_clampd((br == 0 ? d1 : d1 + d2) / 1000.0, 0, 60);
+  } else n->ig_other_env = 1;
+}
+
+static const char *k1_target(const KxDoc *d, int mod) {
+  const char *t = k1_v(d, mod, "target");
+  int ts;
+  if (t) return t;
+  ts = kx_child(d, mod, "Targets");
+  if (ts >= 0) {
+    int c;
+    for (c = d->el[ts].first_child; c >= 0; c = d->el[c].next) {
+      if (!strcmp(kx_ename(d, c), "Target")) {
+        t = kx_v(d, c, "target");
+        if (t) return t;
+      }
+    }
+  }
+  return NULL;
+}
+
+static void k1_parse_intmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
+  const char *target;
+  int env;
+  double inten;
+  if (k1_yes(d, mod, "bypass", 0)) return;
+  inten = k1_d(d, mod, "intensity", 1);
+  if (inten == 0) return;
+  target = k1_target(d, mod);
+  env = kx_child(d, mod, "Envelope");
+  if (target && !strcmp(target, "volume")) {
+    if (env >= 0) k1_parse_env(n, g, d, env);
+  } else if (env >= 0) n->ig_other_env = 1;
+}
+
+static void k1_parse_extmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
+  const char *src, *target;
+  double inten;
+  if (k1_yes(d, mod, "bypass", 0)) return;
+  inten = k1_d(d, mod, "intensity", 1);
+  if (inten == 0) return;
+  src = k1_v(d, mod, "source");
+  target = k1_target(d, mod);
+  if (!src || !target) return;
+  if (!strcmp(target, "volume")) {
+    if (!_stricmp(src, "velocity")) {
+      g->has_velvol = 1;
+      g->velvol = nki_clampd(inten, 0, 1);
+    } else if (!_stricmp(src, "midiCC")) {
+      int cc = k1_i(d, mod, "ccNumber", -1);
+      if (cc >= 0 && cc < 128 && g->nccvol < 4 && inten > 0) {
+        g->ccvol[g->nccvol].cc = cc;
+        g->ccvol[g->nccvol].depth = nki_clampd(inten, 0, 1);
+        g->ccvol[g->nccvol].curve = -1;
+        g->nccvol++;
+      } else if (inten <= 0) n->ig_other_mod = 1;
+    } else n->ig_other_mod = 1;
+  } else if (!strcmp(target, "pitch")) {
+    if (!_stricmp(src, "pitchBend")) g->bend_cents = (int)floor(inten * 12.0 + (inten >= 0 ? 0.5 : -0.5)) * 100;
+    else n->ig_other_mod = 1;
+  } else n->ig_other_mod = 1;
+}
+
+static void k1_parse_group(Nki *n, const KxDoc *d, int ge, int index_attr) {
+  NkiGroup *g; const char *nm = kx_attr(d, ge, "name");
+  int gver = k1_version(kx_attr(d, ge, "version")), c;
+  g = nki_add_group(n);
+  if (!g) return;
+  g->index_attr = index_attr;
+  if (nm) nki_copy(g->name, sizeof g->name, nm);
+  g->volume = (float)k1_d(d, ge, "volume", 1);
+  {
+    double raw = k1_d(d, ge, "pan", gver < 0x70 ? 0.5 : 0.0);
+    g->pan = (float)(gver < 0x70 ? raw * 2.0 - 1.0 : raw);
+  }
+  {
+    double t = k1_d(d, ge, "tune", 1);
+    g->tune = (float)(t > 0 ? t : 1);
+  }
+  g->keytrack = k1_yes(d, ge, "keyTracking", 1);
+  g->reverse = k1_yes(d, ge, "reverse", 0);
+  g->release_trigger = k1_yes(d, ge, "releaseTrigger", 0);
+  {
+    int vg = k1_i(d, ge, "voiceGroup", -1);
+    g->voice_group = vg > 0 ? vg : 0;
+  }
+  g->muted = k1_yes(d, ge, "m_bMuted", k1_yes(d, ge, "muted", 0));
+  g->soloed = k1_yes(d, ge, "m_bSolo", k1_yes(d, ge, "soloed", 0));
+  if (g->reverse) n->ig_reverse = 1;
+  {
+    int gs = kx_child(d, ge, "GroupStart");
+    if (gs >= 0) {
+      for (c = d->el[gs].first_child; c >= 0; c = d->el[c].next)
+        if (!strcmp(kx_ename(d, c), "StartCriteria")) k1_parse_start(n, g, d, c);
+    } else {
+      for (c = d->el[ge].first_child; c >= 0; c = d->el[c].next)
+        if (!strcmp(kx_ename(d, c), "StartCriteria")) k1_parse_start(n, g, d, c);
+    }
+  }
+  {
+    int im = kx_child(d, ge, "IntModulators");
+    if (im >= 0) for (c = d->el[im].first_child; c >= 0; c = d->el[c].next) {
+      if (!strcmp(kx_ename(d, c), "NiSS_IntMod")) k1_parse_intmod(n, g, d, c);
+    }
+  }
+  {
+    int em = kx_child(d, ge, "ExtModulators");
+    if (em >= 0) for (c = d->el[em].first_child; c >= 0; c = d->el[c].next) {
+      if (!strcmp(kx_ename(d, c), "NiSS_ExtMod")) k1_parse_extmod(n, g, d, c);
+    }
+  }
+}
+
+static void k1_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
+  int pars = kx_child(d, ze, "Parameters"), sample_el = kx_child(d, ze, "Sample");
+  const char *file = NULL; char path[2048]; NkiZone *z; int sid = -1, zver;
+  double rawpan;
+  if (group_pos < 0 || group_pos >= n->ng) return;
+  zver = k1_version(kx_attr(d, ze, "version"));
+  if (sample_el >= 0) {
+    file = k1_v(d, sample_el, "file_ex2");
+    if (!file) file = k1_v(d, sample_el, "file_ex");
+    if (!file) file = k1_v(d, sample_el, "file");
+    if (file) {
+      if (k2_decode_path(file, path, sizeof path) && path[0]) sid = nki_add_path(n, path, 0);
+      else nki_copy(path, sizeof path, file);
+    }
+  }
+  z = nki_add_zone(n);
+  if (!z) return;
+  z->group = group_pos;
+  z->sample = sid;
+  z->root = k1_i(d, ze, "rootKey", 60);
+  z->lokey = k1_i(d, ze, "lowKey", 0); z->hikey = k1_i(d, ze, "highKey", 127);
+  z->lovel = k1_i(d, ze, "lowVelocity", 0); z->hivel = k1_i(d, ze, "highVelocity", 127);
+  z->volume = (float)k1_d(d, ze, "zoneVolume", 1);
+  rawpan = k1_d(d, ze, "zonePan", zver < 0x70 ? 0.5 : 0.0);
+  z->pan = (float)(zver < 0x70 ? rawpan * 2.0 - 1.0 : rawpan);
+  {
+    double t = k1_d(d, ze, "zoneTune", 1);
+    z->tune = (float)(t > 0 ? t : 1);
+  }
+  {
+    int start = k1_i(d, ze, "sampleStart", 0), end = k1_i(d, ze, "sampleEnd", 0);
+    z->start = start > 0 ? start : 0;
+    if (end > 0) z->end = end - 1;
+    else z->end = -1;
+  }
+  if (k1_d(d, ze, "fadeLowVelo", 0) > 0 || k1_d(d, ze, "fadeHighVelo", 0) > 0 ||
+      k1_d(d, ze, "fadeLowKey", 0) > 0 || k1_d(d, ze, "fadeHighKey", 0) > 0) n->ig_xfade = 1;
+  {
+    int loops = kx_child(d, ze, "Loops");
+    if (loops >= 0) {
+      int c;
+      for (c = d->el[loops].first_child; c >= 0; c = d->el[c].next) {
+        if (!strcmp(kx_ename(d, c), "Loop")) k2_read_loop(n, z, d, c);
+      }
+    }
+  }
+  (void)pars;
+}
+
+static int parse_k1(Nki *n, char *xml, size_t len, char *why, int wcap) {
+  KxDoc d; int prg = -1, c, i, ngroups = 0;
+  memset(&d, 0, sizeof d);
+  if (!kx_parse(&d, xml, len)) {
+    snprintf(why, (size_t)wcap, d.oom ? "out of memory" : "its XML is damaged");
+    kx_free(&d); return 0;
+  }
+  for (i = 0; i < d.nel; i++)
+    if (!strcmp(kx_ename(&d, i), "NiSS_Program")) { prg = i; break; }
+  if (prg < 0) { snprintf(why, (size_t)wcap, "it has no program"); kx_free(&d); return 0; }
+  {
+    int pver = k1_version(kx_attr(&d, prg, "version"));
+    const char *nm = kx_attr(&d, prg, "name");
+    double rawpan;
+    n->is_additive = 0;
+    nki_copy(n->name, sizeof n->name, nm ? nm : n->fallback_name);
+    n->prog_volume = (float)k1_d(&d, prg, "masterVolume", 1);
+    rawpan = k1_d(&d, prg, "masterPan", pver < 0x60 ? 0.5 : 0.0);
+    n->prog_pan = (float)(pver < 0x60 ? rawpan * 2.0 - 1.0 : rawpan);
+    {
+      double t = k1_d(&d, prg, "masterTune", 1);
+      n->prog_tune = (float)(t > 0 ? t : 1);
+    }
+    n->transpose = (float)k1_i(&d, prg, "transpose", 0);
+    n->clip_lok = k1_i(&d, prg, "lowKey", 0);
+    n->clip_hik = k1_i(&d, prg, "highKey", 127);
+    n->clip_lov = k1_i(&d, prg, "lowVelocity", 1);
+    n->clip_hiv = k1_i(&d, prg, "highVelocity", 127);
+    n->group_solo = k1_yes(&d, prg, "groupSolo", 0);
+    {
+      int dk = k1_i(&d, prg, "defaultKeyKeySwitch", -1);
+      if (dk >= 0 && dk <= 127) { n->sw_default = dk; n->has_sw_default = 1; }
+    }
+  }
+  {
+    int groups = kx_child(&d, prg, "Groups"), zones = kx_child(&d, prg, "Zones");
+    if (groups >= 0) {
+      for (c = d.el[groups].first_child; c >= 0; c = d.el[c].next) {
+        int idx;
+        if (strcmp(kx_ename(&d, c), "NiSS_Group")) continue;
+        idx = kx_ai(&d, c, "index", ngroups);
+        k1_parse_group(n, &d, c, idx);
+        ngroups++;
+      }
+    }
+    if (zones >= 0) {
+      for (c = d.el[zones].first_child; c >= 0; c = d.el[c].next) {
+        int gi, pos = -1, v;
+        if (strcmp(kx_ename(&d, c), "NiSS_Zone")) continue;
+        gi = kx_ai(&d, c, "groupIdx", -1);
+        for (v = 0; v < (int)n->ng; v++) {
+          if (n->g[v].index_attr == gi) { pos = v; break; }
+        }
+        k1_parse_zone(n, &d, c, pos >= 0 ? pos : (gi >= 0 && gi < (int)n->ng ? gi : -1));
+      }
+    }
+    if (!n->nz) { snprintf(why, (size_t)wcap, "it has no zones"); kx_free(&d); return 0; }
+  }
+  kx_free(&d);
+  return 1;
+}
+
+static int xml_has_niss(const char *x, size_t n) {
+  size_t i;
+  for (i = 0; i + 6 <= n; i++) if (!memcmp(x + i, "<NiSS_", 6)) return 1;
+  return 0;
 }
 
 /* ==================== modern Kontakt 5-8 containers and presets ==================== */
@@ -4305,8 +4610,12 @@ int sf_parse_nki(SmpFont *f, const char *path, int (*cancel)(void *), void *carg
   } else {
     xml = k2_inflate((const uint8_t *)data, len, &xml_len);
     if (xml) {
-      if (!parse_k2(&x, xml, xml_len, why, wcap)) goto done;
-      if (!k2_embedded_samples(&x, (const uint8_t *)data, len, full, why, wcap)) goto done;
+      if (xml_has_niss(xml, xml_len)) {
+        if (!parse_k1(&x, xml, xml_len, why, wcap)) goto done;
+      } else {
+        if (!parse_k2(&x, xml, xml_len, why, wcap)) goto done;
+        if (!k2_embedded_samples(&x, (const uint8_t *)data, len, full, why, wcap)) goto done;
+      }
     } else {
       /* some very old files are plain XML */
       size_t scan = len < 4096 ? len : 4096, i; int xmlhead = 0;

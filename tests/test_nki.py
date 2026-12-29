@@ -142,6 +142,15 @@ def write_k3_monolith(path, xml, wavs):
     return path
 
 
+def write_k1(path, xml):
+    """A Kontakt 1 NKI: 0x24-byte header (magic 5e e5 6e b3) then zlib-compressed NiSS XML."""
+    raw = zlib.compress(xml.encode("utf-8"), 6)
+    header = bytes.fromhex("5ee56eb3") + struct.pack("<IHHIIIIII", 0x24, 0x50, 2, 0, 0, 1, 1700000000, 0, 0)
+    assert len(header) == 0x24
+    path.write_bytes(header + raw)
+    return path
+
+
 # ---- modern containers ----
 
 def block64(payload):
@@ -676,6 +685,179 @@ def test_nki_old_mapping_envelope_loop_and_playback(lib, tmp_path):
         assert nv == 1 and abs(peak_hz(x[4000:20000, 0], OUT) - 660) < 6
     finally:
         lib.smp_sf_close(f)
+
+
+def test_nki_k1_niss_mapping_envelope_mods_loop_and_playback(lib, tmp_path):
+    """Kontakt 1 NiSS XML maps program/group/zone values, old 0..1 panning, envelopes, external mods,
+    loops and sample paths; its envelope times and velocity depth match Kontakt 2 semantics."""
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    xml = '''<?xml version="1.0"?>
+<NiSS_Program index="0" name="Old Kontakt" version="0.50">
+  <Parameters>
+    <V name="midiChannel" value="0"/>
+    <V name="transpose" value="0"/>
+    <V name="masterVolume" value="0.5"/>
+    <V name="masterPan" value="0.5"/>
+    <V name="masterTune" value="1"/>
+    <V name="lowVelocity" value="1"/>
+    <V name="highVelocity" value="127"/>
+    <V name="lowKey" value="0"/>
+    <V name="highKey" value="127"/>
+  </Parameters>
+  <Groups>
+    <NiSS_Group index="0" name="g" version="0.60">
+      <Parameters>
+        <V name="volume" value="0.5"/>
+        <V name="pan" value="0.75"/>
+        <V name="tune" value="1.0"/>
+        <V name="keyTracking" value="yes"/>
+        <V name="reverse" value="no"/>
+        <V name="releaseTrigger" value="no"/>
+        <V name="m_bMuted" value="no"/>
+        <V name="m_bSolo" value="no"/>
+        <V name="voiceGroup" value="-1"/>
+      </Parameters>
+      <GroupStart>
+        <StartCriteria index="0" version="0.70"/>
+        <StartCriteria index="1" version="0.70"/>
+      </GroupStart>
+      <IntModulators>
+        <NiSS_IntMod index="0" version="0.50">
+          <V name="target" value="volume"/>
+          <V name="intensity" value="1"/>
+          <V name="bypass" value="no"/>
+          <Envelope type="ahdsr" version="0.60">
+            <V name="atkCurving" value="0"/>
+            <V name="attack" value="10.0"/>
+            <V name="hold" value="20.0"/>
+            <V name="decay" value="100.0"/>
+            <V name="sustain" value="0.5"/>
+            <V name="release" value="50.0"/>
+          </Envelope>
+        </NiSS_IntMod>
+        <NiSS_IntMod index="1" version="0.50">
+          <V name="target" value="filterCutoff"/>
+          <V name="intensity" value="0.0"/>
+          <V name="bypass" value="no"/>
+          <Envelope type="ahdsr" version="0.60"/>
+        </NiSS_IntMod>
+      </IntModulators>
+      <ExtModulators>
+        <NiSS_ExtMod index="0" version="0.80">
+          <V name="target" value="volume"/>
+          <V name="intensity" value="0.4"/>
+          <V name="bypass" value="no"/>
+          <V name="source" value="velocity"/>
+        </NiSS_ExtMod>
+        <NiSS_ExtMod index="1" version="0.80">
+          <V name="target" value="pitch"/>
+          <V name="intensity" value="0.16666667"/>
+          <V name="bypass" value="no"/>
+          <V name="source" value="pitchBend"/>
+        </NiSS_ExtMod>
+      </ExtModulators>
+      <FXFilter version="0.60">
+        <V name="type" value="lp2pole"/>
+        <V name="bypass" value="no"/>
+        <V name="cutoff" value="0.983333"/>
+        <V name="resonance" value="0.0"/>
+      </FXFilter>
+    </NiSS_Group>
+  </Groups>
+  <Zones>
+    <NiSS_Zone index="0" groupIdx="0" version="0.60">
+      <Parameters>
+        <V name="sampleStart" value="100"/>
+        <V name="sampleEnd" value="0"/>
+        <V name="lowVelocity" value="0"/>
+        <V name="highVelocity" value="127"/>
+        <V name="lowKey" value="60"/>
+        <V name="highKey" value="64"/>
+        <V name="fadeLowVelo" value="0"/>
+        <V name="fadeHighVelo" value="0"/>
+        <V name="fadeLowKey" value="0"/>
+        <V name="fadeHighKey" value="0"/>
+        <V name="rootKey" value="60"/>
+        <V name="zoneVolume" value="0.5"/>
+        <V name="zonePan" value="0.5"/>
+        <V name="zoneTune" value="1.0"/>
+      </Parameters>
+      <Loops>
+        <Loop index="0">
+          <V name="loopStart" value="1000"/>
+          <V name="loopLength" value="2000"/>
+          <V name="mode" value="until_release"/>
+          <V name="xfadeLength" value="0"/>
+          <V name="loopTuning" value="1."/>
+          <V name="alternatingLoop" value="no"/>
+        </Loop>
+      </Loops>
+      <Sample>
+        <V name="file" value="a.wav"/>
+      </Sample>
+    </NiSS_Zone>
+  </Zones>
+</NiSS_Program>'''
+    p = write_k1(tmp_path / "Old.nki", xml)
+    f = opened(lib, str(p))
+    try:
+        assert presets(lib, f) == [(0, 0, "Old Kontakt")]
+        r = regions(lib, f, 0)
+        assert len(r) == 1
+        a = r[0]
+        assert (a.lokey, a.hikey, a.lovel, a.hivel, a.gen[58]) == (60, 64, 1, 127, 60)
+        assert a.gen[48] == 450
+        assert a.gen[17] == 250
+        assert a.gen[0] == 100
+        assert a.gen[54] == 3
+        assert a.gen[2] + 32768 * a.gen[45] == 1000
+        assert a.gen[3] + 32768 * a.gen[50] == 3000
+        assert abs(a.gen[34] - 1200 * math.log2(0.010)) <= 1
+        assert abs(a.gen[35] - 1200 * math.log2(0.020)) <= 1
+        assert abs(a.gen[36] - 1200 * math.log2(0.100)) <= 1
+        assert abs(a.gen[38] - 1200 * math.log2(0.050)) <= 1
+        assert abs(a.gen[37] - round(-200 * math.log10(0.5))) <= 1
+        assert a.cond.amp_veltrack == 100 and a.cond.amp_velcurve is not None
+        assert abs(a.cond.amp_velcurve[64] - (64 / 127) ** (3 * 0.4)) < 1e-4
+        walk(lib, f)
+        n, first = ignored(lib, f)
+        assert n == 0, (n, first)
+        assert lib.smp_sf_problem(f) in (None, b"")
+        x, nv = note(lib, f, 60)
+        assert nv == 1 and abs(peak_hz(x[4000:20000, 0], OUT) - 440) < 6
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k1_damage(lib, tmp_path):
+    write_wav(tmp_path / "a.wav", sine(RATE // 4, 440.0))
+    xml = ('<?xml version="1.0"?><NiSS_Program index="0" name="Dmg" version="0.50"><Parameters>'
+           '<V name="masterVolume" value="1"/><V name="masterPan" value="0.5"/><V name="masterTune" value="1"/>'
+           '</Parameters><Groups><NiSS_Group index="0" name="g" version="0.60"><Parameters>'
+           '<V name="volume" value="1"/><V name="pan" value="0.5"/></Parameters></NiSS_Group></Groups>'
+           '<Zones><NiSS_Zone index="0" groupIdx="0" version="0.60"><Parameters>'
+           '<V name="rootKey" value="60"/><V name="lowKey" value="60"/><V name="highKey" value="60"/>'
+           '<V name="zoneVolume" value="1"/><V name="zonePan" value="0.5"/><V name="zoneTune" value="1"/>'
+           '</Parameters><Loops/><Sample><V name="file" value="a.wav"/></Sample></NiSS_Zone></Zones>'
+           '</NiSS_Program>')
+    raw = write_k1(tmp_path / "Good.nki", xml).read_bytes()
+    p = tmp_path / "Dmg.nki"
+    variants = [raw[:k] for k in (4, 0x10, 0x23, 0x24, 0x26, len(raw) - 1)]
+    rng = random.Random(17)
+    for _ in range(24):
+        b = bytearray(raw)
+        for _ in range(rng.randint(1, 6)):
+            b[rng.randrange(len(b))] = rng.randrange(256)
+        variants.append(bytes(b))
+    for v in variants:
+        p.write_bytes(v)
+        f, err = sf_open(lib, p)
+        if f:
+            walk(lib, f)
+            ignored(lib, f)
+            lib.smp_sf_close(f)
+        else:
+            assert err
 
 
 def test_nki_old_k3_monolith_embedded_samples(lib, tmp_path):
