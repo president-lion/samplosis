@@ -113,6 +113,14 @@ int smp_plug_knob_count(Plug *P);                  /* a Decent Sampler preset's 
 int smp_plug_knob_info(Plug *P, int i, SmpKnobInfo *k);
 double smp_plug_knob_get(Plug *P, int i);
 void smp_plug_knob_set(Plug *P, int i, double v);
+/* a Kontakt scripted instrument's UI controls (main thread; changes mark the project changed) */
+int smp_plug_ksp_ui_count(Plug *P);
+int smp_plug_ksp_ui_unlabeled(Plug *P);
+int smp_plug_ksp_ui_info(Plug *P, int i, SmpKspUiInfo *info);
+int smp_plug_ksp_ui_menu_count(Plug *P, int i);
+int smp_plug_ksp_ui_menu_item(Plug *P, int i, int k, char *label, int cap, double *value);
+double smp_plug_ksp_ui_get(Plug *P, int i);
+void smp_plug_ksp_ui_set(Plug *P, int i, double v);
 SmpSynth *smp_plug_synth(Plug *P);                 /* ask each time: activate at a new rate replaces the player,
                                                       so a pointer kept from before may have been freed */
 void smp_plug_font_text(Plug *P, char *out, int cap);   /* "GM.sf2, 412 presets", "Piano.sfz, SFZ, 1 preset",

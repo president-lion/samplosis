@@ -6,6 +6,7 @@
 #include <windows.h>
 #include "samplosis.h"
 #include "decode.h"
+#include "sfnkx.h"
 
 static volatile long g_decodes;
 long smp_debug_decodes(void) { return g_decodes; }
@@ -18,10 +19,12 @@ static void w_path(const char *utf8, wchar_t *w, int cap) {
 static int stat_src(const char *path, uint64_t *size, uint64_t *mtime) {
   wchar_t w[2048]; WIN32_FILE_ATTRIBUTE_DATA d;
   w_path(path, w, 2048);
-  if (!w[0] || !GetFileAttributesExW(w, GetFileExInfoStandard, &d) || (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
-  *size = ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
-  *mtime = ((uint64_t)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
-  return 1;
+  if (w[0] && GetFileAttributesExW(w, GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    *size = ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+    *mtime = ((uint64_t)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
+    return 1;
+  }
+  return sf_nkx_stat_utf8(path, size, mtime);
 }
 
 /* a raw file's key holds how it is read, so changing the raw settings decodes it again */

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <windows.h>
 #include "sf2.h"
+#include "sfksp.h"
 
 typedef struct { HANDLE h; uint64_t size; } Src;
 
@@ -938,22 +939,25 @@ static SmpFont *parse_any(const char *path, int (*cancel)(void *), void *carg, c
        Decent Sampler preset (XML with <DecentSampler>, or .dspreset) is read by sfds.c into the same builder, a
        Decent Sampler bundle (.dslibrary, or a zip: told first, since a stored preset in it would look like XML) is
        unpacked by sfdslib.c and read the same way, and a
-       Logic .exs (told by its name or its first block's header) by sfexs.c. */
+       Logic .exs (told by its name or its first block's header) by sfexs.c, and Kontakt .nki by sfnki.c. */
     uint8_t head[4096];
     uint32_t n = s.size < sizeof head ? (uint32_t)s.size : (uint32_t)sizeof head;
-    int ds = 0, exs = 0, dl = 0;
+    int ds = 0, exs = 0, nki = 0, dl = 0;
     if (!(n >= 4 && rd(&s, 0, head, 4) && !memcmp(head, "RIFF", 4)) && (n == 0 || rd(&s, 0, head, n)) &&
         ((dl = sf_is_dslib(path, head, n)) != 0 || (exs = sf_is_exs(path, head, n)) != 0 ||
-         (ds = sf_is_ds(path, head, n)) != 0 || sf_is_sfz(path, head, n))) {
+         (nki = sf_is_nki(path, head, n)) != 0 || (ds = sf_is_ds(path, head, n)) != 0 ||
+         sf_is_sfz(path, head, n))) {
       CloseHandle(s.h);
       f->is_sfz = 1;
       f->is_ds = ds || dl;
       f->is_exs = exs;
+      f->is_nki = nki;
       f->path = _strdup(path);
       if (!f->path) snprintf(why, sizeof why, "out of memory");
       else {
         int r = dl ? sf_parse_dslib(f, path, cancel, carg, why, sizeof why) :
                 exs ? sf_parse_exs(f, path, cancel, carg, why, sizeof why) :
+                nki ? sf_parse_nki(f, path, cancel, carg, why, sizeof why) :
                 ds ? sf_parse_ds(f, path, cancel, carg, why, sizeof why) : sf_parse_sfz(f, path, cancel, carg, why, sizeof why);
         if (r > 0) return f;
         if (r < 0) {                         /* why is the whole reason (every sample missing, say) */
@@ -964,6 +968,7 @@ static SmpFont *parse_any(const char *path, int (*cancel)(void *), void *carg, c
       }
       if (err && cap > 0) snprintf(err, cap, "%s isn't %s this can play (%s)", base_name(path),
                                    dl ? "a Decent Sampler bundle" : exs ? "an EXS instrument" :
+                                   nki ? "a Kontakt instrument" :
                                    ds ? "a Decent Sampler preset" : "an SFZ file", why);
       sf_free(f);
       return NULL;
@@ -1105,9 +1110,11 @@ void sf_free(SmpFont *f) {
   int i;
   if (!f) return;
   sf_gig_free(f);
+  ksp_font_free((KspFont *)f->ksp);
   if (f->paths) for (i = 0; i < f->npaths; i++) free(f->paths[i]);
   free(f->paths); free(f->src);
-  free(f->path); free(f->phdr); free(f->pbag); free(f->pmod); free(f->pgen); free(f->inst);
+  free(f->path); free(f->phdr); free(f->preset_names); free(f->rr_random);
+  free(f->pbag); free(f->pmod); free(f->pgen); free(f->inst);
   free(f->ibag); free(f->imod); free(f->igen); free(f->shdr); free(f->order);
   free(f->regions);   /* the one block that also holds rstart and the modulator lists */
   free(f->swmask); free(f->pflags); free(f->kix_off); free(f->kix);
@@ -1129,7 +1136,8 @@ int smp_sf_preset_info(const SmpFont *f, int i, int *bank, int *program, char *n
   p = &f->phdr[f->order[i]];
   if (bank) *bank = p->bank;
   if (program) *program = p->program;
-  if (name && cap > 0) snprintf(name, cap, "%s", p->name);
+  if (name && cap > 0)
+    snprintf(name, cap, "%s", f->preset_names && i < f->npreset_names ? f->preset_names[f->order[i]] : p->name);
   return 1;
 }
 

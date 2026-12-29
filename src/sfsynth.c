@@ -76,6 +76,8 @@
 #include "sffx.h"
 #include "sfstream.h"
 #include "sfdsfx.h"
+#include "sfksp.h"
+#include "sfkspfx.h"
 
 #define NCH 16
 #define NOUT 16
@@ -88,6 +90,16 @@
                                      offline render, which never drops one) */
 #define HOLD_SECONDS 10.0         /* sf_used presets are let go this long after the first note-on after the state
                                      loaded (a project loads long before Play is pressed) */
+#define G_START 0                 /* startAddrsOffset */
+#define G_STARTCOARSE 4           /* startAddrsCoarseOffset */
+#define G_PAN 17                  /* pan (-500..500) */
+#define G_FC 8                    /* initialFilterFc (absolute cents) */
+#define G_Q 9                     /* initialFilterQ (centibels) */
+#define G_ATTACK_VOLENV 34
+#define G_HOLD_VOLENV 35
+#define G_DECAY_VOLENV 36
+#define G_SUSTAIN_VOLENV 37
+#define G_RELEASE_VOLENV 38
 #define G_EXCL 57                 /* exclusiveClass */
 #define OFFLINE_STEP 256          /* an offline render with streaming voices plays at most this many frames between
                                      looks at the rings (fewer at high pitches: see render) */
@@ -107,13 +119,21 @@ enum { U_NONE = 0, U_HELD = 1, U_MAIN = 3, U_AUDIO = 4 };
 
 typedef struct { int at, kind; uint8_t b[3]; } Ev;
 
+/* KSP UI control values saved with the project: one immutable snapshot per change is published through Cfg
+   (main thread writes, audio thread reads at script configuration). Entries are a script slot, control name and value. */
+typedef struct { int slot; char name[64]; double value; } KspUiOverEntry;
+typedef struct { int n; KspUiOverEntry e[1]; } KspUiOverSnap;
+
 typedef struct {
   int mode;                       /* MODE_ONE or MODE_ALL */
   int bank, program;              /* one mode's preset */
   int channel;                    /* one mode: 0 every channel, else 1..16 */
   int pin[NCH];                   /* all mode: bank * 128 + program the channel always plays, or -1 */
   int out[NCH];                   /* all mode: the channel's output, 0..15 */
+  const KspUiOverSnap *uiover;    /* KSP UI control values to restore */
 } Cfg;
+
+typedef struct ScriptCtx ScriptCtx;
 
 typedef struct {
   SmpSfChan c;                    /* what the modulators read */
@@ -121,6 +141,7 @@ typedef struct {
   int bank, program;              /* taken at the last program change (bank select acts then, as MIDI says) */
   int preset;                     /* the public preset index this channel uses (smp_sf_use), or -1 */
   int rpn_msb, rpn_lsb, nrpn;     /* the selected parameter; 127/127 is none */
+  int nrpn_msb, nrpn_lsb, rpn_val, nrpn_val;  /* current parameter number and accumulated data entry */
   int range_semis, range_cents, fine14;   /* RPN 0 and RPN 1 as their data entry registers */
   /* region conditions (see the top) */
   uint8_t held[128];              /* keys down now, the pedals aside */
@@ -129,17 +150,20 @@ typedef struct {
   float rnd[128];                 /* and its random draw */
   uint8_t rel_wait[128];          /* a note-off came while a pedal held the key: its release triggers wait */
   uint8_t ksost[128];             /* the sostenuto pedal caught the key */
+  uint8_t cc_set[128];            /* controllers given a value (script, MIDI, set_cc) */
   int sw_last;                    /* the last keyswitch pressed, -1 none */
   int prev_key;                   /* the previous note-on's key, -1 none */
   int drum;                       /* the channel plays drums (a drum bank asked for, or its preset's bank): not
                                      panned by key */
+  int amb_started;                /* the preset this channel's ambient (trigger=ambient) voices play, -1 none */
+  ScriptCtx *scr;                 /* KSP runtime for a script-driven preset, NULL otherwise */
 } Chan;
 
 /* Round-robin counters: n per channel (by the channel preset's set ids) and n event stamps, in one allocation.
    smp_synth_load makes a bigger one, on the main thread, when a font needs more sets than the last held, and
    publishes it before the font; the audio thread takes it with the font. Old ones stay until smp_synth_free, so
    the audio thread never uses a freed one (sizes only grow, so there are few). */
-typedef struct { int n; uint32_t *stamp; uint32_t seq[1]; } Seq;
+typedef struct { int n; uint32_t *stamp, *last; uint32_t seq[1]; } Seq;
 
 typedef struct {
   int st;                         /* V_FREE, V_PENDING (waiting for its sample) or V_LIVE */
@@ -157,7 +181,118 @@ typedef struct {
   uint32_t ev;                    /* the note event (serial) that started it */
   int kslot;                      /* its channel's knobbed preset (Decent Sampler) when it started, or -1 */
   int keydelta;                   /* its key less the channel's previous note-on key (0 with none): SFZ's CC140 */
+  int ambient;                    /* an ambient (trigger=ambient) voice: no note releases it */
+  int script;                     /* a KSP play_note voice, released by its script event rather than a MIDI key */
+  int script_ev;                  /* index of its ScriptEvent */
+  ScriptCtx *script_ctx;          /* its channel's script */
+  int script_group;               /* template NKI group */
+  double script_transpose;        /* extra semitones from group tuning and the event */
+  float script_base_gain;         /* the region's gain before group/mod/event volume */
+  float script_lfo_applied;       /* group LFO gain last folded into cond_gain */
+  float script_cc_factor;         /* NKI group controller->volume curves last folded into cond_gain */
+  int script_base_pan;            /* template region's pan (SF2 units) */
+  int8_t script_pair_side;        /* 0 mono/not a stereo pair, -1 left, +1 right */
+  SmpSfRegion dyn;                /* the script voice's own copy of its template region */
+  SmpSfxDsp script_eq;            /* runtime 3-band group EQ for this voice */
+  const SmpSfxDsp *script_eq_base;/* the region's original second filter/EQ, if any */
 } Slot;
+
+#define KSP_MAX_EV 128
+
+typedef struct {
+  int active, started, stopped;
+  int id, key, vel;
+  double offset_us, length_us;
+  double tune_semi, vol_gain, pan_sf2;
+  double custom[4];               /* $EVENT_PAR_0..3 */
+  uint32_t marks;                 /* $MARK_1..28 bits */
+  double stop_at;                 /* clock frame when its duration ends, or -1 */
+  int voice_count;
+  uint8_t *mask;                  /* per-group allow bits (see ScriptCtx.mask_bytes) */
+} ScriptEvent;
+
+/* last value written to an engine parameter, so get_engine_par returns what set_engine_par was given:
+   scripts poll get_engine_par in while(...) wait(...) loops after setting a parameter */
+typedef struct { int par, group, slot, bus; double val; } EpEntry;
+#define EP_EMPTY 0x7fffffff
+
+/* the internal modulators scripts find with find_mod() */
+enum {
+  KSPMOD_GLOBAL_ADSR = 1, KSPMOD_VOL_ENV_TABLE, KSPMOD_TABLE_VOL, KSPMOD_ENV_AHDSR,
+  KSPMOD_CV_PAN, KSPMOD_CV_PITCH, KSPMOD_LFO_SINE, KSPMOD_XY_HPF, KSPMOD_XY_LPF,
+  KSPMOD_TABLE_PAN, KSPMOD_TABLE_CUTOFF, KSPMOD_TABLE_LFO
+};
+
+typedef struct { char *name; int size, is_str; int *vals; char *sval; } PgsKey;
+
+struct ScriptCtx {
+  struct SmpSynth *s;
+  int chan, preset, ngroups, mask_bytes;
+  KspState *sts[KSP_MAX_SCRIPT_SLOTS];
+  int nst, cur_slot;
+  char persist_buf[160];          /* an overridden persistent value, for read_persistent_var during init */
+  PgsKey *pgs; int npgs, cappgs;
+  KspHost host;
+  float *group_gain, *group_tune, *group_pan;
+  float *group_fc, *group_q;
+  float *group_mod_adsr, *group_mod_venv, *group_mod_tvol;
+  float *group_cvpan_int, *group_cvpan;
+  uint8_t *group_cvpan_inv, *group_pan_tbl;
+  float *group_cvpitch_int, *group_cvpitch;
+  uint8_t *group_cvpitch_inv;
+  float *group_cut_mod, *group_xy_lpf, *group_xy_hpf;
+  float *group_att, *group_hold, *group_dec, *group_sus, *group_rel;
+  float *group_lfo_freq, *group_lfo_depth;
+  uint8_t *group_lfo_bypass;
+  /* per-group insert slots (8 slots per group) and the stereo modeller width per group */
+  uint8_t *gslot_type, *gslot_sub, *gslot_bypass;
+  float *gslot_fc, *gslot_q;
+  float *group_stereo;
+  /* three-band group EQ (gain/frequency/bandwidth per band, normalized 0..1e6) */
+  float *group_eq_gain, *group_eq_freq, *group_eq_bw;
+  uint8_t *group_eq_used;
+  float global_fc, global_q;
+  float master_gain, master_pan, master_tune;
+  uint8_t *group_allow;
+  uint8_t *group_purged;          /* 1 when the group's samples are purged (get_purge_state 0) */
+  KspFx *kfx;                     /* instrument insert effect chain (slots 0..7) */
+  KspFx *mfx;                     /* main-bus effect chain (slots 0..7) */
+  KspFx *sfx;                     /* send-bus effects (bus 0, slots 0..7), each slot a parallel return */
+  float *bus_l, *bus_r;           /* this script's stereo mix before its effect chain */
+  float *send_l, *send_r;         /* scratch for the send bus returns */
+  ScriptEvent ev[KSP_MAX_EV];
+  uint8_t *masks;
+  EpEntry *ep; int nep, epcap;
+  uint32_t next_id;
+  int live_events;
+  int auto_ev[128];               /* event id of the default note-on per held key (scripts that don't ignore it) */
+  int note_eid, note_ignored;     /* the MIDI event being delivered to the script, and whether it was ignored */
+  int note_key, note_vel;         /* possibly changed by change_note/change_velo in that callback */
+  double note_vol_gain, note_tune_semi, note_pan_sf2;
+  int slots[MAXV]; int nslots;
+};
+
+/* published KSP UI snapshots, read on the main thread: all controls of the chosen scripted channel, including hidden
+   ones (the window filters visible controls) */
+typedef struct {
+  char label[128], script_title[96], name[64];
+  int kind, script, sym, visible, is_int;
+  double lo, hi, step, value;
+  int item_start, item_count;
+} KspUiCtlSnap;
+typedef struct { char label[128]; double value; int visible; } KspUiItemSnap;
+typedef struct KspUiSnap {
+  struct KspUiSnap *next;
+  const SmpFont *font;
+  int chan, preset, nctl, nitem, nunlabeled;
+  KspUiCtlSnap *ctl;
+  KspUiItemSnap *item;
+} KspUiSnap;
+
+#define KUI_Q 4096
+typedef struct { int chan, slot, sym; char name[64]; double value; } KspUiReq;
+typedef struct { int n, cap; KspUiOverEntry *e; } KspUiOverList;
+typedef struct { KspUiOverSnap *p; LONG64 a0; } KspUiRet;
 
 typedef struct { SmpFont *f; LONG64 a0; } Retired;
 
@@ -196,6 +331,7 @@ struct SmpSynth {
   uint64_t protect;               /* during a note-on: voices this old or newer were started by it (0: none) */
   uint64_t clock;                 /* frames processed so far */
   uint64_t now;                   /* the frame of the event being handled, on that clock */
+  long long ext_event;            /* ids given to real MIDI events for KSP's $EVENT_ID */
   uint32_t rng;                   /* xorshift32 state for the random draw */
   uint32_t serial;                /* note events so far: a round-robin set advances once per event */
   uint64_t vid;                   /* voice starts so far (Slot.vid) */
@@ -238,7 +374,56 @@ struct SmpSynth {
   Chains **chret; int nchret, cchret;
   float *bus[KSLOTS][2];
   volatile LONG64 bpm;
+  /* KSP UI controls: main-thread overrides (saved in the project), published immutable copies retired after the
+     audio thread has moved on, the queue of live changes to apply, and the latest snapshot the audio thread published */
+  KspUiOverList kuiover;
+  KspUiOverSnap *kuiover_pub;
+  KspUiRet *kuiret; int nkuiret, ckuiret;
+  KspUiReq *kui_q; volatile LONG kui_wr, kui_rd;
+  KspUiSnap *volatile kui_pub;
+  KspUiSnap *kui_cur;             /* main thread: newest snapshot adopted (or the preview built before audio runs) */
+  int kui_dirty;                  /* audio thread: a script's UI metadata/value changed */
 };
+
+static void script_channel_configure(SmpSynth *s, int c);
+static void script_channel_free(SmpSynth *s, int c);
+static void script_finalize_events(SmpSynth *s, int c);
+static void script_block_tick(SmpSynth *s);
+static void script_channel_flush(SmpSynth *s, int c);
+static void script_note(SmpSynth *s, int c, int on, int key, int vel);
+static void script_control(SmpSynth *s, int c, int cc, int val);
+static void script_poly_at(SmpSynth *s, int c, int note, int val);
+static void script_rpn(SmpSynth *s, int c, int is_nrpn, int addr, int val);
+static void script_update_slot_gain(ScriptCtx *sc, int at);
+static int script_slot_pan(const ScriptCtx *sc, const Slot *t);
+static void script_update_event_pan(ScriptCtx *sc, int ei);
+static float script_mod_gain(const ScriptCtx *sc, int group);
+static float script_lfo_factor(const ScriptCtx *sc, int group);
+static double script_cc_gain(const ScriptCtx *sc, int group);
+static float clamp01(float x);
+static void ksp_ui_over_sync(SmpSynth *s, int publish_cfg);
+static void ksp_ui_queue(SmpSynth *s, int chan, int slot, int sym, const char *name, double value);
+static void ksp_ui_apply_cfg_overrides(SmpSynth *s, ScriptCtx *sc);
+static int ksp_ui_apply_requests(SmpSynth *s);
+static void ksp_ui_flush(SmpSynth *s);
+static void ksp_ui_snap_free(KspUiSnap *snap);
+static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const SmpFont *font, int chan, int preset);
+static void ksp_ui_main_free(SmpSynth *s);
+static void ksp_ui_over_reset(SmpSynth *s);
+static void ksp_ui_main_invalidate(SmpSynth *s);
+static int script_slot_fc(const ScriptCtx *sc, int group);
+static int script_slot_filt(const ScriptCtx *sc, int group);
+static int script_slot_q(const ScriptCtx *sc, int group);
+static int ksp_env_tc(float v, double max_sec);
+static int ksp_sustain_cb(float v);
+static void script_update_group_filter(ScriptCtx *sc, int group);
+static void script_update_group_pan(ScriptCtx *sc, int group);
+static void script_update_group_width(ScriptCtx *sc, int group);
+static int script_group_eff_filter(const ScriptCtx *sc, int group, float *fc, float *q);
+static void script_set_slot_filter(ScriptCtx *sc, Slot *t);
+static void script_slot_apply_eq(ScriptCtx *sc, Slot *t);
+static void script_update_group_eq(ScriptCtx *sc, int group);
+static int script_slot_pan(const ScriptCtx *sc, const Slot *t);
 
 static double clampd(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
 
@@ -369,6 +554,7 @@ static void chan_controllers(Chan *h) {    /* Reset All Controllers, as GM's rec
   h->c.bend = 8192; h->c.pressure = 0;
   for (k = 0; k < 128; k++) h->c.poly[k] = 0;
   h->rpn_msb = h->rpn_lsb = 127; h->nrpn = 0;
+  h->nrpn_msb = h->nrpn_lsb = 0; h->rpn_val = h->nrpn_val = 0;
 }
 
 static void chan_defaults(Chan *h) {        /* power on, and the GM, GS and XG resets */
@@ -376,11 +562,14 @@ static void chan_defaults(Chan *h) {        /* power on, and the GM, GS and XG r
   memset(h, 0, sizeof *h);
   h->preset = keep;
   h->c.cc[7] = 100; h->c.cc[8] = 64; h->c.cc[10] = 64; h->c.cc[11] = 127;
+  h->cc_set[7] = h->cc_set[8] = h->cc_set[10] = h->cc_set[11] = 1;
   h->c.cc[91] = 40;                         /* GM2's (and FluidSynth's) default reverb send */
+  h->cc_set[91] = 1;
   h->c.bend = 8192; h->c.bend_range_cents = 200;
   h->range_semis = 2; h->range_cents = 0; h->fine14 = 8192;
   h->rpn_msb = h->rpn_lsb = 127;
   h->sw_last = h->prev_key = -1;           /* the condition state too: no keys, keyswitch or counters */
+  h->amb_started = -1;                     /* no ambient voices yet */
 }
 
 /* SFZ's set_ccN: the font's starting controller values, after every reset (power on, the system resets, Reset All
@@ -390,7 +579,7 @@ static void font_ccs(const SmpSynth *s, Chan *h) {
   const SmpFont *f = s->cur;
   int k;
   if (!f || !f->has_cc_init) return;
-  for (k = 0; k < 128; k++) if (f->cc_init[k] >= 0) h->c.cc[k] = (uint8_t)f->cc_init[k];
+  for (k = 0; k < 128; k++) if (f->cc_init[k] >= 0) { h->c.cc[k] = (uint8_t)f->cc_init[k]; h->cc_set[k] = 1; }
 }
 
 /* the condition state that names keys and set ids of the font: on a font change, all of it */
@@ -403,8 +592,13 @@ static void chan_cond_reset(Chan *h) {
 static void seq_clear(SmpSynth *s, int c) {
   Seq *q = s->sq;
   if (!q || q->n <= 0) return;
-  if (c < 0) memset(q->seq, 0, sizeof(uint32_t) * (size_t)q->n * NCH);
-  else memset(q->seq + (size_t)c * q->n, 0, sizeof(uint32_t) * (size_t)q->n);
+  if (c < 0) {
+    memset(q->seq, 0, sizeof(uint32_t) * (size_t)q->n * NCH);
+    memset(q->last, 0, sizeof(uint32_t) * (size_t)q->n * NCH);
+  } else {
+    memset(q->seq + (size_t)c * q->n, 0, sizeof(uint32_t) * (size_t)q->n);
+    memset(q->last + (size_t)c * q->n, 0, sizeof(uint32_t) * (size_t)q->n);
+  }
 }
 
 static int listens(const SmpSynth *s, int c) {
@@ -457,12 +651,15 @@ static void resolve(SmpSynth *s, int c) {
   if (p >= 0 && smp_sf_preset_info(s->cur, p, &b, &pr, NULL, 0) && b >= 127) drum = 1;   /* a kit, however reached */
   h->drum = drum;
   if (p == h->preset) return;
+  if (h->scr) script_channel_free(s, c);
   if (p >= 0) smp_sf_use(s->cur, p, 1);
   if (h->preset >= 0) smp_sf_use(s->cur, h->preset, -1);
   h->preset = p;
   seq_clear(s, c);                            /* set ids are the preset's own */
   h->sw_last = -1;                            /* so the new preset's sw_default applies */
   InterlockedExchange(&s->chan_preset[c], p);
+  if (p >= 0 && s->cur && s->cur->ksp && ksp_font_is_scripted((KspFont *)s->cur->ksp, p))
+    script_channel_configure(s, c);
 }
 
 static void resolve_all(SmpSynth *s) { int c; for (c = 0; c < NCH; c++) resolve(s, c); }
@@ -470,7 +667,11 @@ static void resolve_all(SmpSynth *s) { int c; for (c = 0; c < NCH; c++) resolve(
 /* ---- voices ---- */
 static int sounding(const SmpSynth *s, int i) { return s->sl[i].st == V_LIVE && !s->v[i].killing; }
 
-static void slot_free(SmpSynth *s, int i) { s->sl[i].st = V_FREE; }
+static void script_slot_gone(SmpSynth *s, int i);
+static void slot_free(SmpSynth *s, int i) {
+  if (s->sl[i].st != V_FREE) script_slot_gone(s, i);
+  s->sl[i].st = V_FREE;
+}
 
 static void kill_voice(SmpSynth *s, int i, double ms) {
   if (s->sl[i].st == V_PENDING) { slot_free(s, i); return; }
@@ -512,7 +713,7 @@ static int victim(const SmpSynth *s, int except) {
   int i, best = -1, brel = 0; double blev = 0;
   for (i = 0; i < MAXV; i++) {
     int rel; double lev;
-    if (i == except || !sounding(s, i) || (s->protect && s->sl[i].age >= s->protect)) continue;
+    if (i == except || s->sl[i].ambient || !sounding(s, i) || (s->protect && s->sl[i].age >= s->protect)) continue;
     rel = s->v[i].released; lev = steal_level(&s->v[i]);
     if (best < 0 || rel > brel || (rel == brel && (lev < blev || (lev == blev && s->sl[i].age < s->sl[best].age)))) {
       best = i; brel = rel; blev = lev;
@@ -558,7 +759,8 @@ static int free_slot(SmpSynth *s) {
 static int try_start(SmpSynth *s, int i) {
   Slot *t = &s->sl[i];
   if (!smp_sfv_start(&s->v[i], s->cur, t->reg, t->key, t->vel, &s->ch[t->chan].c, s->rate,
-                     floor(param(s, SMP_P_SF_TRANSPOSE) + 0.5), s->st, i, t->held))
+                     floor(param(s, SMP_P_SF_TRANSPOSE) + 0.5) + (t->script ? t->script_transpose : 0.0),
+                     s->st, i, t->held))
     return 0;
   if (t->kslot >= 0 && t->kslot < s->nks && t->reg->cond.layer && t->reg->cond.layer <= KLAYERS) {
     int L = t->reg->cond.layer;               /* its knobbed layer's gain, tuning and filters, and the modulators, live */
@@ -584,6 +786,1546 @@ static void stop_by_mode(SmpSynth *s, int i) {
     if (!s->v[i].released) kill_voice(s, i, KILL_MS);       /* never loop forever on one that can't release */
   } else kill_voice(s, i, KILL_MS);
   if (s->sl[i].st == V_PENDING) slot_free(s, i);
+}
+
+
+/* ---------------- KSP (script-driven presets) ---------------- */
+static double script_now_us(ScriptCtx *sc) {
+  return (double)sc->s->now / sc->s->rate * 1e6;
+}
+static int script_ev_find(ScriptCtx *sc, int id) {
+  int i;
+  for (i = 0; i < KSP_MAX_EV; i++) if (sc->ev[i].active && sc->ev[i].id == id) return i;
+  return -1;
+}
+static void script_slot_gone(SmpSynth *s, int at) {
+  Slot *t = &s->sl[at];
+  if (!t->script || !t->script_ctx) return;
+  {
+    ScriptCtx *sc = t->script_ctx;
+    int ei = t->script_ev, k;
+    if (ei >= 0 && ei < KSP_MAX_EV && sc->ev[ei].voice_count > 0) {
+      sc->ev[ei].voice_count--;
+      if (sc->ev[ei].voice_count == 0) {
+        sc->ev[ei].stopped = 1;
+        sc->ev[ei].active = 0;
+      }
+    }
+    for (k = 0; k < sc->nslots; k++) if (sc->slots[k] == at) { sc->slots[k] = sc->slots[--sc->nslots]; break; }
+    t->script_ctx = NULL;
+  }
+}
+static void script_release_event(SmpSynth *s, ScriptCtx *sc, int ei, int kill) {
+  ScriptEvent *ev = &sc->ev[ei];
+  int i;
+  ev->stopped = 1;
+  for (i = 0; i < MAXV; i++) {
+    Slot *t = &s->sl[i];
+    if (t->st == V_FREE || !t->script || t->script_ctx != sc || t->script_ev != ei) continue;
+    if (kill) kill_voice(s, i, KILL_MS);
+    else release_voice(s, i);
+  }
+  if (ev->voice_count == 0) ev->active = 0;
+}
+static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
+  KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+  ScriptEvent *ev = &sc->ev[ei];
+  int k;
+  if (!kf || !ev->active || ev->started) return;
+  ev->started = 1;
+  if (ev->length_us > 0) ev->stop_at = (double)(s->now ? s->now : s->clock) + ev->length_us * 1e-6 * s->rate;
+  for (k = 0; k < kf->nregions; k++) {
+    const SmpSfRegion *r = &kf->regions[k];
+    int g = kf->region_group[k];
+    int at; Slot *t; float gg;
+    if (g < 0 || g >= sc->ngroups) continue;
+    if (!((ev->mask[g >> 3] >> (g & 7)) & 1)) continue;
+    if (sc->group_purged && sc->group_purged[g]) continue;
+    if (ev->key < r->lokey || ev->key > r->hikey || ev->vel < r->lovel || ev->vel > r->hivel) continue;
+    gg = sc->group_gain ? sc->group_gain[g] : 1.0f;
+    if (gg <= 0) continue;
+    at = free_slot(s);
+    if (at < 0) break;
+    t = &s->sl[at];
+    memset(t, 0, sizeof *t);
+    t->chan = c; t->key = ev->key; t->vel = ev->vel; t->keydown = 0; t->held = -1; t->rt = 0;
+    t->excl = r->gen[G_EXCL]; t->vid = ++s->vid; t->ev = s->serial; t->partner = -1; t->kslot = -1;
+    t->script = 1; t->script_ev = ei; t->script_ctx = sc; t->script_group = g;
+    t->script_transpose = sc->master_tune + sc->group_tune[g] + sc->group_cvpitch[g] + ev->tune_semi;
+    t->script_base_pan = r->gen[G_PAN];
+    if (r->cond.pair) t->script_pair_side = 1;
+    else if (k + 1 < kf->nregions && kf->regions[k + 1].cond.pair &&
+             kf->region_group[k + 1] == g && kf->region_zone[k + 1] == kf->region_zone[k])
+      t->script_pair_side = -1;
+    t->dyn = *r; t->reg = &t->dyn;
+    t->script_eq_base = r->cond.xdsp;
+    t->script_base_gain = r->cond.gain;
+    t->script_lfo_applied = script_lfo_factor(sc, g);
+    t->script_cc_factor = (float)script_cc_gain(sc, g);
+    t->dyn.cond.gain = (float)((double)r->cond.gain * gg * ev->vol_gain * script_mod_gain(sc, g) *
+                               t->script_lfo_applied * t->script_cc_factor);
+    if (sc->group_att[g] >= 0) t->dyn.gen[G_ATTACK_VOLENV] = (int16_t)ksp_env_tc(sc->group_att[g], 15000.0);
+    if (sc->group_hold[g] >= 0) t->dyn.gen[G_HOLD_VOLENV] = (int16_t)ksp_env_tc(sc->group_hold[g], 15000.0);
+    if (sc->group_dec[g] >= 0) t->dyn.gen[G_DECAY_VOLENV] = (int16_t)ksp_env_tc(sc->group_dec[g], 15000.0);
+    if (sc->group_sus[g] >= 0) t->dyn.gen[G_SUSTAIN_VOLENV] = (int16_t)ksp_sustain_cb(sc->group_sus[g]);
+    if (sc->group_rel[g] >= 0) t->dyn.gen[G_RELEASE_VOLENV] = (int16_t)ksp_env_tc(sc->group_rel[g], 25000.0);
+    if (sc->group_fc) script_set_slot_filter(sc, t);
+    script_slot_apply_eq(sc, t);
+    if (ev->offset_us > 0) {
+      int64_t off = (int64_t)(ev->offset_us * 1e-6 * (s->cur->shdr[r->sample].rate ? s->cur->shdr[r->sample].rate : 48000) + 0.5);
+      int64_t val = (int64_t)t->dyn.gen[G_START] + 32768LL * (int64_t)t->dyn.gen[G_STARTCOARSE] + off;
+      int64_t coarse;
+      if (val < 0) val = 0;
+      coarse = val / 32768;
+      if (coarse > 32767) coarse = 32767;
+      t->dyn.gen[G_STARTCOARSE] = (int16_t)coarse;
+      t->dyn.gen[G_START] = (int16_t)(val - coarse * 32768);
+    }
+    if (sc->group_pan) t->dyn.gen[G_PAN] = (int16_t)script_slot_pan(sc, t);
+    /* link stereo pairs for voice counting and stealing (the follower follows the leader in the template bank) */
+    if (r->cond.pair && k > 0 && kf->regions[k - 1].sample >= 0) {
+      int j2;
+      for (j2 = sc->nslots - 1; j2 >= 0; j2--) {
+        int pa = sc->slots[j2];
+        if (s->sl[pa].script_ev == ei && s->sl[pa].script_group == g &&
+            s->sl[pa].partner < 0 && s->sl[pa].script_pair_side < 0) {
+          t->partner = pa; t->partner_vid = s->sl[pa].vid;
+          s->sl[pa].partner = at; s->sl[pa].partner_vid = t->vid;
+          break;
+        }
+      }
+    }
+    t->st = V_PENDING;
+    ev->voice_count++;
+    if (sc->nslots < MAXV) sc->slots[sc->nslots++] = at;
+    if (!try_start(s, at)) {
+      smp_sf_hint(s->cur, t->reg->sample);
+      if (s->offline || s->render_offline) {
+        smp_sf_wait_loaded(s->cur, t->reg->sample);
+        try_start(s, at);
+      }
+    }
+  }
+  if (ev->voice_count == 0) { ev->stopped = 1; ev->active = 0; }
+}
+static void script_finalize_events(SmpSynth *s, int c) {
+  ScriptCtx *sc = s->ch[c].scr;
+  int i;
+  if (!sc) return;
+  for (i = 0; i < KSP_MAX_EV; i++) {
+    ScriptEvent *ev = &sc->ev[i];
+    if (!ev->active) continue;
+    if (!ev->started) script_start_event(s, c, sc, i);
+    else if (!ev->stopped && ev->stop_at >= 0 && (double)s->clock >= ev->stop_at)
+      script_release_event(s, sc, i, 0);
+  }
+}
+static int host_play_note(void *ctx, int note, int vel, int offset_us, int length_us) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (note < 0) note = 0; if (note > 127) note = 127;
+  if (vel < 1) vel = 1; if (vel > 127) vel = 127;
+  for (i = 0; i < KSP_MAX_EV; i++) if (!sc->ev[i].active && sc->ev[i].voice_count == 0) {
+    ScriptEvent *ev = &sc->ev[i]; int g;
+    memset(ev, 0, sizeof *ev);
+    sc->next_id++; if (sc->next_id == 0 || sc->next_id > 0x3fffffff) sc->next_id = 1;
+    ev->active = 1; ev->id = (int)sc->next_id;
+    ev->key = note; ev->vel = vel; ev->offset_us = offset_us > 0 ? offset_us : 0;
+    ev->length_us = length_us; ev->tune_semi = 0; ev->vol_gain = 1; ev->stop_at = -1;
+    ev->mask = sc->masks + (size_t)i * sc->mask_bytes;
+    memset(ev->mask, 0, (size_t)sc->mask_bytes);
+    for (g = 0; g < sc->ngroups; g++) if (sc->group_allow[g]) ev->mask[g >> 3] |= (uint8_t)(1u << (g & 7));
+    return ev->id;
+  }
+  return 0;
+}
+static int event_id_matches(const ScriptEvent *ev, int id) {
+  if (id == -1) return 1;                    /* $ALL_EVENTS */
+  if (id <= -2) {                            /* by_marks() token */
+    uint32_t mask = (uint32_t)(-id - 2);
+    return (ev->marks & mask) != 0;
+  }
+  return ev->id == id;
+}
+static void host_ignore_event(void *ctx, int id) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  if (id && id == sc->note_eid) sc->note_ignored = 1;
+}
+static void host_note_off(void *ctx, int id) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) script_release_event(sc->s, sc, i, 0);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) script_release_event(sc->s, sc, ei, 0);
+}
+static void event_apply_tune(ScriptCtx *sc, int ei, double amount, int relative) {
+  int i; double semis = amount / 100000.0, base;
+  if (relative == 1) sc->ev[ei].tune_semi += semis; else sc->ev[ei].tune_semi = semis;
+  base = floor(param(sc->s, SMP_P_SF_TRANSPOSE) + 0.5);
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i]; Slot *t = &sc->s->sl[at];
+    if (t->script_ev != ei) continue;
+    t->script_transpose = sc->master_tune + sc->group_tune[t->script_group] + sc->group_cvpitch[t->script_group] + sc->ev[ei].tune_semi;
+    if (t->st == V_LIVE) {
+      sc->s->v[at].transpose = base + t->script_transpose;
+      smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+    }
+  }
+}
+static void host_change_tune(void *ctx, int id, double amount, int relative) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == sc->note_eid) {
+    double semis = amount / 100000.0;
+    if (relative == 1) sc->note_tune_semi += semis; else sc->note_tune_semi = semis;
+    return;
+  }
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_tune(sc, i, amount, relative);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) event_apply_tune(sc, ei, amount, relative);
+}
+static void event_apply_note(ScriptCtx *sc, int ei, int note) {
+  if (note < 0) note = 0; if (note > 127) note = 127;
+  if (!sc->ev[ei].started) sc->ev[ei].key = note;
+}
+static void host_change_note(void *ctx, int id, double semis, int relative) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, note = (int)floor(semis + 0.5), i;
+  (void)relative;
+  if (id == sc->note_eid) {
+    if (note < 0) note = 0; if (note > 127) note = 127;
+    sc->note_key = note;
+    return;
+  }
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_note(sc, i, note);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) event_apply_note(sc, ei, note);
+}
+static void host_change_velo(void *ctx, int id, int vel) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (vel < 1) vel = 1; if (vel > 127) vel = 127;
+  if (id == sc->note_eid) { sc->note_vel = vel; return; }
+  for (i = 0; i < KSP_MAX_EV; i++)
+    if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) sc->ev[i].vel = vel;
+}
+static void event_apply_vol(ScriptCtx *sc, int ei, double amount, int relative) {
+  int i; double mul = pow(10.0, (amount / 1000.0) / 20.0);
+  if (relative == 1) sc->ev[ei].vol_gain *= mul; else sc->ev[ei].vol_gain = mul;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i];
+    if (sc->s->sl[at].script_ev == ei) script_update_slot_gain(sc, at);
+  }
+}
+static void host_change_vol(void *ctx, int id, double amount, int relative) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == sc->note_eid) {
+    double mul = pow(10.0, (amount / 1000.0) / 20.0);
+    if (relative == 1) sc->note_vol_gain *= mul; else sc->note_vol_gain = mul;
+    return;
+  }
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_vol(sc, i, amount, relative);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) event_apply_vol(sc, ei, amount, relative);
+}
+static void event_apply_pan(ScriptCtx *sc, int ei, double amount, int relative) {
+  double v = amount * 0.5;                  /* -1000..1000 -> SF2 -500..500 */
+  if (relative == 1) sc->ev[ei].pan_sf2 += v; else sc->ev[ei].pan_sf2 = v;
+  if (sc->ev[ei].pan_sf2 < -500) sc->ev[ei].pan_sf2 = -500;
+  if (sc->ev[ei].pan_sf2 > 500) sc->ev[ei].pan_sf2 = 500;
+  script_update_event_pan(sc, ei);
+}
+static void host_change_pan(void *ctx, int id, double amount, int relative) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == sc->note_eid) {
+    double v = amount * 0.5;
+    if (relative == 1) sc->note_pan_sf2 += v; else sc->note_pan_sf2 = v;
+    if (sc->note_pan_sf2 < -500) sc->note_pan_sf2 = -500;
+    if (sc->note_pan_sf2 > 500) sc->note_pan_sf2 = 500;
+    return;
+  }
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_pan(sc, i, amount, relative);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) event_apply_pan(sc, ei, amount, relative);
+}
+static void host_fade_in(void *ctx, int id, double us) { (void)ctx; (void)id; (void)us; }
+static void event_fade_out(ScriptCtx *sc, int ei, double us) {
+  int i; double ms = us / 1000.0;
+  for (i = 0; i < MAXV; i++) if (sc->s->sl[i].st != V_FREE && sc->s->sl[i].script_ctx == sc && sc->s->sl[i].script_ev == ei) {
+    if (sc->s->sl[i].st == V_PENDING) slot_free(sc->s, i); else smp_sfv_kill(&sc->s->v[i], ms > 0 ? ms : 0);
+  }
+  sc->ev[ei].stopped = 1;
+  if (sc->ev[ei].voice_count == 0) sc->ev[ei].active = 0;
+}
+static void host_fade_out(void *ctx, int id, double us) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_fade_out(sc, i, us);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) event_fade_out(sc, ei, us);
+}
+static void host_allow_group(void *ctx, int ev, int group) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i; (void)ev;
+  if (group == -1) { for (i = 0; i < sc->ngroups; i++) sc->group_allow[i] = 1; return; }
+  if (group >= 0 && group < sc->ngroups) sc->group_allow[group] = 1;
+}
+static void host_disallow_group(void *ctx, int ev, int group) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i; (void)ev;
+  if (group == -1) { for (i = 0; i < sc->ngroups; i++) sc->group_allow[i] = 0; return; }
+  if (group >= 0 && group < sc->ngroups) sc->group_allow[group] = 0;
+}
+static void event_set_par(ScriptCtx *sc, int ei, int par, double value, int last) {
+  ScriptEvent *ev = &sc->ev[ei];
+  if (par >= 0 && par <= 3) { ev->custom[par] = value; return; }
+  if (par == KSP_EVP_ALLOW_GROUP) {
+    int g = last;
+    if (g == -1) {                             /* $ALL_GROUPS: every group in one call */
+      memset(ev->mask, value != 0 ? 0xFF : 0x00, (size_t)sc->mask_bytes);
+      if (sc->ngroups & 7) ev->mask[(sc->ngroups - 1) >> 3] &= (uint8_t)((1u << (sc->ngroups & 7)) - 1u);
+    } else if (g >= 0 && g < sc->ngroups) {
+      if (value != 0) ev->mask[g >> 3] |= (uint8_t)(1u << (g & 7));
+      else ev->mask[g >> 3] &= (uint8_t)~(1u << (g & 7));
+    }
+  } else if (par == KSP_EVP_VOLUME) {
+    double db = value / 1000.0;
+    if (last == 1) ev->vol_gain *= pow(10.0, db / 20.0); else ev->vol_gain = pow(10.0, db / 20.0);
+  } else if (par == KSP_EVP_TUNE) {
+    double semis = value / 100000.0;
+    if (last == 1) ev->tune_semi += semis; else ev->tune_semi = semis;
+  } else if (par == KSP_EVP_PAN) {
+    event_apply_pan(sc, ei, value, 0);
+  } else if (par == KSP_EVP_NOTE) {
+    event_apply_note(sc, ei, (int)floor(value + 0.5));
+  } else if (par == KSP_EVP_VELOCITY || par == KSP_EVP_REL_VELOCITY) {
+    int v = (int)floor(value + 0.5);
+    if (v < 1) v = 1; if (v > 127) v = 127;
+    ev->vel = v;
+  } else if (par == KSP_EVP_CUSTOM) {
+    if (last >= 0 && last < 4) ev->custom[last] = value;
+  }
+}
+static void host_set_event_par(void *ctx, int id, int par, double value, int last) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == sc->note_eid) {
+    if (par == KSP_EVP_ALLOW_GROUP) {
+      /* The incoming MIDI event's group selection is the same allow mask its default auto-play uses. */
+      int g = last;
+      if (g == -1) { for (i = 0; i < sc->ngroups; i++) sc->group_allow[i] = value != 0; }
+      else if (g >= 0 && g < sc->ngroups) sc->group_allow[g] = value != 0;
+    }
+    return;
+  }
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_set_par(sc, i, par, value, last);
+    return;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) event_set_par(sc, ei, par, value, last);
+}
+static double event_get_par(ScriptCtx *sc, int ei, int par) {
+  ScriptEvent *ev = &sc->ev[ei];
+  if (par >= 0 && par <= 3) return ev->custom[par];
+  switch (par) {
+    case KSP_EVP_PLAY_POS: return (ev->started && !ev->stopped && ev->voice_count > 0) ? 1.0 : 0.0;
+    case KSP_EVP_SOURCE: return 0.0;
+    case KSP_EVP_VOLUME: return ev->vol_gain > 0 ? 20000.0 * log10(ev->vol_gain) : -96000.0;
+    case KSP_EVP_TUNE: return ev->tune_semi * 100000.0;
+    case KSP_EVP_PAN: return ev->pan_sf2 * 2.0;
+    case KSP_EVP_NOTE: return ev->key;
+    case KSP_EVP_VELOCITY: case KSP_EVP_REL_VELOCITY: return ev->vel;
+    case KSP_EVP_MIDI_CHANNEL: return sc->chan;
+    case KSP_EVP_ZONE_ID: return 0.0;
+    default: return 0.0;
+  }
+}
+static double host_get_event_par(void *ctx, int id, int par) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (id == sc->note_eid) {
+    if (par == KSP_EVP_SOURCE) return -1.0;
+    if (par == KSP_EVP_NOTE) return sc->note_key;
+    if (par == KSP_EVP_VELOCITY || par == KSP_EVP_REL_VELOCITY) return sc->note_vel;
+    if (par == KSP_EVP_PAN) return sc->note_pan_sf2 * 2.0;
+    if (par == KSP_EVP_TUNE) return sc->note_tune_semi * 100000.0;
+    if (par == KSP_EVP_VOLUME) return sc->note_vol_gain > 0 ? 20000.0 * log10(sc->note_vol_gain) : -96000.0;
+    if (par == KSP_EVP_MIDI_CHANNEL) return sc->chan;
+    return 0.0;
+  }
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) return event_get_par(sc, i, par);
+    return par == KSP_EVP_SOURCE ? -1.0 : 0.0;
+  }
+  ei = script_ev_find(sc, id);
+  if (ei >= 0) return event_get_par(sc, ei, par);
+  if (par == KSP_EVP_SOURCE) return -1.0;
+  return 0.0;
+}
+static int host_get_event_par_arr(void *ctx, int id, int par, int index) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int ei = script_ev_find(sc, id);
+  if (id == sc->note_eid && par == KSP_EVP_ALLOW_GROUP) {
+    return index >= 0 && index < sc->ngroups ? (sc->group_allow[index] ? 1 : 0) : 0;
+  }
+  if (ei < 0 && (id == -1 || id <= -2)) {
+    int i;
+    for (i = 0; i < KSP_MAX_EV; i++) if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) { ei = i; break; }
+  }
+  if (ei < 0) return 0;
+  if (par == KSP_EVP_ALLOW_GROUP) {
+    if (index < 0 || index >= sc->ngroups) return 0;
+    return (sc->ev[ei].mask[index >> 3] >> (index & 7)) & 1;
+  }
+  if (par == KSP_EVP_CUSTOM) {
+    if (index >= 0 && index < 4) return (int)sc->ev[ei].custom[index];
+  }
+  return 0;
+}
+static unsigned ep_hash(int par, int group, int slot, int bus) {
+  unsigned x = (unsigned)par * 2654435761u ^ (unsigned)group * 2246822519u ^
+               (unsigned)slot * 3266489917u ^ (unsigned)bus * 668265263u;
+  x ^= x >> 16; x *= 2246822519u; x ^= x >> 13; return x;
+}
+static int ep_insert_raw(ScriptCtx *sc, int par, int group, int slot, int bus, double val) {
+  unsigned mask = (unsigned)sc->epcap - 1, h = ep_hash(par, group, slot, bus) & mask;
+  while (sc->ep[h].par != EP_EMPTY) h = (h + 1) & mask;
+  sc->ep[h].par = par; sc->ep[h].group = group; sc->ep[h].slot = slot; sc->ep[h].bus = bus;
+  sc->ep[h].val = val; sc->nep++;
+  return 1;
+}
+static int ep_grow(ScriptCtx *sc) {
+  int nc = sc->epcap ? sc->epcap * 2 : 256, i, oldcap = sc->epcap;
+  EpEntry *old = sc->ep, *na = malloc((size_t)nc * sizeof *na);
+  if (!na) return 0;
+  for (i = 0; i < nc; i++) na[i].par = EP_EMPTY;
+  sc->ep = na; sc->epcap = nc; sc->nep = 0;
+  for (i = 0; i < oldcap; i++) if (old[i].par != EP_EMPTY)
+    ep_insert_raw(sc, old[i].par, old[i].group, old[i].slot, old[i].bus, old[i].val);
+  free(old);
+  return 1;
+}
+static double *ep_slot(ScriptCtx *sc, int par, int group, int slot, int bus, int create) {
+  unsigned mask, h;
+  if (!sc->ep) {
+    if (!create) return NULL;
+    if (!ep_grow(sc)) return NULL;
+  }
+  for (;;) {
+    mask = (unsigned)sc->epcap - 1; h = ep_hash(par, group, slot, bus) & mask;
+    while (sc->ep[h].par != EP_EMPTY) {
+      EpEntry *e = &sc->ep[h];
+      if (e->par == par && e->group == group && e->slot == slot && e->bus == bus) return &e->val;
+      h = (h + 1) & mask;
+    }
+    if (!create) return NULL;
+    if ((sc->nep + 1) * 5 >= sc->epcap * 3) {
+      if (!ep_grow(sc)) return NULL;
+      continue;
+    }
+    sc->ep[h].par = par; sc->ep[h].group = group; sc->ep[h].slot = slot; sc->ep[h].bus = bus;
+    sc->ep[h].val = 0; sc->nep++;
+    return &sc->ep[h].val;
+  }
+}
+static int ksp_fc_cents(double v) {
+  double hz;
+  if (v >= 1000000.0) return 13500;
+  if (v <= 1.0) return 1500;
+  hz = 20.0 * pow(1000.0, v / 1000000.0);
+  if (hz <= 8.176) return 1500;
+  return (int)lround(1200.0 * log2(hz / 8.176));
+}
+static int ksp_q_cb(double v) {
+  if (v <= 0) return 0;
+  if (v >= 1000000.0) return 240;
+  return (int)lround(v / 1000000.0 * 240.0);
+}
+static int script_filter_kind(double sub) {
+  int v = (int)(sub + 0.5);
+  if (v == 10) return SMP_FIL_LP1;
+  if (v == 11) return SMP_FIL_HP1;
+  if (v == 13 || v == 15) return SMP_FIL_HP;
+  return SMP_FIL_LP;
+}
+static double synth_eq_gain_db(double v) {
+  if (v < 0) v = 0; else if (v > 1000000.0) v = 1000000.0;
+  return (v - 500000.0) / 500000.0 * 24.0;
+}
+static double synth_eq_freq_hz(double v) {
+  if (v < 0) v = 0; else if (v > 1000000.0) v = 1000000.0;
+  return 20.0 * pow(1000.0, v / 1000000.0);
+}
+static double synth_eq_bw_oct(double v) {
+  if (v < 0) v = 0; else if (v > 1000000.0) v = 1000000.0;
+  return 0.1 + v / 1000000.0 * 4.0;
+}
+typedef struct { int kind; float fc, q; } ScriptGroupFilter;
+static int script_group_filter_list(const ScriptCtx *sc, int group, ScriptGroupFilter *out, int max);
+/* Put a group's three-band EQ into a script voice slot, using the same biquad path as SFZ's EQ bands. */
+static void script_slot_apply_eq(ScriptCtx *sc, Slot *t) {
+  int g = t ? t->script_group : -1, b, nf;
+  ScriptGroupFilter fl[8];
+  int use_eq = g >= 0 && g < sc->ngroups && sc->group_eq_used && sc->group_eq_used[g];
+  if (!t || !t->script || g < 0 || g >= sc->ngroups) return;
+  nf = script_group_filter_list(sc, g, fl, 8);
+  if (!use_eq && nf < 2 && !t->script_eq_base) {
+    if (t->dyn.cond.xdsp == &t->script_eq) {
+      memset(&t->script_eq, 0, sizeof t->script_eq);
+      t->dyn.cond.xdsp = &t->script_eq;
+    } else t->dyn.cond.xdsp = NULL;
+    return;
+  }
+  if (!use_eq && nf < 2) {
+    t->dyn.cond.xdsp = t->script_eq_base;
+    return;
+  }
+  if (t->script_eq_base) memcpy(&t->script_eq, t->script_eq_base, sizeof t->script_eq);
+  else memset(&t->script_eq, 0, sizeof t->script_eq);
+  if (nf >= 2) {
+    t->script_eq.fil2_on = 1;
+    t->script_eq.fil2_type = (uint8_t)fl[1].kind;
+    t->script_eq.cutoff2 = (float)synth_eq_freq_hz(fl[1].fc);
+    t->script_eq.resonance2 = (float)(fl[1].q / 1000000.0 * 24.0);
+    t->script_eq.fil2_keytrack = t->script_eq.fil2_veltrack = 0;
+  }
+  if (use_eq) {
+    for (b = 0; b < 3; b++) {
+      int idx = g * 3 + b;
+      double db = synth_eq_gain_db(sc->group_eq_gain[idx]);
+      t->script_eq.eq[b].freq = (float)synth_eq_freq_hz(sc->group_eq_freq[idx]);
+      t->script_eq.eq[b].bw = (float)synth_eq_bw_oct(sc->group_eq_bw[idx]);
+      t->script_eq.eq[b].gain = (float)db;
+      t->script_eq.eq[b].vel2freq = 0;
+      t->script_eq.eq[b].vel2gain = 0;
+      t->script_eq.eq_on[b] = fabs(db) > 1e-6;
+    }
+  } else {
+    for (b = 0; b < 3; b++) t->script_eq.eq_on[b] = 0;
+  }
+  t->dyn.cond.xdsp = &t->script_eq;
+}
+static void script_update_group_eq(ScriptCtx *sc, int group) {
+  int i;
+  if (!sc || group < 0 || group >= sc->ngroups) return;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i];
+    Slot *t = &sc->s->sl[at];
+    if (!t->script || t->script_group != group) continue;
+    script_slot_apply_eq(sc, t);
+    if (t->st == V_LIVE) smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+  }
+}
+/* active group insert filter slots in slot order (up to max); returns how many */
+static int script_group_filter_list(const ScriptCtx *sc, int group, ScriptGroupFilter *out, int max) {
+  int i, n = 0;
+  if (!sc || !out || max <= 0 || group < 0 || group >= sc->ngroups) return 0;
+  if (sc->gslot_type && sc->gslot_bypass) {
+    for (i = 0; i < 8 && n < max; i++) {
+      int idx = group * 8 + i;
+      if (sc->gslot_type[idx] != KSP_EFX_FILTER || sc->gslot_bypass[idx]) continue;
+      out[n].kind = script_filter_kind(sc->gslot_sub[idx]);
+      out[n].fc = sc->gslot_fc[idx];
+      out[n].q = sc->gslot_q[idx];
+      n++;
+    }
+  }
+  if (n == 0) {
+    out[0].kind = SMP_FIL_LP; out[0].fc = sc->group_fc[group]; out[0].q = sc->group_q[group];
+    return 1;
+  }
+  for (i = 0; i < n; i++) {
+    double gv = out[i].fc * (1.0 - clamp01(sc->group_cut_mod[group]));
+    if (sc->group_xy_lpf[group] > 0) gv *= 1.0 - clamp01(sc->group_xy_lpf[group]);
+    else if (sc->group_xy_hpf[group] > 0) {
+      gv *= clamp01(sc->group_xy_hpf[group]);
+      if (out[i].kind == SMP_FIL_LP || out[i].kind == SMP_FIL_LP1) out[i].kind = SMP_FIL_HP;
+    }
+    out[i].fc = (float)gv;
+  }
+  return n;
+}
+/* the effective first filter of a group's active insert filter slots; returns kind and raw cutoff/resonance */
+static int script_group_eff_filter(const ScriptCtx *sc, int group, float *fc_out, float *q_out) {
+  ScriptGroupFilter f[8];
+  int n = script_group_filter_list(sc, group, f, 8);
+  if (fc_out) *fc_out = f[0].fc;
+  if (q_out) *q_out = f[0].q;
+  return n ? f[0].kind : SMP_FIL_LP;
+}
+static int script_slot_fc(const ScriptCtx *sc, int group) {
+  float fc, q;
+  script_group_eff_filter(sc, group, &fc, &q);
+  return ksp_fc_cents(fc);
+}
+static int script_slot_filt(const ScriptCtx *sc, int group) {
+  float fc, q;
+  return script_group_eff_filter(sc, group, &fc, &q);
+}
+static int script_slot_q(const ScriptCtx *sc, int group) {
+  float fc, q;
+  script_group_eff_filter(sc, group, &fc, &q);
+  return ksp_q_cb(q);
+}
+static void script_set_slot_filter(ScriptCtx *sc, Slot *t) {
+  int fc = 13500, q = 0, ft = SMP_FIL_LP;
+  if (t->script_group >= 0 && t->script_group < sc->ngroups) {
+    fc = script_slot_fc(sc, t->script_group); q = script_slot_q(sc, t->script_group);
+    ft = script_slot_filt(sc, t->script_group);
+  }
+  t->dyn.gen[G_FC] = (int16_t)fc;
+  t->dyn.gen[G_Q] = (int16_t)q;
+  t->dyn.cond.fil_type = (uint8_t)ft;
+}
+static void script_apply_filter(ScriptCtx *sc, int at) {
+  Slot *t = &sc->s->sl[at];
+  if (t->script_group < 0 || t->script_group >= sc->ngroups) return;
+  script_set_slot_filter(sc, t);
+  script_slot_apply_eq(sc, t);
+  if (t->st == V_LIVE) smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+}
+static void script_update_group_filter(ScriptCtx *sc, int group) {
+  int i;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i];
+    if (sc->s->sl[at].script_group == group) script_apply_filter(sc, at);
+  }
+}
+static float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+static float script_mod_gain(const ScriptCtx *sc, int group) {
+  return (1.0f - clamp01(sc->group_mod_adsr[group])) *
+         (1.0f - clamp01(sc->group_mod_venv[group])) *
+         (1.0f - clamp01(sc->group_mod_tvol[group]));
+}
+static float script_lfo_factor(const ScriptCtx *sc, int group) {
+  double phase, s;
+  if (sc->group_lfo_bypass[group] || sc->group_lfo_depth[group] <= 0 || sc->group_lfo_freq[group] <= 0)
+    return 1.0f;
+  phase = (double)sc->s->now / sc->s->rate * sc->group_lfo_freq[group];
+  phase -= floor(phase);
+  s = sin(phase * 2.0 * 3.14159265358979323846);
+  return (float)(1.0 - (double)sc->group_lfo_depth[group] * sc->group_lfo_depth[group] * (0.5 - 0.5 * s));
+}
+static double script_cc_gain(const ScriptCtx *sc, int group) {
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  double g = 1.0; int i, n;
+  if (!kf || group < 0 || group >= kf->ngroups || !kf->group_nccvol || !kf->group_ccvol) return 1.0;
+  n = kf->group_nccvol[group];
+  if (n > KSP_MAX_GROUP_CCVOL) n = KSP_MAX_GROUP_CCVOL;
+  for (i = 0; i < n; i++) {
+    const KspCcVol *m = &kf->group_ccvol[group * KSP_MAX_GROUP_CCVOL + i];
+    int cc = m->cc & 127, v;
+    double c;
+    if (!sc->s->ch[sc->chan].cc_set[cc]) continue;   /* a controller never given a value is neutral */
+    v = sc->s->ch[sc->chan].c.cc[cc];
+    c = (m->curve >= 0 && m->curve < kf->ncc_curves && kf->cc_curves)
+          ? kf->cc_curves[m->curve][v] : (double)v / 127.0;
+    g *= (double)m->depth * c;
+  }
+  return g;
+}
+static void script_update_slot_gain(ScriptCtx *sc, int at) {
+  Slot *t = &sc->s->sl[at];
+  double evgain, gain;
+  float lfo, ccf;
+  if (t->st == V_FREE || !t->script || t->script_group < 0 || t->script_group >= sc->ngroups) return;
+  evgain = t->script_ev >= 0 && t->script_ev < KSP_MAX_EV ? sc->ev[t->script_ev].vol_gain : 1.0;
+  lfo = script_lfo_factor(sc, t->script_group);
+  t->script_lfo_applied = lfo;
+  ccf = (float)script_cc_gain(sc, t->script_group);
+  t->script_cc_factor = ccf;
+  gain = (double)t->script_base_gain * sc->group_gain[t->script_group] * evgain *
+         script_mod_gain(sc, t->script_group) * lfo * ccf;
+  t->dyn.cond.gain = (float)gain;
+  if (t->st == V_LIVE) {
+    sc->s->v[at].cond_gain = gain;
+    smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+  }
+}
+static void script_update_lfo_group(ScriptCtx *sc, int group) {
+  int i;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i]; Slot *t = &sc->s->sl[at];
+    if (t->script_group != group) continue;
+    if (fabs((double)(script_lfo_factor(sc, group) - t->script_lfo_applied)) > 0.0005)
+      script_update_slot_gain(sc, at);
+  }
+}
+static int ksp_env_tc(float v, double max_sec) {
+  double base = log2(max_sec + 2.0) - 1.0, secs, tc;
+  if (v <= 0) return -12000;
+  secs = pow(2.0, 1.0 + (double)v / 1000000.0 * base) - 2.0;
+  if (secs <= 0.00003) return -12000;
+  tc = 1200.0 * log2(secs);
+  if (tc > 5000.0) tc = 5000.0;
+  if (tc < -12000.0) tc = -12000.0;
+  return (int)lround(tc);
+}
+static int ksp_sustain_cb(float v) {
+  double p = (double)v / 1000000.0;
+  double db;
+  if (p >= 1.0) return 0;
+  if (p < 0.0001) return 1440;
+  db = -200.0 * log10(p);
+  if (db < 0) db = 0;
+  if (db > 1440) db = 1440;
+  return (int)lround(db);
+}
+static void script_apply_env(ScriptCtx *sc, int group) {
+  int i;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i]; Slot *t = &sc->s->sl[at];
+    if (t->script_group != group) continue;
+    if (sc->group_att[group] >= 0) t->dyn.gen[G_ATTACK_VOLENV] = (int16_t)ksp_env_tc(sc->group_att[group], 15000.0);
+    if (sc->group_hold[group] >= 0) t->dyn.gen[G_HOLD_VOLENV] = (int16_t)ksp_env_tc(sc->group_hold[group], 15000.0);
+    if (sc->group_dec[group] >= 0) t->dyn.gen[G_DECAY_VOLENV] = (int16_t)ksp_env_tc(sc->group_dec[group], 15000.0);
+    if (sc->group_sus[group] >= 0) t->dyn.gen[G_SUSTAIN_VOLENV] = (int16_t)ksp_sustain_cb(sc->group_sus[group]);
+    if (sc->group_rel[group] >= 0) t->dyn.gen[G_RELEASE_VOLENV] = (int16_t)ksp_env_tc(sc->group_rel[group], 25000.0);
+    if (t->st == V_LIVE) smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+  }
+}
+static void script_update_group_gain(ScriptCtx *sc, int group) {
+  int i;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i];
+    if (sc->s->sl[at].script_group == group) script_update_slot_gain(sc, at);
+  }
+}
+static int script_slot_pan(const ScriptCtx *sc, const Slot *t) {
+  int g = t->script_group;
+  double pan = t->script_base_pan;
+  if (t->script_pair_side != 0 && sc->group_stereo) {
+    double w = ((double)sc->group_stereo[g] - 500000.0) / 500000.0;
+    double sep = 1.0 + w;
+    if (sep < 0) sep = 0;
+    if (sep > 2) sep = 2;
+    pan *= sep;
+  }
+  pan += (double)(sc->group_pan[g] + sc->group_cvpan[g]) * 500.0;
+  if (t->script_ev >= 0 && t->script_ev < KSP_MAX_EV) pan += sc->ev[t->script_ev].pan_sf2;
+  if (pan < -500) pan = -500; else if (pan > 500) pan = 500;
+  return (int)lround(pan);
+}
+static void script_update_event_pan(ScriptCtx *sc, int ei) {
+  int i;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i]; Slot *t = &sc->s->sl[at];
+    if (t->script_ev != ei) continue;
+    t->dyn.gen[G_PAN] = (int16_t)script_slot_pan(sc, t);
+    if (t->st == V_LIVE) smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+  }
+}
+static void script_update_group_pan(ScriptCtx *sc, int group) {
+  int i;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i]; Slot *t = &sc->s->sl[at]; int pan;
+    if (t->script_group != group) continue;
+    pan = script_slot_pan(sc, t);
+    t->dyn.gen[G_PAN] = (int16_t)pan;
+    if (t->st == V_LIVE) smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+  }
+}
+static void script_update_group_width(ScriptCtx *sc, int group) {
+  script_update_group_pan(sc, group);
+}
+static void script_update_group_pitch(ScriptCtx *sc, int group, float old_semi) {
+  float delta = sc->group_cvpitch[group] - old_semi;
+  int i;
+  if (delta == 0) return;
+  for (i = 0; i < sc->nslots; i++) {
+    int at = sc->slots[i]; Slot *t = &sc->s->sl[at];
+    if (t->script_group != group) continue;
+    t->script_transpose += delta;
+    if (t->st == V_LIVE) {
+      sc->s->v[at].transpose += delta;
+      smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c);
+    }
+  }
+}
+static float cvpitch_value(const ScriptCtx *sc, int group) {
+  float a = sc->group_cvpitch_int[group];
+  return (sc->group_cvpitch_inv[group] ? -1.0f : 1.0f) * a * 12.0f;
+}
+static int script_group_slot_par(int par) {
+  return par == KSP_EP_EFFECT_TYPE || par == KSP_EP_EFFECT_SUBTYPE || par == KSP_EP_EFFECT_BYPASS ||
+         par == KSP_EP_CUTOFF || par == KSP_EP_RESONANCE || par == KSP_EP_STEREO;
+}
+/* which effect kind a send-bus slot takes from a parameter's name (0: not a send effect parameter) */
+static int send_effect_kind(int par, int slot) {
+  if (par >= KSP_EP_RDL_TYPE && par <= KSP_EP_RDL_SATURATION) return KSP_EFX_REPLIKA;
+  if (par >= KSP_EP_DL_TIME && par <= KSP_EP_DL_FEEDBACK) return KSP_EFX_DELAY;
+  if (par >= KSP_EP_IRC_PREDELAY && par <= KSP_EP_IRC_REVERSE) return KSP_EFX_IRC;
+  if (par >= KSP_EP_RV2_TIME && par <= KSP_EP_RV2_DIFF) return KSP_EFX_REVERB2;
+  if (par == KSP_EP_RV_COLOUR || par == KSP_EP_RV_STEREO) return KSP_EFX_REVERB2;
+  if (par >= KSP_EP_CH_DEPTH && par <= KSP_EP_CH_SPEED_UNIT) return KSP_EFX_CHORUS;
+  if (par >= KSP_EP_FL_DEPTH && par <= KSP_EP_FL_COLOR) return KSP_EFX_FLANGER;
+  if (par >= KSP_EP_PH_DEPTH && par <= KSP_EP_PH_FEEDBACK) return KSP_EFX_PHASER;
+  if (par == KSP_EP_GN_GAIN) return KSP_EFX_GAINER;
+  if (par == KSP_EP_TP_GAIN || par == KSP_EP_TP_WARMTH) return KSP_EFX_TAPE_SAT;
+  if (par == KSP_EP_LIM_IN_GAIN || par == KSP_EP_LIM_RELEASE) return KSP_EFX_LIMITER;
+  if (par == KSP_EP_SEND_OUTPUT_GAIN || par == KSP_EP_SEND_DRY_LEVEL ||
+      par == KSP_EP_SEND_BYPASS || par == KSP_EP_EFFECT_BYPASS)
+    return slot == 0 ? KSP_EFX_REPLIKA : KSP_EFX_REVERB2;
+  return 0;
+}
+
+static void host_set_engine_par(void *ctx, int par, double value, int group, int slot, int bus) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i; double *stored;
+  stored = ep_slot(sc, par, group, slot, bus, 1);
+  if (stored) *stored = value;
+  /* instrument insert and main-bus effects (slots 0..7, group -1, insert/main bus) */
+  if (group < 0) {
+    if (slot >= 0 && slot < 8 && (bus == KSP_NI_INSERT_BUS || bus == KSP_NI_MAIN_BUS)) {
+      KspFx *fx = bus == KSP_NI_INSERT_BUS ? sc->kfx : sc->mfx;
+      if (fx) {
+        if (par == KSP_EP_EFFECT_TYPE) {
+          kspfx_set_type(fx, slot, (int)(value >= 0 ? value + 0.5 : value - 0.5));
+        } else if (par == KSP_EP_EFFECT_BYPASS || par == KSP_EP_SEND_BYPASS) {
+          kspfx_set_bypass(fx, slot, value != 0);
+        } else {
+          if (((par >= KSP_EP_GAIN1 && par <= KSP_EP_BW3) || par == KSP_EP_SEQ_LF_GAIN ||
+               par == KSP_EP_SEQ_HF_GAIN || par == KSP_EP_SEQ_LF_FREQ || par == KSP_EP_SEQ_HF_FREQ) &&
+              kspfx_type(fx, slot) == KSP_EFX_NONE)
+            kspfx_set_type(fx, slot, KSP_EFX_SOLID_GEQ);
+          kspfx_set_param(fx, slot, par, value);
+        }
+        return;
+      }
+    }
+    /* send-bus effects (slots 0..7, send bus or the legacy generic -1): parallel wet returns. A script may set
+       an effect type explicitly, or only its parameters/output gain (the common Kontakt send rack, inferred from
+       the parameter names: delay on slot 0, reverb on the other slots). They stay silent until the script gives
+       them output gain, so a library never gets default reverb or delay on its own. */
+    if ((bus == KSP_NI_SEND_BUS || bus < 0) && slot >= 0 && slot < 8 && sc->sfx) {
+      int want = send_effect_kind(par, slot);
+      if (par == KSP_EP_EFFECT_TYPE) {
+        int t = (int)(value >= 0 ? value + 0.5 : value - 0.5);
+        kspfx_set_type(sc->sfx, slot, t);
+        return;
+      }
+      if (!want) {
+        if (par == KSP_EP_CUTOFF) sc->global_fc = (float)value;
+        else if (par == KSP_EP_RESONANCE) sc->global_q = (float)value;
+        return;
+      }
+      if (kspfx_type(sc->sfx, slot) == KSP_EFX_NONE) kspfx_set_type(sc->sfx, slot, want);
+      if (par == KSP_EP_EFFECT_BYPASS || par == KSP_EP_SEND_BYPASS) kspfx_set_bypass(sc->sfx, slot, value != 0);
+      else kspfx_set_param(sc->sfx, slot, par, value);
+      return;
+    }
+    if (par == KSP_EP_VOLUME) {
+      float ng = value <= 0 ? 0.0f : (float)pow(value / 630000.0, 3.0);
+      if (ng > 4.0f) ng = 4.0f;
+      sc->master_gain = ng;
+      return;
+    }
+    if (par == KSP_EP_PAN || par == KSP_EP_STEREO_PAN) {
+      float np = (float)((value - 500000.0) / 500000.0);
+      if (np < -1) np = -1; if (np > 1) np = 1;
+      sc->master_pan = np;
+      return;
+    }
+    if (par == KSP_EP_TUNE) {
+      float ns = (float)((value - 500000.0) / 500000.0 * 36.0);
+      float delta = ns - sc->master_tune;
+      int k;
+      sc->master_tune = ns;
+      for (k = 0; k < sc->nslots; k++) {
+        int at = sc->slots[k]; Slot *t = &sc->s->sl[at];
+        t->script_transpose += delta;
+        if (t->st == V_LIVE) { sc->s->v[at].transpose += delta; smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c); }
+      }
+      return;
+    }
+    if (par == KSP_EP_CUTOFF) sc->global_fc = (float)value;
+    else if (par == KSP_EP_RESONANCE) sc->global_q = (float)value;
+    return;
+  }
+  if (group >= sc->ngroups) return;
+  /* three-band group EQ: gain1..3 / freq1..3 / bw1..3 are stored per group and audibly applied on each voice */
+  if (par >= KSP_EP_GAIN1 && par <= KSP_EP_BW3) {
+    int idx;
+    if (par == KSP_EP_GAIN1) { idx = group * 3 + 0; sc->group_eq_gain[idx] = (float)value; }
+    else if (par == KSP_EP_GAIN2) { idx = group * 3 + 1; sc->group_eq_gain[idx] = (float)value; }
+    else if (par == KSP_EP_GAIN3) { idx = group * 3 + 2; sc->group_eq_gain[idx] = (float)value; }
+    else if (par == KSP_EP_FREQ1) { idx = group * 3 + 0; sc->group_eq_freq[idx] = (float)value; }
+    else if (par == KSP_EP_FREQ2) { idx = group * 3 + 1; sc->group_eq_freq[idx] = (float)value; }
+    else if (par == KSP_EP_FREQ3) { idx = group * 3 + 2; sc->group_eq_freq[idx] = (float)value; }
+    else if (par == KSP_EP_BW1) { idx = group * 3 + 0; sc->group_eq_bw[idx] = (float)value; }
+    else if (par == KSP_EP_BW2) { idx = group * 3 + 1; sc->group_eq_bw[idx] = (float)value; }
+    else { idx = group * 3 + 2; sc->group_eq_bw[idx] = (float)value; }
+    if (sc->group_eq_used) sc->group_eq_used[group] = 1;
+    (void)idx;
+    script_update_group_eq(sc, group);
+    return;
+  }
+  /* group insert effects: slot 0..7 (filter slots and the stereo modeller; modulation parameters use other
+     engine parameter ids and fall through to the modulation section below) */
+  if (slot >= 0 && slot < 8 && script_group_slot_par(par)) {
+    int idx = group * 8 + slot;
+    if (par == KSP_EP_STEREO) {
+      sc->group_stereo[group] = (float)value;
+      script_update_group_width(sc, group);
+    } else if (par == KSP_EP_EFFECT_TYPE) {
+      int t = (int)(value >= 0 ? value + 0.5 : value - 0.5);
+      sc->gslot_type[idx] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t);
+      if (t == KSP_EFX_FILTER && sc->gslot_sub[idx] == 0) sc->gslot_sub[idx] = 12;
+      script_update_group_filter(sc, group);
+    } else if (par == KSP_EP_EFFECT_SUBTYPE) {
+      sc->gslot_sub[idx] = (uint8_t)(int)(value >= 0 ? value + 0.5 : value - 0.5);
+      script_update_group_filter(sc, group);
+    } else if (par == KSP_EP_EFFECT_BYPASS) {
+      sc->gslot_bypass[idx] = value != 0;
+      script_update_group_filter(sc, group);
+    } else if (par == KSP_EP_CUTOFF) {
+      sc->gslot_fc[idx] = (float)value;
+      script_update_group_filter(sc, group);
+    } else if (par == KSP_EP_RESONANCE) {
+      sc->gslot_q[idx] = (float)value;
+      script_update_group_filter(sc, group);
+    }
+    return;
+  }
+  if ((par == KSP_EP_CUTOFF || par == KSP_EP_RESONANCE) && slot < 0) {
+    if (par == KSP_EP_CUTOFF) sc->group_fc[group] = (float)value; else sc->group_q[group] = (float)value;
+    script_update_group_filter(sc, group);
+    return;
+  }
+  if (par == KSP_EP_MOD_INTENSITY) {
+    float amt = (float)(value / 1000000.0);
+    if (amt < 0) amt = 0; if (amt > 1) amt = 1;
+    if (slot == KSPMOD_GLOBAL_ADSR) sc->group_mod_adsr[group] = amt;
+    else if (slot == KSPMOD_VOL_ENV_TABLE) sc->group_mod_venv[group] = amt;
+    else if (slot == KSPMOD_TABLE_VOL) sc->group_mod_tvol[group] = amt;
+    else if (slot == KSPMOD_CV_PAN || slot == KSPMOD_TABLE_PAN) {
+      int tbl = slot == KSPMOD_TABLE_PAN;
+      sc->group_cvpan_int[group] = amt;
+      sc->group_pan_tbl[group] = (uint8_t)tbl;
+      sc->group_cvpan[group] = ((sc->group_cvpan_inv[group] != 0) ^ (tbl != 0) ? 1.0f : -1.0f) * amt * amt;
+      script_update_group_pan(sc, group);
+      return;
+    } else if (slot == KSPMOD_TABLE_CUTOFF) {
+      sc->group_cut_mod[group] = amt;
+      script_update_group_filter(sc, group);
+      return;
+    } else if (slot == KSPMOD_XY_LPF || slot == KSPMOD_XY_HPF) {
+      if (slot == KSPMOD_XY_LPF) { sc->group_xy_lpf[group] = amt; sc->group_xy_hpf[group] = 0; }
+      else { sc->group_xy_hpf[group] = amt; sc->group_xy_lpf[group] = 0; }
+      script_update_group_filter(sc, group);
+      return;
+    } else if (slot == KSPMOD_CV_PITCH) {
+      float old_pitch = sc->group_cvpitch[group];
+      sc->group_cvpitch_int[group] = amt;
+      sc->group_cvpitch[group] = cvpitch_value(sc, group);
+      script_update_group_pitch(sc, group, old_pitch);
+      return;
+    } else if (slot == KSPMOD_LFO_SINE) {
+      sc->group_lfo_depth[group] = amt;
+      script_update_lfo_group(sc, group);
+      return;
+    } else return;
+    script_update_group_gain(sc, group);
+  } else if (par == KSP_EP_MOD_BYPASS) {
+    if (slot == KSPMOD_LFO_SINE) {
+      sc->group_lfo_bypass[group] = value != 0;
+      script_update_lfo_group(sc, group);
+    }
+  } else if (par == KSP_EP_MOD_FREQUENCY) {
+    if (slot == KSPMOD_LFO_SINE) {
+      sc->group_lfo_freq[group] = value > 0 ? (float)(value / 100000.0) : 0;
+      script_update_lfo_group(sc, group);
+    }
+  } else if (par == KSP_EP_MOD_FREQ_UNIT) {
+    /* absolute frequency units are what the script always uses */
+  } else if (par == KSP_EP_MOD_INVERT) {
+    if (slot == KSPMOD_CV_PAN || slot == KSPMOD_TABLE_PAN) {
+      float a = sc->group_cvpan_int[group];
+      int tbl = slot == KSPMOD_TABLE_PAN || (slot == KSPMOD_CV_PAN && sc->group_pan_tbl[group]);
+      if (slot == KSPMOD_TABLE_PAN) sc->group_pan_tbl[group] = 1;
+      else if (slot == KSPMOD_CV_PAN) sc->group_pan_tbl[group] = 0;
+      sc->group_cvpan_inv[group] = value != 0;
+      sc->group_cvpan[group] = ((sc->group_cvpan_inv[group] != 0) ^ (tbl != 0) ? 1.0f : -1.0f) * a * a;
+      script_update_group_pan(sc, group);
+    } else if (slot == KSPMOD_CV_PITCH) {
+      float old_pitch = sc->group_cvpitch[group];
+      sc->group_cvpitch_inv[group] = value != 0;
+      sc->group_cvpitch[group] = cvpitch_value(sc, group);
+      script_update_group_pitch(sc, group, old_pitch);
+    }
+  } else if (par == KSP_EP_VOLUME) {
+    float ng = value <= 0 ? 0.0f : (float)pow(value / 630000.0, 3.0);
+    if (ng > 4.0f) ng = 4.0f;
+    sc->group_gain[group] = ng;
+    script_update_group_gain(sc, group);
+  } else if (par == KSP_EP_ATTACK || par == KSP_EP_HOLD || par == KSP_EP_DECAY ||
+             par == KSP_EP_SUSTAIN || par == KSP_EP_RELEASE) {
+    float v = value < 0 ? 0.0f : value > 1000000.0 ? 1000000.0f : (float)value;
+    if (par == KSP_EP_ATTACK) sc->group_att[group] = v;
+    else if (par == KSP_EP_HOLD) sc->group_hold[group] = v;
+    else if (par == KSP_EP_DECAY) sc->group_dec[group] = v;
+    else if (par == KSP_EP_SUSTAIN) sc->group_sus[group] = v;
+    else sc->group_rel[group] = v;
+    script_apply_env(sc, group);
+  } else if (par == KSP_EP_TUNE) {
+    /* group tuning runs -36..+36 semitones over 0..1000000, 500000 neutral */
+    float nsemi = (float)((value - 500000.0) / 500000.0 * 36.0);
+    float delta = nsemi - sc->group_tune[group];
+    sc->group_tune[group] = nsemi;
+    for (i = 0; i < sc->nslots; i++) {
+      int at = sc->slots[i]; Slot *t = &sc->s->sl[at];
+      if (t->script_group != group) continue;
+      t->script_transpose += delta;
+      if (t->st == V_LIVE) { sc->s->v[at].transpose += delta; smp_sfv_update(&sc->s->v[at], &sc->s->ch[t->chan].c); }
+    }
+  } else if (par == KSP_EP_PAN || par == KSP_EP_STEREO_PAN) {
+    sc->group_pan[group] = (float)((value - 500000.0) / 500000.0);
+    script_update_group_pan(sc, group);
+  } else if (par == KSP_EP_STEREO && slot < 0) {
+    sc->group_stereo[group] = (float)value;
+    script_update_group_width(sc, group);
+  }
+}
+static double host_get_engine_par(void *ctx, int par, int group, int slot, int bus) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; double *stored;
+  stored = ep_slot(sc, par, group, slot, bus, 0);
+  if (stored) return *stored;
+  if (group < 0) {
+    if (par == KSP_EP_VOLUME) return pow((double)sc->master_gain, 1.0 / 3.0) * 630000.0;
+    if (par == KSP_EP_TUNE) return sc->master_tune / 36.0 * 500000.0 + 500000.0;
+    if (par == KSP_EP_PAN || par == KSP_EP_STEREO_PAN) return sc->master_pan * 500000.0 + 500000.0;
+    if (par == KSP_EP_GAIN1 || par == KSP_EP_GAIN2 || par == KSP_EP_GAIN3 ||
+        par == KSP_EP_FREQ1 || par == KSP_EP_BW1 || par == KSP_EP_FREQ2 || par == KSP_EP_BW2 ||
+        par == KSP_EP_FREQ3 || par == KSP_EP_BW3) return 500000.0;
+    if (par == KSP_EP_CUTOFF) return sc->global_fc;
+    if (par == KSP_EP_RESONANCE) return sc->global_q;
+    return 0;
+  }
+  if (group >= sc->ngroups) return 0;
+  if (par == KSP_EP_VOLUME) return pow((double)sc->group_gain[group], 1.0 / 3.0) * 630000.0;
+  if (par == KSP_EP_TUNE) return sc->group_tune[group] / 36.0 * 500000.0 + 500000.0;
+  if (par == KSP_EP_PAN || par == KSP_EP_STEREO_PAN) return sc->group_pan[group] * 500000.0 + 500000.0;
+  if (sc->group_eq_gain) {
+    if (par == KSP_EP_GAIN1) return sc->group_eq_gain[group * 3 + 0];
+    if (par == KSP_EP_GAIN2) return sc->group_eq_gain[group * 3 + 1];
+    if (par == KSP_EP_GAIN3) return sc->group_eq_gain[group * 3 + 2];
+    if (par == KSP_EP_FREQ1) return sc->group_eq_freq[group * 3 + 0];
+    if (par == KSP_EP_FREQ2) return sc->group_eq_freq[group * 3 + 1];
+    if (par == KSP_EP_FREQ3) return sc->group_eq_freq[group * 3 + 2];
+    if (par == KSP_EP_BW1) return sc->group_eq_bw[group * 3 + 0];
+    if (par == KSP_EP_BW2) return sc->group_eq_bw[group * 3 + 1];
+    if (par == KSP_EP_BW3) return sc->group_eq_bw[group * 3 + 2];
+  }
+  if (par == KSP_EP_CUTOFF) return sc->group_fc[group];
+  if (par == KSP_EP_RESONANCE) return sc->group_q[group];
+  return 0;
+}
+static int host_get_sample_length(void *ctx, int zone) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  if (!kf) return 0;
+  if (zone < 0) zone = 0;
+  if (zone < kf->nzones) return (int)kf->zone_frames[zone];
+  if (kf->nzones > 0) return (int)kf->zone_frames[0];
+  return 0;
+}
+static int host_zone_slice_start(void *ctx, int zone, int state) {
+  (void)ctx; (void)zone; (void)state; return 0;
+}
+static int host_find_mod(void *ctx, int zone, const char *name) {
+  (void)ctx; (void)zone;
+  if (!name) return -1;
+  if (!_stricmp(name, "GLOBAL_ADSR")) return KSPMOD_GLOBAL_ADSR;
+  if (!_stricmp(name, "VOL_ENV_TABLE")) return KSPMOD_VOL_ENV_TABLE;
+  if (!_stricmp(name, "TABLE_VOL")) return KSPMOD_TABLE_VOL;
+  if (!_stricmp(name, "ENV_AHDSR")) return KSPMOD_ENV_AHDSR;
+  if (!_stricmp(name, "CV_PAN")) return KSPMOD_CV_PAN;
+  if (!_stricmp(name, "CV_PITCH")) return KSPMOD_CV_PITCH;
+  if (!_stricmp(name, "LFO_SINE")) return KSPMOD_LFO_SINE;
+  if (!_stricmp(name, "XY_HPF")) return KSPMOD_XY_HPF;
+  if (!_stricmp(name, "XY_LPF")) return KSPMOD_XY_LPF;
+  if (!_stricmp(name, "TABLE_PAN")) return KSPMOD_TABLE_PAN;
+  if (!_stricmp(name, "TABLE_CUTOFF")) return KSPMOD_TABLE_CUTOFF;
+  if (!_stricmp(name, "TABLE_LFO")) return KSPMOD_TABLE_LFO;
+  return -1;
+}
+static void host_set_controller(void *ctx, int dest, int value) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (dest >= 0 && dest < 128) {
+    sc->s->ch[sc->chan].c.cc[dest] = (uint8_t)value;
+    sc->s->ch[sc->chan].cc_set[dest] = 1;
+    for (i = 0; i < sc->nst; i++) ksp_state_set_cc(sc->sts[i], dest, value);
+  }
+}
+static void host_purge_group(void *ctx, int group, int mode) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (group < 0 || group >= sc->ngroups || !sc->group_purged) return;
+  sc->group_purged[group] = mode ? 0 : 1;
+  if (!mode) {
+    for (i = 0; i < MAXV; i++) {
+      Slot *t = &sc->s->sl[i];
+      if (t->st != V_FREE && t->script && t->script_ctx == sc && t->script_group == group)
+        kill_voice(sc->s, i, 0);
+    }
+  }
+}
+static int host_get_purge_state(void *ctx, int group) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  if (group < 0 || group >= sc->ngroups || !sc->group_purged) return 1;
+  return sc->group_purged[group] ? 0 : 1;
+}
+static const char *host_group_name(void *ctx, int group) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  if (!kf || group < 0 || group >= kf->ngroups || !kf->group_names) return "";
+  return kf->group_names[group] ? kf->group_names[group] : "";
+}
+static int host_get_event_ids(void *ctx, int *out, int max) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i, n = 0;
+  if (!out || max <= 0) return 0;
+  for (i = 0; i < KSP_MAX_EV && n < max; i++)
+    if (sc->ev[i].active) out[n++] = sc->ev[i].id;
+  if (n < max) out[n] = 0;
+  return n;
+}
+static int host_event_status(void *ctx, int id) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (id == sc->note_eid) return 1;
+  if (id == -1) {
+    for (i = 0; i < KSP_MAX_EV; i++) if (sc->ev[i].active) return 1;
+    return 0;
+  }
+  if (id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) return 1;
+    return 0;
+  }
+  return script_ev_find(sc, id) >= 0 ? 1 : 0;
+}
+static void host_set_event_mark(void *ctx, int id, int mask) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (id == sc->note_eid || mask == 0) return;
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) sc->ev[i].marks |= (uint32_t)mask;
+    return;
+  }
+  i = script_ev_find(sc, id);
+  if (i >= 0) sc->ev[i].marks |= (uint32_t)mask;
+}
+static void host_delete_event_mark(void *ctx, int id, int mask) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (id == -1 || id <= -2) {
+    for (i = 0; i < KSP_MAX_EV; i++)
+      if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) sc->ev[i].marks &= ~(uint32_t)mask;
+    return;
+  }
+  i = script_ev_find(sc, id);
+  if (i >= 0) sc->ev[i].marks &= ~(uint32_t)mask;
+}
+static int host_get_event_mark(void *ctx, int id, int mask) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i = script_ev_find(sc, id);
+  if (i < 0) return 0;
+  return (sc->ev[i].marks & (uint32_t)mask) ? 1 : 0;
+}
+static void host_set_key_pressed(void *ctx, int key, int down) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
+  if (key >= 0 && key < 128) for (i = 0; i < sc->nst; i++) ksp_state_key_down(sc->sts[i], key, down);
+}
+static int host_get_cc(void *ctx, int cc) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  return cc >= 0 && cc < 128 ? sc->s->ch[sc->chan].c.cc[cc] : 0;
+}
+static double host_now_us(void *ctx) { return script_now_us((ScriptCtx *)ctx); }
+static int host_num_groups(void *ctx) { return ((ScriptCtx *)ctx)->ngroups; }
+static int host_played_voices(void *ctx) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; SmpSynth *s = sc->s; int i, n = 0;
+  for (i = 0; i < MAXV; i++) if (s->sl[i].st == V_LIVE && !s->v[i].killing) n++;
+  return n;
+}
+static int host_transport_running(void *ctx) { (void)ctx; return 0; }
+static long host_song_position(void *ctx) { (void)ctx; return 0; }
+static int host_load_array(void *ctx, const char *path, int is_str, void *var, int sz) {
+  (void)ctx; (void)path; (void)is_str; (void)var; (void)sz; return 1;
+}
+static PgsKey *pgs_find(ScriptCtx *sc, const char *name, int create, int size, int is_str) {
+  int i;
+  PgsKey *k = NULL;
+  if (!name) return NULL;
+  for (i = 0; i < sc->npgs; i++) if (!_stricmp(sc->pgs[i].name, name)) return &sc->pgs[i];
+  if (!create) return NULL;
+  if (sc->npgs >= sc->cappgs) {
+    int nc = sc->cappgs ? sc->cappgs * 2 : 16;
+    PgsKey *na = realloc(sc->pgs, (size_t)nc * sizeof *na);
+    if (!na) return NULL;
+    sc->pgs = na; sc->cappgs = nc;
+  }
+  if (size < 1) size = 1;
+  if (size > 65536) size = 65536;
+  k = &sc->pgs[sc->npgs];
+  memset(k, 0, sizeof *k);
+  k->name = _strdup(name);
+  if (!k->name) return NULL;
+  k->size = is_str ? 1 : size;
+  k->is_str = is_str;
+  if (is_str) { k->sval = _strdup(""); if (!k->sval) { free(k->name); return NULL; } }
+  else { k->vals = calloc((size_t)k->size, sizeof *k->vals); if (!k->vals) { free(k->name); return NULL; } }
+  sc->npgs++;
+  return k;
+}
+static int host_pgs_create(void *ctx, const char *name, int size, int is_str) {
+  pgs_find((ScriptCtx *)ctx, name, 1, size, is_str);
+  return 0;
+}
+static int host_pgs_get(void *ctx, const char *name, int index) {
+  PgsKey *k = pgs_find((ScriptCtx *)ctx, name, 0, 1, 0);
+  if (!k || k->is_str || !k->vals || index < 0 || index >= k->size) return 0;
+  return k->vals[index];
+}
+static void host_pgs_set(void *ctx, const char *name, int index, double value) {
+  PgsKey *k = pgs_find((ScriptCtx *)ctx, name, 1, index + 1, 0);
+  if (!k || k->is_str || !k->vals || index < 0 || index >= k->size) return;
+  k->vals[index] = (int)floor(value + (value >= 0 ? 0.5 : -0.5));
+}
+static int host_pgs_exists(void *ctx, const char *name) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  return pgs_find(sc, name, 0, 0, 0) != NULL;
+}
+static const char *host_pgs_get_str(void *ctx, const char *name) {
+  PgsKey *k = pgs_find((ScriptCtx *)ctx, name, 0, 1, 1);
+  return k && k->is_str && k->sval ? k->sval : "";
+}
+static void host_pgs_set_str(void *ctx, const char *name, const char *value) {
+  PgsKey *k = pgs_find((ScriptCtx *)ctx, name, 1, 1, 1);
+  char *cp;
+  if (!k || !k->is_str) return;
+  cp = _strdup(value ? value : "");
+  if (!cp) return;
+  free(k->sval); k->sval = cp;
+}
+static int host_find_group(void *ctx, const char *name) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  int i;
+  if (!kf || !name) return -1;
+  for (i = 0; i < kf->ngroups; i++)
+    if (kf->group_names && kf->group_names[i] && !_stricmp(kf->group_names[i], name)) return i;
+  return -1;
+}
+static const char *host_persist_get(void *ctx, const char *name) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  int i;
+  if (!kf || !name || sc->preset < 0 || sc->preset >= kf->npresets) return NULL;
+  {
+    const KspUiOverSnap *ov = sc->s->cfg.uiover;
+    if (ov && (name[0] == '$' || name[0] == '~')) {
+      for (i = 0; i < ov->n; i++)
+        if (ov->e[i].slot == sc->cur_slot && !strcmp(ov->e[i].name, name)) {
+          snprintf(sc->persist_buf, sizeof sc->persist_buf, "%s %.9g", name, ov->e[i].value);
+          return sc->persist_buf;
+        }
+    }
+  }
+  {
+    KspPresetData *pd = &kf->presets[sc->preset];
+    size_t nl = strlen(name);
+    for (i = 0; i < pd->nrec; i++) {
+      const char *r = pd->recs[i];
+      int rs = pd->rec_slot ? pd->rec_slot[i] : 0;
+      if (!r || (rs >= 0 && rs != sc->cur_slot)) continue;
+      if (!strncmp(r, name, nl) && (r[nl] == ' ' || r[nl] == '\t' || r[nl] == '\n' || r[nl] == '\r' || r[nl] == 0))
+        return r;
+    }
+  }
+  return NULL;
+}
+
+static void script_host_init(ScriptCtx *sc) {
+  KspHost *h = &sc->host;
+  memset(h, 0, sizeof *h);
+  h->ctx = sc; h->rate = sc->s->rate;
+  h->now_us = host_now_us; h->num_groups = host_num_groups; h->played_voices = host_played_voices;
+  h->play_note = host_play_note; h->ignore_event = host_ignore_event; h->note_off = host_note_off;
+  h->change_tune = host_change_tune; h->change_note = host_change_note; h->change_vol = host_change_vol;
+  h->change_pan = host_change_pan; h->fade_in = host_fade_in; h->fade_out = host_fade_out;
+  h->allow_group = host_allow_group; h->disallow_group = host_disallow_group;
+  h->set_event_par = host_set_event_par; h->get_event_par = host_get_event_par;
+  h->set_engine_par = host_set_engine_par; h->get_engine_par = host_get_engine_par;
+  h->get_sample_length = host_get_sample_length; h->zone_slice_start = host_zone_slice_start;
+  h->find_mod = host_find_mod; h->set_controller = host_set_controller; h->purge_group = host_purge_group;
+  h->set_key_pressed = host_set_key_pressed; h->get_cc = host_get_cc;
+  h->transport_running = host_transport_running; h->song_position = host_song_position;
+  h->load_array = host_load_array;
+  h->find_group = host_find_group; h->pgs_create = host_pgs_create;
+  h->pgs_get = host_pgs_get; h->pgs_set = host_pgs_set;
+  h->pgs_get_str = host_pgs_get_str; h->pgs_set_str = host_pgs_set_str;
+  h->persist_get = host_persist_get;
+  h->change_velo = host_change_velo; h->get_event_ids = host_get_event_ids;
+  h->event_status = host_event_status; h->get_event_par_arr = host_get_event_par_arr;
+  h->set_event_mark = host_set_event_mark; h->delete_event_mark = host_delete_event_mark;
+  h->get_event_mark = host_get_event_mark; h->get_purge_state = host_get_purge_state;
+  h->group_name = host_group_name; h->pgs_exists = host_pgs_exists;
+}
+static void script_ctx_dispose(ScriptCtx *sc) {
+  int i;
+  if (!sc) return;
+  for (i = 0; i < sc->nst; i++) if (sc->sts[i]) ksp_state_free(sc->sts[i]);
+  for (i = 0; i < sc->npgs; i++) { free(sc->pgs[i].name); free(sc->pgs[i].vals); free(sc->pgs[i].sval); }
+  free(sc->pgs);
+  free(sc->group_gain); free(sc->group_tune); free(sc->group_pan); free(sc->group_fc); free(sc->group_q);
+  free(sc->group_mod_adsr); free(sc->group_mod_venv); free(sc->group_mod_tvol);
+  free(sc->group_cvpan_int); free(sc->group_cvpan); free(sc->group_cvpan_inv); free(sc->group_pan_tbl);
+  free(sc->group_cvpitch_int); free(sc->group_cvpitch); free(sc->group_cvpitch_inv); free(sc->group_cut_mod);
+  free(sc->group_xy_lpf); free(sc->group_xy_hpf);
+  free(sc->group_att); free(sc->group_hold); free(sc->group_dec); free(sc->group_sus); free(sc->group_rel);
+  free(sc->group_lfo_freq); free(sc->group_lfo_depth); free(sc->group_lfo_bypass);
+  free(sc->gslot_type); free(sc->gslot_sub); free(sc->gslot_bypass); free(sc->gslot_fc); free(sc->gslot_q);
+  free(sc->group_eq_gain); free(sc->group_eq_freq); free(sc->group_eq_bw); free(sc->group_eq_used);
+  free(sc->group_stereo); if (sc->kfx) kspfx_free(sc->kfx); if (sc->mfx) kspfx_free(sc->mfx); if (sc->sfx) kspfx_free(sc->sfx);
+  free(sc->bus_l); free(sc->bus_r); free(sc->send_l); free(sc->send_r);
+  free(sc->group_allow); free(sc->group_purged); free(sc->masks); free(sc->ep);
+  free(sc);
+}
+static void script_channel_configure(SmpSynth *s, int c) {
+  Chan *h = &s->ch[c]; KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+  ScriptCtx *sc; int mb, i, j;
+  if (!kf || h->preset < 0 || !ksp_font_is_scripted(kf, h->preset)) return;
+  if (h->scr) script_channel_free(s, c);
+  sc = calloc(1, sizeof *sc);
+  if (!sc) return;
+  sc->s = s; sc->chan = c; sc->preset = h->preset; sc->ngroups = kf->ngroups;
+  mb = (sc->ngroups + 7) / 8; if (mb < 1) mb = 1;
+  sc->mask_bytes = mb;
+  sc->group_gain = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_gain);
+  sc->group_tune = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_tune);
+  sc->group_pan = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_pan);
+  sc->group_fc = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_fc);
+  sc->group_q = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_q);
+  sc->group_mod_adsr = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_mod_adsr);
+  sc->group_mod_venv = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_mod_venv);
+  sc->group_mod_tvol = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_mod_tvol);
+  sc->group_cvpan_int = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cvpan_int);
+  sc->group_cvpan = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cvpan);
+  sc->group_cvpan_inv = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cvpan_inv);
+  sc->group_pan_tbl = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_pan_tbl);
+  sc->group_cvpitch_int = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cvpitch_int);
+  sc->group_cvpitch = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cvpitch);
+  sc->group_cvpitch_inv = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cvpitch_inv);
+  sc->group_cut_mod = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_cut_mod);
+  sc->group_xy_lpf = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_xy_lpf);
+  sc->group_xy_hpf = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_xy_hpf);
+  sc->group_att = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_att);
+  sc->group_hold = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_hold);
+  sc->group_dec = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_dec);
+  sc->group_sus = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_sus);
+  sc->group_rel = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_rel);
+  sc->group_lfo_freq = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_lfo_freq);
+  sc->group_lfo_depth = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_lfo_depth);
+  sc->group_lfo_bypass = malloc((size_t)(sc->ngroups ? sc->ngroups : 1));
+  sc->gslot_type = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
+  sc->gslot_sub = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
+  sc->gslot_bypass = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
+  sc->gslot_fc = malloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8) * sizeof *sc->gslot_fc);
+  sc->gslot_q = malloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8) * sizeof *sc->gslot_q);
+  sc->group_stereo = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_stereo);
+  sc->group_eq_gain = malloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 3) * sizeof *sc->group_eq_gain);
+  sc->group_eq_freq = malloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 3) * sizeof *sc->group_eq_freq);
+  sc->group_eq_bw = malloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 3) * sizeof *sc->group_eq_bw);
+  sc->group_eq_used = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
+  sc->group_allow = malloc((size_t)(sc->ngroups ? sc->ngroups : 1));
+  sc->group_purged = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
+  sc->masks = malloc((size_t)KSP_MAX_EV * (size_t)mb);
+  sc->kfx = kspfx_new(s->rate, s->max_block);
+  sc->mfx = kspfx_new(s->rate, s->max_block);
+  sc->sfx = kspfx_new(s->rate, s->max_block);
+  sc->bus_l = calloc((size_t)(s->max_block > 0 ? s->max_block : 1), sizeof(float));
+  sc->bus_r = calloc((size_t)(s->max_block > 0 ? s->max_block : 1), sizeof(float));
+  sc->send_l = calloc((size_t)(s->max_block > 0 ? s->max_block : 1), sizeof(float));
+  sc->send_r = calloc((size_t)(s->max_block > 0 ? s->max_block : 1), sizeof(float));
+  if (sc->sfx) {
+    /* Send slots are silent until a script sets their output gain: no default reverb or delay. */
+    for (i = 0; i < 8; i++) {
+      kspfx_set_param(sc->sfx, i, KSP_EP_SEND_DRY_LEVEL, 0);
+      kspfx_set_param(sc->sfx, i, KSP_EP_SEND_OUTPUT_GAIN, 0);
+    }
+  }
+  if (!sc->group_gain || !sc->group_tune || !sc->group_pan || !sc->group_fc || !sc->group_q ||
+      !sc->group_mod_adsr || !sc->group_mod_venv || !sc->group_mod_tvol ||
+      !sc->group_cvpan_int || !sc->group_cvpan || !sc->group_cvpan_inv || !sc->group_pan_tbl ||
+      !sc->group_cvpitch_int || !sc->group_cvpitch || !sc->group_cvpitch_inv || !sc->group_cut_mod ||
+      !sc->group_xy_lpf || !sc->group_xy_hpf ||
+      !sc->group_att || !sc->group_hold || !sc->group_dec || !sc->group_sus || !sc->group_rel ||
+      !sc->group_lfo_freq || !sc->group_lfo_depth || !sc->group_lfo_bypass ||
+      !sc->gslot_type || !sc->gslot_sub || !sc->gslot_bypass || !sc->gslot_fc || !sc->gslot_q ||
+      !sc->group_stereo || !sc->group_eq_gain || !sc->group_eq_freq || !sc->group_eq_bw || !sc->group_eq_used ||
+      !sc->kfx || !sc->mfx || !sc->sfx || !sc->bus_l || !sc->bus_r || !sc->send_l || !sc->send_r ||
+      !sc->group_allow || !sc->group_purged || !sc->masks) {
+    script_ctx_dispose(sc);
+    return;
+  }
+  for (i = 0; i < sc->ngroups; i++) {
+    int j;
+    sc->group_gain[i] = 1; sc->group_tune[i] = 0; sc->group_pan[i] = 0;
+    sc->group_fc[i] = 1000000.0f; sc->group_q[i] = 0; sc->group_allow[i] = 1;
+    sc->group_stereo[i] = 500000.0f;
+    for (j = 0; j < 3; j++) {
+      sc->group_eq_gain[i * 3 + j] = 500000.0f;
+      sc->group_eq_freq[i * 3 + j] = 500000.0f;
+      sc->group_eq_bw[i * 3 + j] = 500000.0f;
+    }
+    sc->group_att[i] = sc->group_hold[i] = sc->group_dec[i] = sc->group_sus[i] = sc->group_rel[i] = -1;
+    sc->group_lfo_freq[i] = 4.59826f; sc->group_lfo_depth[i] = 0; sc->group_lfo_bypass[i] = 1;
+    for (j = 0; j < 8; j++) {
+      sc->gslot_fc[i * 8 + j] = 1000000.0f; sc->gslot_q[i * 8 + j] = 0;
+    }
+  }
+  /* Instrument insert slots start empty (KSP_EFX_NONE), as in Kontakt. A script that wants an effect puts its
+     type in the slot with ENGINE_PAR_EFFECT_TYPE; merely mentioning effect parameters, or touching parameters
+     of a send slot, must not switch a default delay or reverb onto every note. */
+  sc->global_fc = 1000000.0f; sc->global_q = 0;
+  sc->master_gain = 1.0f; sc->master_pan = 0; sc->master_tune = 0;
+  for (i = 0; i < KSP_MAX_EV; i++) { sc->ev[i].mask = sc->masks + (size_t)i * mb; sc->ev[i].voice_count = 0; }
+  sc->next_id = 1; sc->nslots = 0;
+  h->scr = sc;
+  script_host_init(sc);
+  for (i = 0; i < kf->nprogs && i < KSP_MAX_SCRIPT_SLOTS; i++) {
+    KspState *st;
+    sc->cur_slot = i;
+    st = ksp_state_new(kf->progs[i], &sc->host);
+    if (!st) { h->scr = NULL; script_ctx_dispose(sc); return; }
+    sc->sts[sc->nst++] = st;
+    for (j = 0; j < 128; j++) ksp_state_set_cc(st, j, h->c.cc[j]);
+    ksp_font_apply_preset(kf, h->preset, i, st);
+    ksp_state_tick(st, script_now_us(sc));
+    ksp_state_run_persist(st);
+  }
+  for (j = 0; j < sc->nst; j++) { sc->cur_slot = j; ksp_state_pgs_changed(sc->sts[j]); }
+  for (j = 0; j < sc->nst; j++) { sc->cur_slot = j; ksp_state_tick(sc->sts[j], script_now_us(sc) + 1.0); }
+  ksp_ui_apply_cfg_overrides(s, sc);
+  s->kui_dirty = 1;
+  script_finalize_events(s, c);
+}
+static void script_channel_free(SmpSynth *s, int c) {
+  Chan *h = &s->ch[c]; ScriptCtx *sc = h->scr; int i;
+  if (!sc) return;
+  for (i = 0; i < MAXV; i++) {
+    Slot *t = &s->sl[i];
+    if (t->st != V_FREE && t->script && t->script_ctx == sc) kill_voice(s, i, 0);
+  }
+  h->scr = NULL;
+  script_ctx_dispose(sc);
+  s->kui_dirty = 1;
+}
+static void script_channel_flush(SmpSynth *s, int c) {
+  ScriptCtx *sc = s->ch[c].scr; int i, j;
+  if (!sc) return;
+  for (i = 0; i < KSP_MAX_EV; i++) {
+    sc->ev[i].active = 0; sc->ev[i].started = 0; sc->ev[i].stopped = 0; sc->ev[i].voice_count = 0;
+  }
+  sc->nslots = 0;
+  memset(sc->auto_ev, 0, sizeof sc->auto_ev);
+  if (sc->kfx) kspfx_clear(sc->kfx);
+  if (sc->mfx) kspfx_clear(sc->mfx);
+  if (sc->sfx) kspfx_clear(sc->sfx);
+  for (j = 0; j < sc->nst; j++)
+    for (i = 0; i < 128; i++) ksp_state_key_down(sc->sts[j], i, 0);
+}
+static void script_note(SmpSynth *s, int c, int on, int key, int vel) {
+  ScriptCtx *sc = s->ch[c].scr; int eid, prev_eid, prev_ign, i;
+  int prev_key = sc ? sc->note_key : 0, prev_vel = sc ? sc->note_vel : 0;
+  double prev_vol = sc ? sc->note_vol_gain : 1, prev_tune = sc ? sc->note_tune_semi : 0;
+  double prev_pan = sc ? sc->note_pan_sf2 : 0;
+  if (!sc || !sc->nst) return;
+  if (key < 0 || key > 127) return;
+  eid = (int)(++s->ext_event + 1000000);
+  prev_eid = sc->note_eid; prev_ign = sc->note_ignored;
+  sc->note_eid = eid; sc->note_ignored = 0;
+  sc->note_key = key; sc->note_vel = vel;
+  sc->note_vol_gain = 1; sc->note_tune_semi = 0; sc->note_pan_sf2 = 0;
+  for (i = 0; i < sc->nst; i++) {
+    ksp_state_tick(sc->sts[i], script_now_us(sc));
+    ksp_state_note(sc->sts[i], on, key, vel, eid);
+  }
+  if (on) {
+    if (!sc->note_ignored) {
+      int aid = host_play_note(sc, sc->note_key, sc->note_vel, 0, -1);
+      if (aid) {
+        int ei = script_ev_find(sc, aid);
+        sc->auto_ev[key] = aid;
+        if (ei >= 0) {
+          sc->ev[ei].tune_semi = sc->note_tune_semi;
+          sc->ev[ei].vol_gain = sc->note_vol_gain;
+          sc->ev[ei].pan_sf2 = sc->note_pan_sf2;
+        }
+      }
+    }
+  } else if (!sc->note_ignored) {
+    int aid = sc->auto_ev[key];
+    if (aid) { sc->auto_ev[key] = 0; host_note_off(sc, aid); }
+  }
+  script_finalize_events(s, c);
+  sc->note_eid = prev_eid; sc->note_ignored = prev_ign;
+  sc->note_key = prev_key; sc->note_vel = prev_vel;
+  sc->note_vol_gain = prev_vol; sc->note_tune_semi = prev_tune; sc->note_pan_sf2 = prev_pan;
+}
+static void script_control(SmpSynth *s, int c, int cc, int val) {
+  ScriptCtx *sc = s->ch[c].scr; int i;
+  if (!sc || !sc->nst) return;
+  for (i = 0; i < sc->nst; i++) {
+    ksp_state_tick(sc->sts[i], script_now_us(sc));
+    ksp_state_controller(sc->sts[i], cc, val);
+  }
+  script_finalize_events(s, c);
+}
+static void script_poly_at(SmpSynth *s, int c, int note, int val) {
+  ScriptCtx *sc = s->ch[c].scr; int i;
+  if (!sc || !sc->nst) return;
+  for (i = 0; i < sc->nst; i++) {
+    ksp_state_tick(sc->sts[i], script_now_us(sc));
+    ksp_state_poly_at(sc->sts[i], note, val);
+  }
+  script_finalize_events(s, c);
+}
+static void script_rpn(SmpSynth *s, int c, int is_nrpn, int addr, int val) {
+  ScriptCtx *sc = s->ch[c].scr; int i;
+  if (!sc || !sc->nst) return;
+  for (i = 0; i < sc->nst; i++) {
+    ksp_state_tick(sc->sts[i], script_now_us(sc));
+    ksp_state_rpn(sc->sts[i], is_nrpn, addr, val);
+  }
+  script_finalize_events(s, c);
+}
+static void script_block_tick(SmpSynth *s) {
+  int c, i, j;
+  s->now = s->clock;
+  for (c = 0; c < NCH; c++) {
+    ScriptCtx *sc = s->ch[c].scr;
+    if (!sc || !sc->nst) continue;
+    for (j = 0; j < sc->nst; j++) ksp_state_tick(sc->sts[j], script_now_us(sc));
+    for (i = 0; i < sc->nslots; i++) {
+      int at = sc->slots[i]; Slot *t = &s->sl[at];
+      if (t->script_group < 0 || t->script_group >= sc->ngroups) continue;
+      if (fabs((double)(script_lfo_factor(sc, t->script_group) - t->script_lfo_applied)) > 0.0005 ||
+          fabs(script_cc_gain(sc, t->script_group) - t->script_cc_factor) > 0.0005)
+        script_update_slot_gain(sc, at);
+    }
+    script_finalize_events(s, c);
+  }
 }
 
 /* SFZ's polyphony and note_polyphony, before region r starts on channel c: while the channel already has that
@@ -614,12 +2356,12 @@ static void poly_limit(SmpSynth *s, int c, int key, const SmpSfRegion *r) {
   }
 }
 
-/* held: a release trigger's seconds held (it starts with its key up), else negative */
-static void start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion *r, double held) {
+/* held: a release trigger's seconds held (it starts with its key up), else negative. Returns the slot, or -1 */
+static int start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion *r, double held) {
   int i; Slot *t;
   if (r->cond.polyphony || r->cond.note_polyphony) poly_limit(s, c, key, r);
   i = free_slot(s);
-  if (i < 0) return;
+  if (i < 0) return -1;
   t = &s->sl[i];
   memset(t, 0, sizeof *t);
   t->chan = c; t->key = key; t->vel = vel; t->keydown = held < 0; t->reg = r; t->excl = r->gen[G_EXCL];
@@ -637,16 +2379,58 @@ static void start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion
   t->st = V_PENDING;
   t->since = GetTickCount64();
   s->ch[c].c.keypan = smp_key_pan_on() && !s->ch[c].drum;
-  if (try_start(s, i)) return;
+  if (try_start(s, i)) return i;
   /* not loaded yet (the font is still loading): the loader fetches or decodes this sample next, ahead of the rest,
      so a note played while a big instrument loads sounds a moment late instead of not at all */
   smp_sf_hint(s->cur, r->sample);
   if (s->offline || s->render_offline) {   /* an offline render waits, so the note starts on its frame: its sample
                                               first, for as long as the loader keeps making progress */
     smp_sf_wait_loaded(s->cur, r->sample);
-    if (try_start(s, i)) return;
+    if (try_start(s, i)) return i;
   }
   /* pending: it starts on the first block its sample is there (late, from the beginning) */
+  return i;
+}
+
+/* stop the ambient voices on channel c (a preset change or a mode change) */
+static void stop_ambient(SmpSynth *s, int c) {
+  int i;
+  for (i = 0; i < MAXV; i++)
+    if (s->sl[i].st != V_FREE && s->sl[i].chan == c && s->sl[i].ambient) kill_voice(s, i, KILL_MS);
+}
+
+/* start the ambient (trigger=ambient) regions of channel c's preset: the room noise bed plays key 120, velocity 2
+   like the script's play_note(120, 2, 0, 0), and loops without a note keeping it alive */
+static void start_ambient(SmpSynth *s, int c, int preset) {
+  const SmpSfRegion *regs = NULL; int n, i;
+  if (!s->cur || preset < 0) return;
+  n = smp_sf_regions(s->cur, preset, &regs);
+  for (i = 0; i < n; i++) {
+    const SmpSfRegion *r = &regs[i]; int at;
+    if (r->cond.trigger != SMP_TRIG_AMBIENT) continue;
+    s->last_reg = NULL; s->last_slot = -1;
+    at = start_region(s, c, 120, 2, r, -1);
+    if (at >= 0) { s->sl[at].ambient = 1; s->sl[at].keydown = 0; }
+  }
+}
+
+/* one ambient bed per distinct preset in use: started on the lowest channel playing it, stopped when that preset
+   changes or no channel plays it any more. A flush starts them again on the next block. */
+static void reconcile_ambient(SmpSynth *s) {
+  int c, j;
+  for (c = 0; c < NCH; c++) {
+    Chan *h = &s->ch[c]; int owner = h->preset >= 0;
+    if (owner) for (j = 0; j < c; j++) if (s->ch[j].preset == h->preset) { owner = 0; break; }
+    if (!owner) {
+      if (h->amb_started >= 0) { stop_ambient(s, c); h->amb_started = -1; }
+      continue;
+    }
+    if (h->amb_started != h->preset) {
+      stop_ambient(s, c);
+      h->amb_started = h->preset;
+      start_ambient(s, c, h->preset);
+    }
+  }
 }
 
 static int sustained(const Chan *h) { return h->c.cc[64] >= 64; }
@@ -686,11 +2470,31 @@ static int cond_ok(SmpSynth *s, int c, const SmpSfRegion *r, int key, int vel, i
   for (i = 0; i < d->locc_n && i < 4; i++)
     if (h->c.cc[d->locc[i].cc & 127] < d->locc[i].lo || h->c.cc[d->locc[i].cc & 127] > d->locc[i].hi) return 0;
   if (d->seq_len && r->rr_set >= 0) {
-    Seq *q = s->sq; uint32_t *cnt;
+    Seq *q = s->sq; uint32_t *cnt; int rnd = 0;
     if (!q || r->rr_set >= q->n) return d->seq_pos == 1;   /* never (the counters fit the font): the first step */
-    cnt = &q->seq[(size_t)c * q->n + r->rr_set];
-    if (q->stamp[r->rr_set] != s->serial) { q->stamp[r->rr_set] = s->serial; (*cnt)++; }
-    if ((int)((*cnt - 1) % d->seq_len) + 1 != d->seq_pos) return 0;
+    if (s->cur && s->cur->rr_random) {
+      int idx = (int)(r - s->cur->regions);
+      if (idx >= 0 && idx < s->cur->nregions) rnd = s->cur->rr_random[idx];
+    }
+    if (rnd) {
+      /* seq_mode=random: one draw per set per event, never the same position twice in a row (the script's
+         random(0, count), with its repeat changed to the neighbour) */
+      uint32_t *pick = &q->seq[(size_t)c * q->n + r->rr_set];
+      uint32_t *last = &q->last[(size_t)c * q->n + r->rr_set];
+      if (q->stamp[r->rr_set] != s->serial) {
+        uint32_t j = 1 + (uint32_t)(draw(s) * (double)d->seq_len);
+        if (j > d->seq_len) j = d->seq_len;
+        if (*last && j == *last) j = j <= 1 ? 2 : j - 1;
+        if (j > d->seq_len) j = 1;
+        *last = j; *pick = j;
+        q->stamp[r->rr_set] = s->serial;
+      }
+      if ((int)*pick != d->seq_pos) return 0;
+    } else {
+      cnt = &q->seq[(size_t)c * q->n + r->rr_set];
+      if (q->stamp[r->rr_set] != s->serial) { q->stamp[r->rr_set] = s->serial; (*cnt)++; }
+      if ((int)((*cnt - 1) % d->seq_len) + 1 != d->seq_pos) return 0;
+    }
   }
   return 1;
 }
@@ -751,9 +2555,15 @@ static void release_triggers(SmpSynth *s, int c, int key) {
 
 static void note_off(SmpSynth *s, int c, int key) {
   Chan *h = &s->ch[c]; int i;
+  if (h->scr) {
+    int v = h->on_vel[key] ? h->on_vel[key] : 1;
+    h->held[key] = 0;
+    script_note(s, c, 0, key, v);
+    return;
+  }
   for (i = 0; i < MAXV; i++) {
     Slot *t = &s->sl[i];
-    if (t->st == V_FREE || t->chan != c || t->key != key || !t->keydown) continue;
+    if (t->st == V_FREE || t->chan != c || t->key != key || !t->keydown || t->ambient) continue;
     t->keydown = 0;
     if (sustained(h) || (t->sost && sostenuto(h))) continue;   /* the pedals hold it */
     release_voice(s, i);
@@ -768,6 +2578,13 @@ static void note_off(SmpSynth *s, int c, int key) {
 static void note_on(SmpSynth *s, int c, int key, int vel) {
   Chan *h = &s->ch[c]; const uint8_t *mask; const SmpSfRegion *regs; const uint32_t *idx; int i, n, flags, others = 0;
   if (!listens(s, c) || !s->cur || h->preset < 0) return;
+  if (h->scr) {
+    h->held[key] = 1; h->ksost[key] = 0; h->rel_wait[key] = 0;
+    h->on_vel[key] = (uint8_t)vel; h->on_at[key] = s->now; h->rnd[key] = draw(s);
+    script_note(s, c, 1, key, vel);
+    h->prev_key = key;
+    return;
+  }
   mask = sf_preset_swmask(s->cur, h->preset);
   for (i = 0; i < 128; i++) if (i != key && h->held[i] && !bit(mask, i)) others++;
   h->held[key] = 1; h->ksost[key] = 0;
@@ -782,7 +2599,7 @@ static void note_on(SmpSynth *s, int c, int key, int vel) {
      play on */
   for (i = 0; i < MAXV; i++) {
     Slot *t = &s->sl[i];
-    if (t->st == V_FREE || t->chan != c || t->key != key || t->rt) continue;
+    if (t->st == V_FREE || t->chan != c || t->key != key || t->rt || t->ambient || t->script) continue;
     t->keydown = 0; t->sost = 0;
     release_voice(s, i);
   }
@@ -797,7 +2614,7 @@ static void let_go(SmpSynth *s, int c) {
   Chan *h = &s->ch[c]; int i;
   for (i = 0; i < MAXV; i++) {
     Slot *t = &s->sl[i];
-    if (t->st == V_FREE || t->chan != c || t->keydown || t->rt) continue;
+    if (t->st == V_FREE || t->chan != c || t->keydown || t->rt || t->ambient || t->script) continue;
     if (t->sost && !sostenuto(h)) t->sost = 0;
     if (sustained(h) || t->sost) continue;
     release_voice(s, i);
@@ -834,9 +2651,16 @@ static void tuning(Chan *h) {
   h->c.fine_cents = (int)floor((h->fine14 - 8192) * 100.0 / 8192.0 + 0.5);
 }
 
-/* data entry: CC6 (msb 1) or CC38 (msb 0) for the selected RPN; NRPNs are ignored */
+/* data entry: CC6 (msb 1) or CC38 (msb 0) for the selected RPN; NRPN values are tracked for scripts */
 static void data_entry(Chan *h, int msb, int v) {
-  if (h->nrpn || h->rpn_msb != 0) return;
+  if (h->nrpn) {
+    if (msb) h->nrpn_val = (h->nrpn_val & 127) | (v << 7);
+    else h->nrpn_val = (h->nrpn_val & ~127) | v;
+    return;
+  }
+  if (msb) h->rpn_val = (h->rpn_val & 127) | (v << 7);
+  else h->rpn_val = (h->rpn_val & ~127) | v;
+  if (h->rpn_msb != 0) return;
   switch (h->rpn_lsb) {
     case 0: if (msb) h->range_semis = v; else h->range_cents = v; break;               /* bend range */
     case 1: h->fine14 = msb ? (v << 7 | (h->fine14 & 127)) : ((h->fine14 & ~127) | v); break;   /* fine */
@@ -857,13 +2681,19 @@ static void control(SmpSynth *s, int c, int n, int v) {
     return;
   }
   h->c.cc[n] = (uint8_t)v;
+  h->cc_set[n] = 1;
+  if (s->cur && s->cur->cc_route[n]) {
+    h->c.cc[s->cur->cc_route[n] - 1] = (uint8_t)v;   /* samplosis_cc_route */
+    h->cc_set[s->cur->cc_route[n] - 1] = 1;
+  }
   if (s->nks && knob_cc(s, h->preset, n, v)) { s->kseen = s->kgen; knob_apply(s); }   /* a knob's CC: at once */
   switch (n) {
     case 0: h->msb = v; break;
     case 32: h->lsb = v; break;
     case 6: data_entry(h, 1, v); break;
     case 38: data_entry(h, 0, v); break;
-    case 98: case 99: h->nrpn = 1; break;
+    case 98: h->nrpn = 1; h->nrpn_lsb = v; break;
+    case 99: h->nrpn = 1; h->nrpn_msb = v; break;
     case 100: h->rpn_lsb = v; h->nrpn = 0; break;
     case 101: h->rpn_msb = v; h->nrpn = 0; break;
     case 64: if (was_sus && !sustained(h)) let_go(s, c); break;
@@ -877,6 +2707,13 @@ static void control(SmpSynth *s, int c, int n, int v) {
         memset(h->ksost, 0, sizeof h->ksost);
       }
       break;
+  }
+  if (h->scr) {
+    script_control(s, c, n, v);
+    if (n == 6 || n == 38) {
+      if (h->nrpn) script_rpn(s, c, 1, (h->nrpn_msb << 7) | h->nrpn_lsb, h->nrpn_val);
+      else script_rpn(s, c, 0, (h->rpn_msb << 7) | h->rpn_lsb, h->rpn_val);
+    }
   }
   update_chan(s, c);
 }
@@ -893,9 +2730,14 @@ static void program(SmpSynth *s, int c, int p) {
 static void system_reset(SmpSynth *s) {           /* GM, GS and XG reset: every channel back to power-on */
   int c;
   sound_off(s, -1);
-  for (c = 0; c < NCH; c++) { chan_defaults(&s->ch[c]); font_ccs(s, &s->ch[c]); }
+  for (c = 0; c < NCH; c++) { script_channel_free(s, c); chan_defaults(&s->ch[c]); font_ccs(s, &s->ch[c]); }
   seq_clear(s, -1);
   resolve_all(s);
+  for (c = 0; c < NCH; c++) {
+    Chan *h = &s->ch[c];
+    if (!h->scr && h->preset >= 0 && s->cur && s->cur->ksp && ksp_font_is_scripted((KspFont *)s->cur->ksp, h->preset))
+      script_channel_configure(s, c);
+  }
 }
 
 /* ---- sf_used presets ---- */
@@ -941,8 +2783,11 @@ SMP_API SmpSynth *smp_synth_new(double rate, int max_block) {
       s->bus[i][1] = (float *)calloc((size_t)max_block, sizeof(float));
       bad |= !s->bus[i][0] || !s->bus[i][1];
     }
+    s->kui_q = calloc(KUI_Q, sizeof *s->kui_q);
+    bad |= !s->kui_q;
     if (bad) {
       for (i = 0; i < KSLOTS; i++) { free(s->bus[i][0]); free(s->bus[i][1]); }
+      free(s->kui_q);
       free(s->v); free(s->sl); free(s->rev); free(s->cho); smp_sffx_free(s->fx); free(s); return NULL;
     }
   }
@@ -991,9 +2836,11 @@ static void drop_font(SmpSynth *s) {
   int i;
   for (i = 0; i < MAXV; i++) { if (s->sl[i].st == V_LIVE) smp_sfv_kill(&s->v[i], 0); s->sl[i].st = V_FREE; }
   for (i = 0; i < NCH; i++) {
+    script_channel_free(s, i);
     if (s->ch[i].preset >= 0 && s->cur) smp_sf_use(s->cur, s->ch[i].preset, -1);
     s->ch[i].preset = -1;
     InterlockedExchange(&s->chan_preset[i], -1);
+    s->ch[i].amb_started = -1;
     chan_cond_reset(&s->ch[i]);
   }
 }
@@ -1013,6 +2860,7 @@ SMP_API void smp_synth_free(SmpSynth *s) {
   chains_free(s->chs_want);
   free(s->chret);
   for (i = 0; i < KSLOTS; i++) { free(s->bus[i][0]); free(s->bus[i][1]); }
+  ksp_ui_main_free(s);
   free(s->ret); free(s->v); free(s->sl); free(s->rev); free(s->cho);
   smp_sffx_free(s->fx);
   free(s);
@@ -1026,6 +2874,13 @@ SMP_API int smp_synth_collect(SmpSynth *s) {
       chains_free(s->chret[i]);
       s->chret[i] = s->chret[--s->nchret];
       continue;
+    }
+    i++;
+  }
+  i = 0;
+  while (i < s->nkuiret) {
+    if (s->epoch >= s->kuiret[i].a0 + 2 && s->kuiover_pub != s->kuiret[i].p) {
+      free(s->kuiret[i].p); s->kuiret[i] = s->kuiret[--s->nkuiret]; continue;
     }
     i++;
   }
@@ -1089,9 +2944,9 @@ SMP_API int smp_synth_load_font(SmpSynth *s, SmpFont *f, const char *path, char 
     size_t nn = (size_t)f->max_sets;
     Seq **all = (Seq **)realloc(s->sq_all, sizeof *all * (size_t)(s->nsq + 1)), *q;
     if (all) s->sq_all = all;
-    q = all ? (Seq *)calloc(1, sizeof(Seq) + sizeof(uint32_t) * (nn * NCH + nn)) : NULL;
+    q = all ? (Seq *)calloc(1, sizeof(Seq) + sizeof(uint32_t) * (nn * NCH * 2 + nn)) : NULL;
     if (!q) { smp_sf_close(f); if (err && cap > 0) snprintf(err, (size_t)cap, "out of memory"); return 0; }
-    q->n = f->max_sets; q->stamp = q->seq + nn * NCH;
+    q->n = f->max_sets; q->stamp = q->seq + nn * NCH; q->last = q->stamp + nn;
     s->sq_all[s->nsq++] = q;
     InterlockedExchangePointer((PVOID volatile *)&s->sq_want, q);   /* before the font, which it must fit */
   }
@@ -1105,6 +2960,8 @@ SMP_API int smp_synth_load_font(SmpSynth *s, SmpFont *f, const char *path, char 
     if (oc) { oc->a0 = s->epoch; s->chret[s->nchret++] = oc; }
   }
   if (s->used_font != f) used_drop_main(s);    /* the old font's sf_used presets mean nothing now */
+  ksp_ui_over_reset(s);
+  ksp_ui_main_invalidate(s);
   old = s->font;
   s->font = f;
   snprintf(s->path, sizeof s->path, "%s", path);
@@ -1188,6 +3045,518 @@ SMP_API int smp_synth_knob_by_preset(SmpSynth *s, int preset, int knob, double *
   return 0;
 }
 
+/* ---- KSP UI controls ---- */
+
+static int ksp_ui_channel(const SmpSynth *s) {
+  int c, i;
+  if (!s) return -1;
+  if (s->ch[0].scr) return 0;
+  for (c = 1; c < NCH; c++) if (s->ch[c].scr) return c;
+  return -1;
+}
+
+static KspUiSnap *ksp_ui_snap_alloc_empty(const SmpFont *font, int chan, int preset) {
+  KspUiSnap *snap = (KspUiSnap *)calloc(1, sizeof *snap);
+  if (!snap) return NULL;
+  snap->font = font; snap->chan = chan; snap->preset = preset;
+  return snap;
+}
+
+static void ksp_ui_snap_free(KspUiSnap *snap) {
+  if (!snap) return;
+  free(snap->ctl); free(snap->item); free(snap);
+}
+
+static void ksp_ui_trim_copy(char *dst, size_t cap, const char *src) {
+  if (!cap) return;
+  if (!src) { dst[0] = 0; return; }
+  while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+  size_t n = strlen(src);
+  while (n && (src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\r' || src[n - 1] == '\n')) n--;
+  if (n >= cap) n = cap - 1;
+  memcpy(dst, src, n); dst[n] = 0;
+}
+
+static int ksp_ui_item_readable(const char *s) {
+  for (; *s; s++) if (isalnum((unsigned char)*s)) return 1;
+  return 0;
+}
+
+/* append a menu item to a derived menu label, collapsing its white space; sep puts " / " before it */
+static void ksp_ui_item_append(char *dst, size_t cap, const char *src, int sep) {
+  size_t n = strlen(dst);
+  int space = 0;
+  if (sep && n && n + 3 < cap) {
+    dst[n++] = ' '; dst[n++] = '/'; dst[n++] = ' ';
+    dst[n] = 0;
+  }
+  for (; *src && n + 1 < cap; src++) {
+    unsigned char ch = (unsigned char)*src;
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { space = 1; continue; }
+    if (space && n && n + 2 < cap) { dst[n++] = ' '; dst[n] = 0; }
+    space = 0;
+    dst[n++] = (char)ch; dst[n] = 0;
+  }
+}
+
+/* audio or main thread: build a snapshot from states (no host side effects beyond what init already did) */
+static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const SmpFont *font, int chan, int preset) {
+  int sl, sym, nctl = 0, nitem = 0;
+  if (!kf || !sts) return ksp_ui_snap_alloc_empty(font, chan, preset);
+  if (nst > kf->nprogs) nst = kf->nprogs;
+  if (nst > KSP_MAX_SCRIPT_SLOTS) nst = KSP_MAX_SCRIPT_SLOTS;
+  for (sl = 0; sl < nst; sl++) {
+    KspState *st = sts[sl];
+    if (!st) continue;
+    KspProg *prog = kf->progs[sl];
+    int nv = ksp_prog_var_count(prog);
+    for (sym = 0; sym < nv; sym++) {
+      const char *name = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE;
+      if (!ksp_prog_var_info(prog, sym, &name, &type, &is_int, &kind, NULL, NULL, NULL)) continue;
+      if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
+        continue;
+      nctl++;
+      if (kind == KSP_UI_MENU) nitem += ksp_state_ui_item_count(st, sym);
+    }
+  }
+  KspUiSnap *snap = ksp_ui_snap_alloc_empty(font, chan, preset);
+  if (!snap) return NULL;
+  snap->nctl = nctl; snap->nitem = nitem;
+  if (nctl) { snap->ctl = (KspUiCtlSnap *)calloc((size_t)nctl, sizeof *snap->ctl); if (!snap->ctl) { ksp_ui_snap_free(snap); return NULL; } }
+  if (nitem) { snap->item = (KspUiItemSnap *)calloc((size_t)nitem, sizeof *snap->item); if (!snap->item) { ksp_ui_snap_free(snap); return NULL; } }
+  int ci = 0, ii = 0;
+  for (sl = 0; sl < nst; sl++) {
+    KspState *st = sts[sl];
+    if (!st) continue;
+    KspProg *prog = kf->progs[sl];
+    int nv = ksp_prog_var_count(prog);
+    char title[96];
+    ksp_ui_trim_copy(title, sizeof title, ksp_state_ui_title(st));
+    if (!title[0]) snprintf(title, sizeof title, "Script %d", sl + 1);
+    for (sym = 0; sym < nv; sym++) {
+      const char *name = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE; double lo = 0, hi = 0, step = 1;
+      if (!ksp_prog_var_info(prog, sym, &name, &type, &is_int, &kind, &lo, &hi, &step)) continue;
+      if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
+        continue;
+      KspUiCtlSnap *c = &snap->ctl[ci++];
+      char lab[128], help[128], nm[64], dlab[128] = "";
+      int base_vis = (ksp_state_ui_hide(st, sym) & 16) == 0, has_items = 0, show, nitem_lab = 0;
+      snprintf(c->name, sizeof c->name, "%s", name ? name : "");
+      snprintf(c->script_title, sizeof c->script_title, "%s", title);
+      ksp_ui_trim_copy(lab, sizeof lab, ksp_state_ui_label(st, sym));
+      ksp_ui_trim_copy(help, sizeof help, ksp_state_ui_help(st, sym));
+      /* KSP control variables are often obfuscated; a control with no label or help is shown only when its
+         variable name looks like a name (starts uppercase), or it is a menu with readable items. */
+      c->label[0] = 0;
+      if (lab[0] && !(kind == KSP_UI_SWITCH &&
+                      (!_stricmp(lab, "on") || !_stricmp(lab, "off") || !_stricmp(lab, "yes") || !_stricmp(lab, "no"))))
+        snprintf(c->label, sizeof c->label, "%s", lab);
+      else if (help[0]) snprintf(c->label, sizeof c->label, "%s", help);
+      ksp_ui_trim_copy(nm, sizeof nm, name ? name : "");
+      if (!c->label[0] && nm[0] && strchr("$~%?@!", nm[0]) && isupper((unsigned char)nm[1]))
+        snprintf(c->label, sizeof c->label, "%s", nm + 1);
+      c->kind = kind; c->script = sl; c->sym = sym; c->is_int = (is_int || kind == KSP_UI_SWITCH || kind == KSP_UI_MENU);
+      if (kind == KSP_UI_SWITCH) { lo = 0; hi = 1; step = 1; }
+      else if (kind == KSP_UI_MENU) { lo = hi = 0; step = 1; }
+      c->lo = lo; c->hi = hi; c->step = step;
+      c->value = ksp_state_ui_value(st, sym);
+      c->item_start = ii; c->item_count = 0;
+      if (kind == KSP_UI_MENU) {
+        int ni = ksp_state_ui_item_count(st, sym), k;
+        for (k = 0; k < ni && ii < nitem; k++) {
+          const char *il = ""; double iv = 0; int vis = 1;
+          if (!ksp_state_ui_item_at(st, sym, k, &il, &iv, &vis)) continue;
+          ksp_ui_trim_copy(snap->item[ii].label, sizeof snap->item[ii].label, il);
+          snap->item[ii].value = iv; snap->item[ii].visible = vis;
+          if (vis && ksp_ui_item_readable(snap->item[ii].label)) {
+            has_items = 1;
+            if (nitem_lab < 3) {
+              ksp_ui_item_append(dlab, sizeof dlab, snap->item[ii].label, nitem_lab > 0);
+              nitem_lab++;
+            }
+          }
+          ii++; c->item_count++;
+        }
+      }
+      /* an unlabeled menu is named after its first few readable items (room A / room B ...) */
+      if (kind == KSP_UI_MENU && !c->label[0] && dlab[0])
+        snprintf(c->label, sizeof c->label, "%s", dlab);
+      show = base_vis && (kind == KSP_UI_MENU ? has_items : c->label[0] != 0);
+      c->visible = show;
+      if (base_vis && !show) snap->nunlabeled++;
+      (void)type;
+    }
+  }
+  /* controls with the same label in one script are told apart by number */
+  if (snap->nctl > 1) {
+    int *cnt = (int *)calloc((size_t)snap->nctl, sizeof *cnt);
+    int *ord = (int *)calloc((size_t)snap->nctl, sizeof *ord);
+    if (cnt && ord) {
+      int i, j;
+      for (i = 0; i < snap->nctl; i++) {
+        KspUiCtlSnap *a = &snap->ctl[i];
+        if (!a->visible) continue;
+        for (j = 0; j < snap->nctl; j++) {
+          KspUiCtlSnap *b = &snap->ctl[j];
+          if (!b->visible || b->script != a->script || strcmp(b->label, a->label)) continue;
+          cnt[i]++;
+          if (j < i) ord[i]++;
+        }
+      }
+      for (i = 0; i < snap->nctl; i++) {
+        KspUiCtlSnap *a = &snap->ctl[i];
+        if (cnt[i] > 1) {
+          char b[sizeof a->label];
+          snprintf(b, sizeof b, "%s (%d)", a->label, ord[i] + 1);
+          memcpy(a->label, b, sizeof a->label);
+        }
+      }
+    }
+    free(cnt); free(ord);
+  }
+  return snap;
+}
+
+/* audio thread: apply values restored from the project state to a freshly configured script channel */
+static void ksp_ui_apply_cfg_overrides(SmpSynth *s, ScriptCtx *sc) {
+  const KspUiOverSnap *ov = s->cfg.uiover;
+  KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+  int i;
+  if (!ov || !kf) return;
+  for (i = 0; i < ov->n; i++) {
+    const KspUiOverEntry *e = &ov->e[i];
+    if (e->slot < 0 || e->slot >= sc->nst || e->slot >= kf->nprogs) continue;
+    KspProg *prog = kf->progs[e->slot];
+    int sym = ksp_prog_find_var(prog, e->name);
+    if (sym < 0) continue;
+    const char *nm = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE;
+    if (!ksp_prog_var_info(prog, sym, &nm, &type, &is_int, &kind, NULL, NULL, NULL)) continue;
+    if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
+      continue;
+    KspState *st = sc->sts[e->slot];
+    if (!st) continue;
+    if (ksp_state_ui_value(st, sym) != e->value)
+      ksp_state_ui_set_value(st, sym, e->value, 1);
+  }
+}
+
+static void ksp_ui_queue(SmpSynth *s, int chan, int slot, int sym, const char *name, double value) {
+  if (!s || !s->kui_q) return;
+  LONG wr = s->kui_wr, rd = s->kui_rd;
+  if (wr - rd >= KUI_Q) return;
+  KspUiReq *r = &s->kui_q[(unsigned)wr % KUI_Q];
+  r->chan = chan; r->slot = slot; r->sym = sym; r->value = value;
+  snprintf(r->name, sizeof r->name, "%s", name ? name : "");
+  MemoryBarrier();
+  s->kui_wr = wr + 1;
+}
+
+/* audio thread: live UI changes from the window, applied between blocks */
+static int ksp_ui_apply_requests(SmpSynth *s) {
+  int any = 0;
+  if (!s || !s->kui_q) return 0;
+  for (;;) {
+    LONG rd = s->kui_rd, wr = s->kui_wr;
+    if (rd == wr) break;
+    MemoryBarrier();
+    KspUiReq r = s->kui_q[(unsigned)rd % KUI_Q];
+    MemoryBarrier();
+    s->kui_rd = rd + 1;
+    ScriptCtx *sc = (r.chan >= 0 && r.chan < NCH) ? s->ch[r.chan].scr : NULL;
+    if (!sc) { int c = ksp_ui_channel(s); sc = c >= 0 ? s->ch[c].scr : NULL; }
+    if (!sc) continue;
+    KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+    if (!kf || r.slot < 0 || r.slot >= sc->nst || r.slot >= kf->nprogs) continue;
+    KspProg *prog = kf->progs[r.slot];
+    int sym = -1;
+    if (r.name[0]) sym = ksp_prog_find_var(prog, r.name);
+    if (sym < 0 && r.sym >= 0 && r.sym < ksp_prog_var_count(prog)) {
+      const char *nm = NULL;
+      if (ksp_prog_var_info(prog, r.sym, &nm, NULL, NULL, NULL, NULL, NULL, NULL) && nm && !strcmp(nm, r.name))
+        sym = r.sym;
+    }
+    if (sym < 0) continue;
+    const char *nm = NULL; int kind = KSP_UI_NONE;
+    if (!ksp_prog_var_info(prog, sym, &nm, NULL, NULL, &kind, NULL, NULL, NULL)) continue;
+    if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
+      continue;
+    KspState *st = sc->sts[r.slot];
+    if (!st) continue;
+    if (ksp_state_ui_value(st, sym) != r.value) {
+      ksp_state_ui_set_value(st, sym, r.value, 1);
+      any = 1; s->kui_dirty = 1;
+    }
+  }
+  return any;
+}
+
+/* audio thread: publish a snapshot if any script's UI metadata, visibility or values changed */
+static void ksp_ui_flush(SmpSynth *s) {
+  int dirty = s->kui_dirty, c, i, j;
+  KspUiSnap *snap;
+  if (!s) return;
+  s->kui_dirty = 0;
+  for (c = 0; c < NCH; c++) if (s->ch[c].scr) {
+    ScriptCtx *sc = s->ch[c].scr;
+    for (i = 0; i < sc->nst; i++) if (ksp_state_take_ui_dirty(sc->sts[i])) dirty = 1;
+  }
+  if (!dirty) return;
+  c = ksp_ui_channel(s);
+  if (c >= 0 && s->ch[c].scr && s->cur && s->cur->ksp) {
+    ScriptCtx *sc = s->ch[c].scr;
+    snap = ksp_ui_snap_build((KspFont *)s->cur->ksp, sc->sts, sc->nst, s->cur, c, sc->preset);
+  } else snap = ksp_ui_snap_alloc_empty(s->cur, -1, -1);
+  if (!snap) return;
+  snap->next = NULL;
+  for (;;) {
+    KspUiSnap *old = s->kui_pub;
+    snap->next = old;
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&s->kui_pub, snap, old) == old) break;
+  }
+}
+
+/* main thread: overrides saved with the project */
+static KspUiOverEntry *kuiover_find(SmpSynth *s, int slot, const char *name) {
+  int i;
+  for (i = 0; i < s->kuiover.n; i++)
+    if (s->kuiover.e[i].slot == slot && !strcmp(s->kuiover.e[i].name, name)) return &s->kuiover.e[i];
+  return NULL;
+}
+static int kui_list_put(KspUiOverList *l, int slot, const char *name, double value) {
+  int i;
+  for (i = 0; i < l->n; i++)
+    if (l->e[i].slot == slot && !strcmp(l->e[i].name, name)) { l->e[i].value = value; return 1; }
+  if (l->n >= l->cap) {
+    int nc = l->cap ? l->cap * 2 : 16;
+    KspUiOverEntry *ne = (KspUiOverEntry *)realloc(l->e, sizeof *ne * (size_t)nc);
+    if (!ne) return 0;
+    l->e = ne; l->cap = nc;
+  }
+  memset(&l->e[l->n], 0, sizeof l->e[l->n]);
+  l->e[l->n].slot = slot; snprintf(l->e[l->n].name, sizeof l->e[l->n].name, "%s", name ? name : "");
+  l->e[l->n].value = value;
+  l->n++;
+  return 1;
+}
+static void kuiover_set(SmpSynth *s, int slot, const char *name, double value) {
+  kui_list_put(&s->kuiover, slot, name, value);
+}
+static void ksp_ui_over_sync(SmpSynth *s, int publish_cfg) {
+  int n = s ? s->kuiover.n : 0, i;
+  KspUiOverSnap *ns;
+  if (!s) return;
+  for (i = 0; i < s->nkuiret; ) {
+    if (s->epoch >= s->kuiret[i].a0 + 2 && s->kuiover_pub != s->kuiret[i].p) {
+      free(s->kuiret[i].p); s->kuiret[i] = s->kuiret[--s->nkuiret]; continue;
+    }
+    i++;
+  }
+  ns = (KspUiOverSnap *)calloc(1, sizeof *ns + (size_t)(n > 1 ? n - 1 : 0) * sizeof(KspUiOverEntry));
+  if (!ns) return;
+  ns->n = n;
+  for (i = 0; i < n; i++) ns->e[i] = s->kuiover.e[i];
+  if (s->kuiover_pub) {
+    if (s->nkuiret >= s->ckuiret) {
+      int nc = s->ckuiret ? s->ckuiret * 2 : 8;
+      KspUiRet *nr = (KspUiRet *)realloc(s->kuiret, sizeof *nr * (size_t)nc);
+      if (nr) { s->kuiret = nr; s->ckuiret = nc; }
+    }
+    if (s->nkuiret < s->ckuiret) { s->kuiret[s->nkuiret].p = s->kuiover_pub; s->kuiret[s->nkuiret].a0 = s->epoch; s->nkuiret++; }
+  }
+  s->kuiover_pub = ns;
+  if (publish_cfg) { s->mcfg.uiover = ns; cfg_publish(s); }
+}
+static void ksp_ui_over_reset(SmpSynth *s) {
+  if (!s) return;
+  s->kuiover.n = 0;
+  ksp_ui_over_sync(s, 1);
+}
+static void ksp_ui_main_invalidate(SmpSynth *s) {
+  if (!s) return;
+  ksp_ui_snap_free(s->kui_cur);
+  s->kui_cur = NULL;
+}
+static void ksp_ui_main_free(SmpSynth *s) {
+  int i;
+  KspUiSnap *p;
+  if (!s) return;
+  if (s->kui_pub) {
+    p = InterlockedExchangePointer((PVOID volatile *)&s->kui_pub, NULL);
+    while (p) { KspUiSnap *n = p->next; ksp_ui_snap_free(p); p = n; }
+  }
+  ksp_ui_snap_free(s->kui_cur); s->kui_cur = NULL;
+  for (i = 0; i < s->nkuiret; i++) free(s->kuiret[i].p);
+  free(s->kuiret); free(s->kuiover_pub); free(s->kuiover.e); free(s->kui_q);
+  s->kuiret = NULL; s->kuiover_pub = NULL; s->kuiover.e = NULL; s->kui_q = NULL;
+}
+
+/* main thread: build the controls before the audio thread has configured the script channel (preview) */
+static KspUiSnap *ksp_ui_preview_build(SmpSynth *s) {
+  KspFont *kf = s && s->font && s->font->ksp ? (KspFont *)s->font->ksp : NULL;
+  int preset = -1, nst, sl;
+  KspState *sts[KSP_MAX_SCRIPT_SLOTS];
+  KspUiSnap *snap;
+  if (!kf || !s || !s->font) return ksp_ui_snap_alloc_empty(s ? s->font : NULL, -1, -1);
+  if (s->mcfg.mode == MODE_ONE) {
+    preset = lookup(s->font, s->mcfg.bank, s->mcfg.program, s->mcfg.bank >= 127);
+  } else {
+    if (s->mcfg.pin[0] >= 0) preset = lookup(s->font, s->mcfg.pin[0] / 128, s->mcfg.pin[0] % 128, s->mcfg.pin[0] / 128 >= 127);
+    else preset = lookup(s->font, 0, 0, 0);
+  }
+  if (preset < 0 || preset >= kf->npresets) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
+  nst = kf->nprogs < KSP_MAX_SCRIPT_SLOTS ? kf->nprogs : KSP_MAX_SCRIPT_SLOTS;
+  memset(sts, 0, sizeof sts);
+  for (sl = 0; sl < nst; sl++) {
+    sts[sl] = ksp_state_new(kf->progs[sl], NULL);
+    if (!sts[sl]) break;
+    ksp_font_apply_preset(kf, preset, sl, sts[sl]);
+    ksp_state_run_persist(sts[sl]);
+    ksp_state_pgs_changed(sts[sl]);
+    {
+      int i;
+      for (i = 0; i < s->kuiover.n; i++) {
+        if (s->kuiover.e[i].slot != sl) continue;
+        int sym = ksp_prog_find_var(kf->progs[sl], s->kuiover.e[i].name);
+        if (sym >= 0) ksp_state_ui_set_value(sts[sl], sym, s->kuiover.e[i].value, 0);
+      }
+    }
+  }
+  snap = ksp_ui_snap_build(kf, sts, sl, s->font, -1, preset);
+  for (sl = 0; sl < nst; sl++) if (sts[sl]) ksp_state_free(sts[sl]);
+  return snap;
+}
+
+static KspUiSnap *ksp_ui_snapshot(SmpSynth *s, int adopt) {
+  if (!s) return NULL;
+  if (adopt) {
+    KspUiSnap *head = InterlockedExchangePointer((PVOID volatile *)&s->kui_pub, NULL);
+    if (head) {
+      KspUiSnap *p = head->next;
+      head->next = NULL;
+      while (p) { KspUiSnap *n = p->next; ksp_ui_snap_free(p); p = n; }
+      ksp_ui_snap_free(s->kui_cur);
+      s->kui_cur = head;
+    }
+    if (!s->kui_cur || s->kui_cur->font != s->font) {
+      ksp_ui_snap_free(s->kui_cur);
+      s->kui_cur = ksp_ui_preview_build(s);
+    }
+  }
+  return s->kui_cur;
+}
+
+static int ksp_ui_visible_count(const KspUiSnap *snap) {
+  int i, n = 0;
+  if (!snap) return 0;
+  for (i = 0; i < snap->nctl; i++) if (snap->ctl[i].visible) n++;
+  return n;
+}
+static KspUiCtlSnap *ksp_ui_visible_at(KspUiSnap *snap, int index) {
+  int i, k = 0;
+  if (!snap || index < 0) return NULL;
+  for (i = 0; i < snap->nctl; i++) if (snap->ctl[i].visible) {
+    if (k == index) return &snap->ctl[i];
+    k++;
+  }
+  return NULL;
+}
+static int ksp_ui_menu_visible_count(const KspUiSnap *snap, const KspUiCtlSnap *c) {
+  int i, n = 0;
+  if (!snap || !c) return 0;
+  for (i = 0; i < c->item_count && c->item_start + i < snap->nitem; i++)
+    if (snap->item[c->item_start + i].visible) n++;
+  return n;
+}
+static KspUiItemSnap *ksp_ui_menu_visible_at(KspUiSnap *snap, KspUiCtlSnap *c, int index) {
+  int i, k = 0;
+  if (!snap || !c || !snap->item || index < 0) return NULL;
+  for (i = 0; i < c->item_count && c->item_start + i < snap->nitem; i++) {
+    KspUiItemSnap *it = &snap->item[c->item_start + i];
+    if (!it->visible) continue;
+    if (k == index) return it;
+    k++;
+  }
+  return NULL;
+}
+
+SMP_API int smp_synth_ksp_ui_count(SmpSynth *s) {
+  KspUiSnap *snap = ksp_ui_snapshot(s, 1);
+  return ksp_ui_visible_count(snap);
+}
+
+SMP_API int smp_synth_ksp_ui_unlabeled(SmpSynth *s) {
+  KspUiSnap *snap = ksp_ui_snapshot(s, 1);
+  return snap ? snap->nunlabeled : 0;
+}
+
+SMP_API int smp_synth_ksp_ui_info(SmpSynth *s, int i, SmpKspUiInfo *out) {
+  KspUiSnap *snap = s && s->kui_cur ? s->kui_cur : ksp_ui_snapshot(s, 1);
+  KspUiCtlSnap *c = ksp_ui_visible_at(snap, i);
+  if (!c || !out) return 0;
+  memset(out, 0, sizeof *out);
+  snprintf(out->label, sizeof out->label, "%s", c->label);
+  snprintf(out->name, sizeof out->name, "%s", c->name);
+  snprintf(out->script_title, sizeof out->script_title, "%s", c->script_title);
+  out->kind = c->kind == KSP_UI_SWITCH ? SMP_KSP_UI_SWITCH : c->kind == KSP_UI_MENU ? SMP_KSP_UI_MENU : SMP_KSP_UI_SLIDER;
+  out->script = c->script; out->is_int = c->is_int;
+  out->lo = c->lo; out->hi = c->hi; out->value = c->value;
+  return 1;
+}
+
+SMP_API int smp_synth_ksp_ui_menu_count(SmpSynth *s, int i) {
+  KspUiSnap *snap = s && s->kui_cur ? s->kui_cur : ksp_ui_snapshot(s, 1);
+  KspUiCtlSnap *c = ksp_ui_visible_at(snap, i);
+  if (!c || c->kind != KSP_UI_MENU) return 0;
+  return ksp_ui_menu_visible_count(snap, c);
+}
+
+SMP_API int smp_synth_ksp_ui_menu_item(SmpSynth *s, int i, int k, char *label, int cap, double *value) {
+  KspUiSnap *snap = s && s->kui_cur ? s->kui_cur : ksp_ui_snapshot(s, 1);
+  KspUiCtlSnap *c = ksp_ui_visible_at(snap, i);
+  KspUiItemSnap *it;
+  if (!c || c->kind != KSP_UI_MENU) return 0;
+  it = ksp_ui_menu_visible_at(snap, c, k);
+  if (!it) return 0;
+  if (label && cap > 0) snprintf(label, (size_t)cap, "%s", it->label);
+  if (value) *value = it->value;
+  return 1;
+}
+
+SMP_API double smp_synth_ksp_ui_get(SmpSynth *s, int i) {
+  KspUiSnap *snap = s && s->kui_cur ? s->kui_cur : ksp_ui_snapshot(s, 1);
+  KspUiCtlSnap *c = ksp_ui_visible_at(snap, i);
+  return c ? c->value : 0;
+}
+
+SMP_API void smp_synth_ksp_ui_set(SmpSynth *s, int i, double v) {
+  KspUiSnap *snap = s && s->kui_cur ? s->kui_cur : ksp_ui_snapshot(s, 1);
+  KspUiCtlSnap *c = ksp_ui_visible_at(snap, i);
+  if (!c || v != v) return;
+  if (c->kind == KSP_UI_SWITCH) v = v != 0 ? 1 : 0;
+  else if (c->kind == KSP_UI_SLIDER || c->kind == KSP_UI_KNOB) {
+    if (v < c->lo) v = c->lo;
+    if (v > c->hi) v = c->hi;
+    if (c->is_int) v = v >= 0 ? floor(v + 0.5) : -floor(-v + 0.5);
+  } else if (c->kind == KSP_UI_MENU) {
+    if (c->item_count > 0) {
+      int k, found = 0; double best = v, bd = 0;
+      for (k = 0; k < c->item_count && c->item_start + k < snap->nitem; k++) {
+        KspUiItemSnap *it = &snap->item[c->item_start + k];
+        if (!it->visible) continue;
+        double d = fabs(it->value - v);
+        if (!found || d < bd) { best = it->value; bd = d; found = 1; }
+        if (d < 1e-9) { best = it->value; break; }
+      }
+      if (found) v = best;
+    }
+    if (c->is_int) v = v >= 0 ? floor(v + 0.5) : -floor(-v + 0.5);
+  }
+  c->value = v;
+  kuiover_set(s, c->script, c->name, v);
+  ksp_ui_over_sync(s, 1);
+  ksp_ui_queue(s, snap->chan, c->script, c->sym, c->name, v);
+}
+
 /* ---- events ---- */
 static int is_reset_sysex(const uint8_t *m, int len) {
   if (len == 6 && m[1] == 0x7E && m[3] == 0x09 && m[4] == 0x01 && m[5] == 0xF7) return 1;          /* GM */
@@ -1232,7 +3601,7 @@ static void handle(SmpSynth *s, const Ev *e) {
       if (s->used_state == U_HELD && !s->used_armed) InterlockedExchange(&s->used_armed, 1);   /* the hold's 10 s start */
       note_on(s, c, d1, d2);
       break;
-    case 0xA0: h->c.poly[d1] = d2; update_chan(s, c); break;
+    case 0xA0: h->c.poly[d1] = d2; if (h->scr) script_poly_at(s, c, d1, d2); update_chan(s, c); break;
     case 0xB0: control(s, c, d1, d2); break;
     case 0xC0: program(s, c, d1); break;
     case 0xD0: h->c.pressure = d1; update_chan(s, c); break;
@@ -1244,14 +3613,20 @@ static void handle(SmpSynth *s, const Ev *e) {
    a stop, seek or loop doesn't click), controllers reset; the sf_used presets stay */
 static void flush_now(SmpSynth *s, int now) {
   int c, i;
-  if (now) { for (i = 0; i < MAXV; i++) { if (s->sl[i].st == V_LIVE) smp_sfv_kill(&s->v[i], 0); s->sl[i].st = V_FREE; } }
-  else sound_off(s, -1);
+  if (now) {
+    for (i = 0; i < MAXV; i++) {
+      if (s->sl[i].st == V_LIVE) smp_sfv_kill(&s->v[i], 0);
+      if (s->sl[i].st != V_FREE) slot_free(s, i);
+    }
+  } else sound_off(s, -1);
   for (c = 0; c < NCH; c++) {
     chan_controllers(&s->ch[c]); font_ccs(s, &s->ch[c]); tuning(&s->ch[c]);
     /* no key is down any more; the keyswitch, the previous note and the round-robin counters stay */
     memset(s->ch[c].held, 0, sizeof s->ch[c].held);
     memset(s->ch[c].rel_wait, 0, sizeof s->ch[c].rel_wait);
     memset(s->ch[c].ksost, 0, sizeof s->ch[c].ksost);
+    s->ch[c].amb_started = -1;               /* the next block starts the ambient bed again */
+    script_channel_flush(s, c);
   }
   if (now) smp_sffx_clear(s->fx); else smp_sffx_fade_out(s->fx);
   chains_clear(s);                             /* a preset's own delay and reverb tails go too */
@@ -1268,13 +3643,21 @@ static void render_voices(SmpSynth *s, float *const *outs, int a, int b, int bas
   int i;
   for (i = 0; i < MAXV; i++) {
     int o; float *l, *r;
-    if (s->sl[i].st != V_LIVE) continue;
-    o = out_of(s, s->sl[i].chan);
+    Slot *t = &s->sl[i];
+    if (t->st != V_LIVE) continue;
+    /* a KSP script voice plays into its channel's bus, where its instrument insert effect chain runs */
+    if (t->script && t->script_ctx) {
+      ScriptCtx *sc = t->script_ctx;
+      l = sc->bus_l + (a - base); r = sc->bus_r + (a - base);
+      if (!smp_sfv_render(&s->v[i], l, r, NULL, NULL, b - a)) slot_free(s, i);
+      continue;
+    }
+    o = out_of(s, t->chan);
     if (!outs[2 * o] || !outs[2 * o + 1]) o = 0;
     l = outs[2 * o] + a; r = outs[2 * o + 1] + a;
     /* a Decent Sampler preset with effects plays into its own bus, which its chain then adds to output 1 */
-    if (o == 0 && s->chs && s->sl[i].kslot >= 0 && s->chs->c[s->sl[i].kslot]) {
-      l = s->bus[s->sl[i].kslot][0] + (a - base); r = s->bus[s->sl[i].kslot][1] + (a - base);
+    if (o == 0 && s->chs && t->kslot >= 0 && s->chs->c[t->kslot]) {
+      l = s->bus[t->kslot][0] + (a - base); r = s->bus[t->kslot][1] + (a - base);
     }
     /* effect sends only from output 1: separated channels stay dry */
     if (!smp_sfv_render(&s->v[i], l, r, o == 0 ? s->rev + (a - base) : NULL,
@@ -1328,6 +3711,7 @@ static void render(SmpSynth *s, float *const *outs, int a, int b, int base) {
 /* the start of a block: configuration, the font, the sf_used countdown (once a note-on armed it), pending voices */
 static void block_start(SmpSynth *s, int n) {
   SmpFont *w = s->want; int i, changed = cfg_take(s);
+  s->now = s->clock;
   if (w != s->cur) {
     drop_font(s);
     s->sq = s->sq_want;                         /* published before the font, so it fits w */
@@ -1348,7 +3732,12 @@ static void block_start(SmpSynth *s, int n) {
   if (s->nks && s->kseen != s->kgen) { s->kseen = s->kgen; knob_apply(s); }   /* the window or the state moved one */
   if (s->dormant) {                             /* only what the channels would play, without using it */
     if (changed) { int dz; for (i = 0; i < NCH; i++) InterlockedExchange(&s->chan_preset[i], want_preset(s, i, &dz)); }
-  } else if (changed) resolve_all(s);
+  } else {
+    if (changed) resolve_all(s);
+    reconcile_ambient(s);
+    ksp_ui_apply_requests(s);
+    script_block_tick(s);
+  }
   if (s->used_state == U_HELD && s->used_armed && InterlockedExchangeAdd(&s->used_left, -n) - n <= 0)
     used_release(s, U_AUDIO);
   if ((s->offline || s->render_offline) && s->cur) {   /* offline: pending voices' samples are loaded first */
@@ -1372,13 +3761,15 @@ static void block_start(SmpSynth *s, int n) {
 
 SMP_API void smp_synth_process(SmpSynth *s, float *const *outs, int n) {
   int i, j, k = 0, base;
-  double g0, g1, vol;
+  double g0, g1, vol, bpm;
+  LONG64 bb;
   if (!s || !outs || n <= 0 || !outs[0] || !outs[1]) { if (s) s->nev = 0; return; }
   for (i = 0; i < 2 * NOUT; i++) if (outs[i]) memset(outs[i], 0, sizeof(float) * (size_t)n);
   if (s->dormant) {                             /* playing again: the channels' presets are used again */
     block_start(s, n);
     s->dormant = 0;
     resolve_all(s);
+    reconcile_ambient(s);
   } else {
     block_start(s, n);                          /* offline, pending voices wait for their samples in there */
   }
@@ -1387,13 +3778,18 @@ SMP_API void smp_synth_process(SmpSynth *s, float *const *outs, int n) {
     for (j = i - 1; j >= 0 && s->ev[j].at > x.at; j--) s->ev[j + 1] = s->ev[j];
     s->ev[j + 1] = x;
   }
+  bb = s->bpm; memcpy(&bpm, &bb, 8);
   for (base = 0; base < n; base += s->max_block) {   /* the send buffers hold max_block frames */
-    int end = n - base < s->max_block ? n : base + s->max_block, pos = base;
-    memset(s->rev, 0, sizeof(float) * (size_t)(end - base));
-    memset(s->cho, 0, sizeof(float) * (size_t)(end - base));
+    int end = n - base < s->max_block ? n : base + s->max_block, pos = base, len = end - base;
+    memset(s->rev, 0, sizeof(float) * (size_t)len);
+    memset(s->cho, 0, sizeof(float) * (size_t)len);
+    for (i = 0; i < NCH; i++) if (s->ch[i].scr) {
+      memset(s->ch[i].scr->bus_l, 0, sizeof(float) * (size_t)len);
+      memset(s->ch[i].scr->bus_r, 0, sizeof(float) * (size_t)len);
+    }
     if (s->chs) for (i = 0; i < KSLOTS; i++) if (s->chs->c[i]) {
-      memset(s->bus[i][0], 0, sizeof(float) * (size_t)(end - base));
-      memset(s->bus[i][1], 0, sizeof(float) * (size_t)(end - base));
+      memset(s->bus[i][0], 0, sizeof(float) * (size_t)len);
+      memset(s->bus[i][1], 0, sizeof(float) * (size_t)len);
     }
     for (; k < s->nev; k++) {
       int at = s->ev[k].at >= n ? n - 1 : s->ev[k].at;
@@ -1403,19 +3799,38 @@ SMP_API void smp_synth_process(SmpSynth *s, float *const *outs, int n) {
       handle(s, &s->ev[k]);
     }
     render(s, outs, pos, end, base);
+    for (i = 0; i < NCH; i++) {                 /* each script's insert effects on its own mix, into its output */
+      ScriptCtx *sc = s->ch[i].scr;
+      int o;
+      float *ol, *orr;
+      if (!sc) continue;
+      if (sc->master_gain != 1.0f || sc->master_pan != 0.0f) {
+        float gl = sc->master_gain * (sc->master_pan > 0 ? 1.0f - sc->master_pan : 1.0f);
+        float gr = sc->master_gain * (sc->master_pan < 0 ? 1.0f + sc->master_pan : 1.0f);
+        int k;
+        for (k = 0; k < len; k++) { sc->bus_l[k] *= gl; sc->bus_r[k] *= gr; }
+      }
+      if (sc->kfx && kspfx_active(sc->kfx)) kspfx_process(sc->kfx, sc->bus_l, sc->bus_r, len, bpm);
+      if (sc->mfx && kspfx_active(sc->mfx)) kspfx_process(sc->mfx, sc->bus_l, sc->bus_r, len, bpm);
+      if (sc->sfx && kspfx_active(sc->sfx))
+        kspfx_process_sends(sc->sfx, sc->bus_l, sc->bus_r, len, bpm, sc->send_l, sc->send_r);
+      o = out_of(s, i);
+      if (!outs[2 * o] || !outs[2 * o + 1]) o = 0;
+      ol = outs[2 * o] + base; orr = outs[2 * o + 1] + base;
+      for (j = 0; j < len; j++) { ol[j] += sc->bus_l[j]; orr[j] += sc->bus_r[j]; }
+    }
     if (s->chs) {                               /* the presets' chains, each on its bus, into output 1 */
-      LONG64 bb = s->bpm; double bpm; int on = param(s, SMP_P_SF_EFFECTS) >= 0.5;
-      memcpy(&bpm, &bb, 8);
+      int on = param(s, SMP_P_SF_EFFECTS) >= 0.5;
       for (i = 0; i < KSLOTS; i++) {
         float *bl = s->bus[i][0], *br = s->bus[i][1], *ol = outs[0] + base, *orr = outs[1] + base;
         if (!s->chs->c[i]) continue;
-        sf_chain_process(s->chs->c[i], bl, br, end - base, bpm, on);
-        for (j = 0; j < end - base; j++) { ol[j] += bl[j]; orr[j] += br[j]; }
+        sf_chain_process(s->chs->c[i], bl, br, len, bpm, on);
+        for (j = 0; j < len; j++) { ol[j] += bl[j]; orr[j] += br[j]; }
       }
     }
     /* the effects add to output 1 here, before sf_volume below, so their return gets the same gain and ramp */
     smp_sffx_enable(s->fx, param(s, SMP_P_SF_EFFECTS) >= 0.5);
-    smp_sffx_process(s->fx, s->rev, s->cho, outs[0] + base, outs[1] + base, end - base);
+    smp_sffx_process(s->fx, s->rev, s->cho, outs[0] + base, outs[1] + base, len);
   }
   s->nev = 0;
   /* sf_volume, stepped over the block */
@@ -1442,6 +3857,7 @@ SMP_API void smp_synth_process(SmpSynth *s, float *const *outs, int n) {
     }
     if (any) sfs_wake(s->st);
   }
+  ksp_ui_flush(s);
   s->clock += (uint64_t)n;
   InterlockedIncrement64(&s->epoch);
 }
@@ -1523,6 +3939,7 @@ SMP_API void smp_synth_skip(SmpSynth *s, int n) {
     for (i = 0; i < NCH; i++) {
       if (s->ch[i].preset >= 0 && s->cur) smp_sf_use(s->cur, s->ch[i].preset, -1);
       s->ch[i].preset = -1;                    /* chan_preset keeps what the channel would play */
+      s->ch[i].amb_started = -1;
     }
     s->dormant = 1;
   }
@@ -1613,6 +4030,11 @@ SMP_API int smp_synth_script_write(const SmpSynth *s, char *out, int cap) {
         put(&o, line);
       }
   }
+  for (i = 0; i < s->kuiover.n; i++) {          /* KSP UI control values changed in the window (or loaded) */
+    snprintf(line, sizeof line, "sf_ksp_ui %d %s %.9g\n", s->kuiover.e[i].slot + 1, s->kuiover.e[i].name,
+             s->kuiover.e[i].value);
+    put(&o, line);
+  }
   for (i = SMP_NPARAMS; i < SMP_NALLPARAMS; i++) {
     char v[64];
     smp_value_text(i, param(s, i), v, sizeof v);
@@ -1652,11 +4074,13 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
   char path[1024] = ""; int has_path = 0, path_line = 0;
   int ub[MAXUSED], up[MAXUSED], nu = 0, has_used = 0;
   int kp[KSLOTS * SF_KNOB_MAX], kn[KSLOTS * SF_KNOB_MAX], nk = 0; double kv[KSLOTS * SF_KNOB_MAX];
+  KspUiOverList parsed = {0};
   const char *p = text; int lineno = 0, i;
   char m[1400];
   if (err && cap > 0) err[0] = 0;
   if (!s || !text) { if (err && cap > 0) snprintf(err, (size_t)cap, "no player or no text"); return 1; }
   cfg_default(&c);
+  c.uiover = s->mcfg.uiover;
   while (*p) {
     const char *eol = p; char buf[1100]; size_t len; char *str, *name, *rest;
     while (*eol && *eol != '\n') eol++;
@@ -1740,6 +4164,8 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
         fail(err, cap, lineno, m); return 1;
       }
       if (nk < KSLOTS * SF_KNOB_MAX) { kp[nk] = a - 1; kn[nk] = b - 1; kv[nk] = v; nk++; }
+    } else if (!strcmp(name, "sf_ksp_ui")) {   /* parsed in the validation pass below */
+      continue;
     } else {
       int id = -1;
       for (i = SMP_NPARAMS; i < SMP_NALLPARAMS; i++) if (!strcmp(name, smp_param_info(i)->name)) id = i;
@@ -1751,17 +4177,75 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
     }
   }
   if (cfg_only) { s->mcfg = c; cfg_publish(s); return 0; }
+  /* KSP UI values: validate every line now, before anything changes */
+  {
+    const char *q = text; int ln = 0;
+    while (q && *q) {
+      const char *eol = strchr(q, '\n'); char buf[1200], *s2, *rest2;
+      size_t len = eol ? (size_t)(eol - q) : strlen(q);
+      ln++;
+      if (len < sizeof buf) {
+        memcpy(buf, q, len); buf[len] = 0;
+        while (len && isspace((unsigned char)buf[len - 1])) buf[--len] = 0;
+        s2 = buf;
+        while (*s2 == ' ' || *s2 == '\t') s2++;
+        rest2 = s2;
+        while (*rest2 && !isspace((unsigned char)*rest2)) rest2++;
+        if (*rest2) { *rest2++ = 0; while (*rest2 == ' ' || *rest2 == '\t') rest2++; }
+        if (!strcmp(s2, "sf_ksp_ui")) {
+          int slot, used = 0, ok = 1; char cname[64]; double v;
+          if (sscanf(rest2, "%d %63s %lf%n", &slot, cname, &v, &used) != 3 || rest2[used] || v != v ||
+              slot < 1 || slot > KSP_MAX_SCRIPT_SLOTS ||
+              !(cname[0] == '$' || cname[0] == '~' || cname[0] == '%' || cname[0] == '?' ||
+                cname[0] == '@' || cname[0] == '!')) ok = 0;
+          if (!ok) {
+            snprintf(m, sizeof m, "sf_ksp_ui needs a script slot (1 to %d), a control name and a value, like "
+                     "sf_ksp_ui 1 $gain 500000, not '%s'", KSP_MAX_SCRIPT_SLOTS, rest2);
+            fail(err, cap, ln, m); free(parsed.e);
+            return 1;
+          }
+          if (!kui_list_put(&parsed, slot - 1, cname, v)) {
+            fail(err, cap, ln, "out of memory"); free(parsed.e); return 1;
+          }
+        }
+      }
+      q = eol ? eol + 1 : NULL;
+    }
+  }
   /* every line is good; the font is the last thing that can fail, so load it before changing anything */
   if (has_path && !(s->font && !_stricmp(path, s->path))) {
     char why[600] = "";
     if (!smp_synth_load(s, path, why, sizeof why)) {
       snprintf(m, sizeof m, "can't load the SoundFont \"%s\": %s", path, why[0] ? why : "it didn't open");
       fail(err, cap, path_line, m);
+      free(parsed.e);
       return 1;
     }
   }
   s->mcfg = c;
-  cfg_publish(s);
+  /* replace the saved KSP UI overrides, keeping only controls the loaded script actually has */
+  s->kuiover.n = 0;
+  {
+    KspFont *kf = s->font && s->font->ksp ? (KspFont *)s->font->ksp : NULL;
+    for (i = 0; i < parsed.n; i++) {
+      int slot = parsed.e[i].slot, ok = 1;
+      if (s->font) {
+        if (!kf || slot < 0 || slot >= kf->nprogs) ok = 0;
+        else {
+          int sym = ksp_prog_find_var(kf->progs[slot], parsed.e[i].name), kind = KSP_UI_NONE;
+          if (sym < 0 || !ksp_prog_var_info(kf->progs[slot], sym, NULL, NULL, NULL, &kind, NULL, NULL, NULL) ||
+              (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU))
+            ok = 0;
+        }
+      }
+      if (ok) kui_list_put(&s->kuiover, slot, parsed.e[i].name, parsed.e[i].value);
+    }
+    free(parsed.e);
+  }
+  ksp_ui_over_sync(s, 1);
+  for (i = 0; i < s->kuiover.n; i++)
+    ksp_ui_queue(s, -1, s->kuiover.e[i].slot, -1, s->kuiover.e[i].name, s->kuiover.e[i].value);
+  ksp_ui_main_invalidate(s);
   for (i = SMP_NPARAMS; i < SMP_NALLPARAMS; i++)
     smp_synth_set_param(s, i, have[i - SMP_NPARAMS] ? val[i - SMP_NPARAMS] : smp_param_info(i)->def);
   if (s->font) {                                /* the knobs: their presets' values, then the state's (a knob the
@@ -1851,9 +4335,14 @@ SMP_API int smp_synth_render_test(SmpSynth *s, const char *events, long frames, 
   block_start(s, 0);
   s->dormant = 0;
   for (i = 0; i < MAXV; i++) { if (s->sl[i].st == V_LIVE) smp_sfv_kill(&s->v[i], 0); s->sl[i].st = V_FREE; }
-  for (i = 0; i < NCH; i++) { chan_defaults(&s->ch[i]); font_ccs(s, &s->ch[i]); }
+  for (i = 0; i < NCH; i++) { script_channel_free(s, i); chan_defaults(&s->ch[i]); font_ccs(s, &s->ch[i]); }
   seq_clear(s, -1);
   resolve_all(s);
+  for (i = 0; i < NCH; i++) {
+    Chan *h = &s->ch[i];
+    if (!h->scr && h->preset >= 0 && s->cur && s->cur->ksp && ksp_font_is_scripted((KspFont *)s->cur->ksp, h->preset))
+      script_channel_configure(s, i);
+  }
   s->nev = 0; s->peak = 0;
   smp_sffx_clear(s->fx);
   chains_clear(s);

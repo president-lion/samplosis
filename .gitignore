@@ -11,3 +11,8 @@ __pycache__/
 *.dll
 *.log
 tests/host.exe
+
+# local-only Kontakt protected-resource decryption (not published)
+src/nikx_master.h
+src/sfnkx_decrypt.inc
+tests/test_nki_local.py

@@ -43,6 +43,7 @@ typedef struct SmpSfVoice {
   int64_t start, end, ls, le;
   int mode, looping, released, ending;
   int looped;                            /* the loop has wrapped at least once (the point before ls is then le-1) */
+  int rev; int64_t rev_start, rev_end;   /* reversed region: path frame p reads sample frame rev_end-1-p */
   double pos;
   /* generators with the modulators added, and the modulators' sums alone */
   double g[SMP_SF_NGEN], mod[SMP_SF_NGEN];

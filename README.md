@@ -35,6 +35,9 @@ Every single parameter in the plugin maps to a REAPER automation parameter, and 
 * **Streaming:** Instead of hogging RAM, large instruments stream audio directly from disk. Only the first quarter-second of a sample is kept in memory to eliminate latency on note-on; the rest streams seamlessly.
 * **Full MIDI Integration:** Operates across 16 MIDI channels, respecting program changes, controllers, pitch bends, pressure, and GM/GS/XG resets.
 * **Decent Sampler Knobs:** Automatically maps a preset's custom on-screen UI knobs to accessible sliders and MIDI CC bindings.
+* **Kontakt Instruments:** Reads `.nki` files, old zlib-XML instruments and modern Kontakt 5 to 8 containers, with samples in WAV, Kontakt's `.ncw` format, or unencrypted `.nkx` archives. Compact `.nkm` multis open with each program as a preset. Every `.nksn` snapshot in the library's Snapshots folder shows up as a preset (with its keyswitches, velocity layers, random round robin, release samples, dynamics, room noise, reverb send and mod-wheel level), and `.nksn` files open directly too. Protected and encrypted libraries are refused with a message.
+* **Script-Driven Kontakt Snapshots:** Runs an instrument's KSP script when its snapshots store script variables, so script-triggered notes, group selection, tuning, volume and pan play, with group and instrument filters, stereo width, delay and reverb. KSP settings the runtime can't do are reported as ignored.
+* **Kontakt Script Controls:** Shows the sliders, switches and menus built by an instrument's KSP scripts as accessible controls on a Kontakt controls page, with changes applied to the sound and saved with the project.
 * **Outputs:** Provides 16 stereo outputs. You can route specific MIDI channels to separate plugin outputs in REAPER for external mixing.
 
 ---
@@ -50,6 +53,7 @@ Every single parameter in the plugin maps to a REAPER automation parameter, and 
   * SFZ (`.sfz`)
   * Decent Sampler (`.dspreset`, `.dslibrary`)
   * Logic EXS24 (`.exs`)
+  * Native Instruments Kontakt (`.nki`, `.nksn`, compact `.nkm`; samples in WAV, `.ncw` or unencrypted `.nkx` archives)
 
 ---
 

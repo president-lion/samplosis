@@ -71,6 +71,7 @@
 #include <windows.h>
 #include "sf2.h"
 #include "decode.h"
+#include "sfnkx.h"
 
 #define MAX_TEXT (32u << 20)             /* the largest .sfz (or included file) read */
 #define MAX_ALL_TEXT (64ull << 20)       /* all the text read through includes, in one pass */
@@ -168,11 +169,13 @@ typedef struct {
   int xfin_lokey, xfin_hikey, xfout_lokey, xfout_hikey, xfin_lovel, xfin_hivel, xfout_lovel, xfout_hivel, xf_curve;
   /* controller crossfades: per controller and direction, lo and hi (-1 not given) */
   int nxfcc; struct { uint8_t cc, out; int lo, hi; } xfcc[4]; int xf_cccurve;
+  int seq_random;                    /* seq_mode=random: the round-robin set picks a different position each time */
   uint32_t group, off_by; int off_mode;
   double rt_decay; int polyphony, note_polyphony;
   double bend_up, bend_down; int bend_set;      /* cents */
   int loop_whole;                              /* Decent Sampler's loopEnabled: with no loop given or in the file,
                                                   the whole sample loops */
+  int reverse;                                 /* direction=reverse */
   /* the randoms and level tracking the player works out at each note (SmpSfCond) */
   double delay, delay_random, amp_random, pitch_random, amp_keytrack;   /* s, s, dB, cents, dB per key */
   int amp_keycenter;
@@ -217,8 +220,8 @@ typedef struct { char **s; int n, cap; } StrSet;
 typedef struct { wchar_t *lw; uint64_t size, mtime; Info in; } Cached;
 
 /* a region being built: its modulators (an offset into the pool) and its velocity curve (index, or -1) */
-typedef struct { SmpSfRegion r; int mod_off, nmod, curve, xd, fx, nfx; } Reg;   /* xd: its SmpSfxDsp in P.xds, -1 none;
-                                                            fx, nfx: its flex envelopes in P.fxs */
+typedef struct { SmpSfRegion r; int mod_off, nmod, curve, xd, fx, nfx, seq_random; } Reg;   /* xd: its SmpSfxDsp in
+                                                            P.xds, -1 none; fx, nfx: its flex envelopes in P.fxs */
 
 typedef struct SfzBuild {
   SmpFont *f;
@@ -231,6 +234,7 @@ typedef struct SfzBuild {
   char default_path[MAX_SPATH];
   int note_offset, octave_offset;
   int16_t cc_init[128];              /* set_ccN: a controller's value before any MIDI sets it, -1 when not given */
+  uint8_t cc_route[128];             /* samplosis_cc_route: a CC also sets its destination CC (+1; 0 none) */
   /* defines: names (with the $) and values, and an open-addressing table of their indices */
   char **def_name, **def_val; int ndef; int *def_slot;
   /* includes */
@@ -261,9 +265,10 @@ typedef struct SfzBuild {
   SmpSfxDsp *xds; int nxd, capxd;              /* the regions' second filters and EQs (add_xdsp) */
   SmpSfFlexEg *fxs; int nfx, capfx, last_fx, last_nfx;   /* their flex envelopes (add_flex); the last set added */
   int swdef;                         /* the instrument's sw_default (the last given), -1 none */
+  int allow_empty;                   /* a preset is allowed to have no regions (an empty Kontakt snapshot) */
   int oom;
   /* presets (sfz_preset): where each starts in regs and its name; none given is one preset named after the file */
-  struct { int start; char name[21]; } *pre; int npre, cappre;
+  struct { int start, swdef; char name[SF_PRESET_NAME]; } *pre; int npre, cappre;
   /* Decent Sampler's knobs, per preset (sfz_set_knobs; index 0 also when no preset was named), and the current
      preset's internal global opcodes: CCs bound to knobs (their default modulators are left out) and no send to the
      shared reverb */
@@ -426,7 +431,7 @@ static void opts_default(Opts *o) {
   o->fil2_type = SMP_FIL_LP; o->cutoff2 = -1; o->fil2_keycenter = 60;
   o->eqf[0] = 50; o->eqf[1] = 500; o->eqf[2] = 5000; o->eqbw[0] = o->eqbw[1] = o->eqbw[2] = 1;   /* sfizz's defaults */
   o->end = o->loop_start = o->loop_end = -1; o->loop_mode = -1;
-  o->trigger = SMP_TRIG_ATTACK; o->hirand = 1;
+  o->trigger = SMP_TRIG_ATTACK; o->hirand = 1; o->seq_random = 0;
   o->sw_lokey = o->sw_hikey = o->sw_last = o->sw_down = o->sw_up = o->sw_previous = o->sw_default = -1;
   o->xfin_lokey = o->xfin_hikey = o->xfout_lokey = o->xfout_hikey = -1;
   o->xfin_lovel = 0; o->xfin_hivel = 0; o->xfout_lovel = 127; o->xfout_hivel = 127;
@@ -889,17 +894,30 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
     else { snprintf(w, sizeof w, "loop_mode=%.40s", v); ignored(p, w); }
     return;
   }
+  if (IS("direction")) {
+    if (ieq(v, "reverse")) o->reverse = 1;
+    else if (ieq(v, "forward")) o->reverse = 0;
+    else { snprintf(w, sizeof w, "direction=%.40s", v); ignored(p, w); }
+    return;
+  }
   /* conditions */
   if (IS("trigger")) {
     if (ieq(v, "attack")) o->trigger = SMP_TRIG_ATTACK;
     else if (ieq(v, "release") || ieq(v, "release_key")) o->trigger = SMP_TRIG_RELEASE;   /* release_key: as release */
     else if (ieq(v, "first")) o->trigger = SMP_TRIG_FIRST;
     else if (ieq(v, "legato")) o->trigger = SMP_TRIG_LEGATO;
+    else if (ieq(v, "ambient")) o->trigger = SMP_TRIG_AMBIENT;
     else { snprintf(w, sizeof w, "trigger=%.40s", v); ignored(p, w); }
     return;
   }
   if (IS("seq_length")) { inum(v, &o->seq_length); return; }
   if (IS("seq_position")) { inum(v, &o->seq_position); return; }
+  if (IS("seq_mode")) {
+    if (ieq(v, "random")) o->seq_random = 1;
+    else if (ieq(v, "cycle")) o->seq_random = 0;
+    else { snprintf(w, sizeof w, "seq_mode=%.40s", v); ignored(p, w); }
+    return;
+  }
   if (IS("lorand")) { num(v, &o->lorand); return; }
   if (IS("hirand")) { num(v, &o->hirand); return; }
   if (IS("sw_lokey")) { key(p, v, &o->sw_lokey); return; }
@@ -967,6 +985,10 @@ static void control_opcode(P *p, const char *nm, const char *v) {
     int k; if (inum(v, &k)) p->octave_offset = clampi(k, -10, 10);
   } else if (cc_suffix(nm, "set_cc") >= 0 || cc_suffix(nm, "set_hdcc") >= 0) {
     cc_opcode(p, NULL, nm, v);
+  } else if (!strcmp(nm, "samplosis_cc_route")) {
+    int a, b, end = 0;
+    if (sscanf(v, "%d %d%n", &a, &b, &end) == 2 && end > 0 && a >= 1 && a <= 127 && b >= 0 && b <= 127)
+      p->cc_route[a] = (uint8_t)(b + 1);
   } else if (!label(nm)) {
     ignored(p, nm);
   }
@@ -1147,6 +1169,23 @@ static int probe_wv(HANDLE h, Info *in) {
   return 1;
 }
 
+/* Native Instruments NCW: 120-byte header, channels, bits, rate and frames (the decoder reads the blocks) */
+static int probe_ncw_bytes(const uint8_t *b, Info *in) {
+  unsigned ch, bits;
+  if (memcmp(b, "\x01\xA8\x9E\xD6", 4) || (b[4] != 0x30 && b[4] != 0x31) ||
+      b[5] != 1 || b[6] || b[7]) return 0;
+  ch = le16(b + 8); bits = le16(b + 10);
+  if (ch < 1 || ch > 8 || !(bits == 8 || bits == 16 || bits == 24 || bits == 32) || !le32(b + 12)) return 0;
+  in->kind = SMP_SRC_DECODED; in->channels = (int)ch; in->rate = le32(b + 12);
+  in->frames = le32(b + 16); in->guessed = 0;
+  return 1;
+}
+static int probe_ncw(HANDLE h, Info *in) {
+  uint8_t b[32];
+  if (!rd_at(h, 0, b, 32)) return 0;
+  return probe_ncw_bytes(b, in);
+}
+
 /* Ogg Vorbis or Opus: the first page's identification header, and the length from the last page's granule */
 static int probe_ogg(HANDLE h, uint64_t size, Info *in) {
   uint8_t b[64], *t;
@@ -1308,6 +1347,30 @@ static void probe(P *p, File *fl) {
   DWORD e = 0;
   path_root(fl->wpath, root, WPATH / 4);
   if (dead_root(p, root)) { fl->status = F_MISSING; return; }
+  if (sf_nkx_is_virtual_w(fl->wpath)) {
+    wchar_t arch[WPATH]; uint8_t hb[32]; size_t got = 0; int ok = 0;
+    if (!sf_nkx_split_w(fl->wpath, arch, WPATH, NULL)) { fl->status = F_UNREADABLE; return; }
+    if (!GetFileAttributesExW(arch, GetFileExInfoStandard, &a)) {
+      e = GetLastError(); give_up_root(p, root, e);
+      fl->status = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || network_error(e) ? F_MISSING : F_UNREADABLE;
+      return;
+    }
+    if (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { fl->status = F_UNREADABLE; return; }
+    fl->size = (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    fl->mtime = (uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+    if ((c = cache_find(p, fl->lw)) != NULL && c->size == fl->size && c->mtime == fl->mtime) {
+      fl->in = c->in; fl->from_cache = 1; fl->status = F_OK; return;
+    }
+    fl->in.pitch = 60; unknown_info(&fl->in); fl->in.pitch = 60;
+    if (!sf_nkx_read_header_w(fl->wpath, hb, 32, &got) || got < 32) { fl->status = F_UNREADABLE; return; }
+    ok = probe_ncw_bytes(hb, &fl->in);
+    if (!ok) { int pitch = fl->in.pitch; unknown_info(&fl->in); fl->in.pitch = pitch; fl->in.guessed = 1; }
+    if (fl->in.kind != SMP_SRC_PCM_FILE) fl->in.kind = SMP_SRC_DECODED;
+    if (fl->in.channels <= 0) fl->in.channels = 2;
+    fl->status = F_OK;
+    InterlockedIncrement((volatile LONG *)&p->probed);
+    return;
+  }
   if (injected(fl->wpath, &e) || !GetFileAttributesExW(fl->wpath, GetFileExInfoStandard, &a)) {
     if (!e) e = GetLastError();
     give_up_root(p, root, e);
@@ -1339,6 +1402,7 @@ static void probe(P *p, File *fl) {
     else if (!memcmp(b, "fLaC", 4) || !memcmp(b, "ID3", 3)) { ok = probe_flac(h, size, &fl->in); if (!ok) ok = probe_mp3(h, size, &fl->in); }
     else if (!memcmp(b, "OggS", 4)) ok = probe_ogg(h, size, &fl->in);
     else if (!memcmp(b, "wvpk", 4)) ok = probe_wv(h, &fl->in);
+    else if (!memcmp(b, "\x01\xA8\x9E\xD6", 4)) ok = probe_ncw(h, &fl->in);
     else if (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0) ok = probe_mp3(h, size, &fl->in);
     if (!ok) { int pitch = fl->in.pitch; unknown_info(&fl->in); fl->in.pitch = pitch; fl->in.guessed = 1; }
     if (fl->in.kind != SMP_SRC_PCM_FILE) fl->in.kind = SMP_SRC_DECODED;
@@ -1900,7 +1964,10 @@ static void finish_region(P *p) {
   double db, fc_raw;
   if (p->collect) { if (o->sample[0]) sample_file(p, o->sample); return; }
   fold_static(p, &p->region);
-  if (o->sw_default >= 0) p->swdef = o->sw_default;
+  if (o->sw_default >= 0) {
+    p->swdef = o->sw_default;
+    if (p->npre > 0) p->pre[p->npre - 1].swdef = o->sw_default;
+  }
   if (!o->sample[0] || p->too_many || p->oom) return;
   if (o->hikey < 0 || o->lokey > 127 || o->hivel < 0 || o->lovel > 127) return;   /* never plays */
   lokey = clampi(o->lokey, 0, 127); hikey = clampi(o->hikey, 0, 127);
@@ -2187,6 +2254,7 @@ static void finish_region(P *p) {
     c->polyphony = (uint16_t)clampi(o->polyphony, 0, 65535);
     c->note_polyphony = (uint16_t)clampi(o->note_polyphony, 0, 65535);
     c->one_shot = (uint8_t)(lm == LOOP_ONESHOT);
+    c->reverse = (uint8_t)(o->reverse != 0);
     c->delay = (float)clampd(o->delay, 0, 100); c->delay_random = (float)clampd(o->delay_random, 0, 100);
     c->amp_random = (float)clampd(o->amp_random, -96, 96); c->pitch_random = (float)clampd(o->pitch_random, 0, 9600);
     c->amp_keytrack = (float)clampd(o->amp_keytrack, -96, 12); c->amp_keycenter = (uint8_t)clampi(o->amp_keycenter, 0, 127);
@@ -2212,6 +2280,7 @@ static void finish_region(P *p) {
     sh = &p->shdr[sid];
     g = &p->regs[p->nr++];
     g->r = r; g->mod_off = moff; g->nmod = nmod; g->curve = curve; g->xd = xd; g->fx = fx; g->nfx = nfx;
+    g->seq_random = o->seq_random;
     g->r.sample = sid;
     g->r.cond.pair = (uint8_t)(ch == 1);
     g->r.gen[53] = (int16_t)(sid < 32767 ? sid : 32767);
@@ -2580,6 +2649,7 @@ static void restart_text(P *p) {
   p->level = LV_NONE;
   p->default_path[0] = 0; p->note_offset = p->octave_offset = 0;
   for (i = 0; i < 128; i++) p->cc_init[i] = -1;
+  memset(p->cc_route, 0, sizeof p->cc_route);
   p->nincludes = 0; p->text_bytes = 0;
   p->swdef = -1;
   memset(p->unbound, 0, sizeof p->unbound); p->no_rev_send = 0;
@@ -2611,6 +2681,7 @@ static void free_parser(P *p) {
 void sfz_header(SfzBuild *p, const char *name) { header(p, name, strlen(name)); }
 void sfz_opcode(SfzBuild *p, const char *name, const char *value) { opcode_at(p, name, strlen(name), value, strlen(value)); }
 void sfz_ignored(SfzBuild *p, const char *name) { ignored(p, name); }
+void sfz_allow_empty(SfzBuild *p) { p->allow_empty = 1; }
 int sfz_cancelled(SfzBuild *p) { return cancelled(p); }
 
 /* the current preset's knobs (Decent Sampler): taken (1) in the second pass only, freed with the font; 0 in the
@@ -2637,8 +2708,9 @@ void sfz_preset(SfzBuild *p, const char *name) {
   memset(p->unbound, 0, sizeof p->unbound); p->no_rev_send = 0;
   if (p->collect) return;
   if (!grow((void **)&p->pre, &p->cappre, p->npre + 1, sizeof *p->pre)) { p->oom = 1; return; }
-  if (L > 20) L = 20;
+  if (L > SF_PRESET_NAME - 1) L = SF_PRESET_NAME - 1;
   p->pre[p->npre].start = p->nr;
+  p->pre[p->npre].swdef = -1;
   memcpy(p->pre[p->npre].name, name, L); p->pre[p->npre].name[L] = 0;
   p->npre++;
 }
@@ -2734,7 +2806,7 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
     snprintf(problem + L, sizeof problem - L, "%s%d sample%s can't be read (first: %s)", L ? "; " : "",
              p->unreadable, p->unreadable == 1 ? "" : "s", p->first_unreadable);
   }
-  if (!p->nr) {
+  if (!p->nr && !p->allow_empty) {
     if (problem[0]) { snprintf(why, (size_t)wcap, "can't play %s: %s", p->root_name, problem); ok = -1; }
     else snprintf(why, (size_t)wcap, "it has no regions with samples");
     goto done;
@@ -2743,7 +2815,19 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
   /* the model: the presets (one unless the feed called sfz_preset) owning the regions in order, the samples, and
      the one block of regions, preset starts,
      modulator lists and velocity curves */
-  if (p->swdef >= 0) for (i = 0; i < p->nr; i++) p->regs[i].r.cond.sw_default = (int8_t)p->swdef;
+  if (p->npre) {
+    int j;
+    for (i = 0; i < p->npre; i++) if (p->pre[i].swdef >= 0) {
+      int e = i + 1 < p->npre ? p->pre[i + 1].start : p->nr;
+      for (j = p->pre[i].start; j < e; j++) p->regs[j].r.cond.sw_default = (int8_t)p->pre[i].swdef;
+    }
+  } else if (p->swdef >= 0) for (i = 0; i < p->nr; i++) p->regs[i].r.cond.sw_default = (int8_t)p->swdef;
+  memcpy(f->cc_route, p->cc_route, sizeof f->cc_route);
+  if (p->nr) {
+    f->rr_random = calloc((size_t)p->nr, 1);
+    if (!f->rr_random) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }
+    for (i = 0; i < p->nr; i++) if (p->regs[i].seq_random) f->rr_random[i] = 1;
+  }
   for (i = 0; i < 128; i++) { f->cc_init[i] = p->cc_init[i]; if (p->cc_init[i] >= 0) f->has_cc_init = 1; }
   /* No send to the shared reverb until the music asks (CC91): SFZ players (sfizz, sforzando) have no reverb of
      their own, so GM's default send of 40 put a reverb on every instrument that its author never heard */
@@ -2753,22 +2837,29 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
     const char *b = p->root_name, *dot = strrchr(b, '.');
     size_t L = dot && dot > b ? (size_t)(dot - b) : strlen(b);
     if (!grow((void **)&p->pre, &p->cappre, 1, sizeof *p->pre)) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }
-    if (L > 20) L = 20;
+    if (L > SF_PRESET_NAME - 1) L = SF_PRESET_NAME - 1;
     p->pre[0].start = 0; memcpy(p->pre[0].name, b, L); p->pre[0].name[L] = 0;
     p->npre = 1;
   }
   f->phdr = calloc((size_t)p->npre + 1, sizeof *f->phdr);
   f->order = calloc((size_t)p->npre, sizeof *f->order);
   f->shdr = calloc((size_t)p->ns + 1, sizeof *f->shdr);
-  f->src = calloc((size_t)p->ns, sizeof *f->src);
+  f->src = calloc((size_t)p->ns + 1, sizeof *f->src);
   if (!f->phdr || !f->order || !f->shdr || !f->src) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }
+  f->preset_names = calloc((size_t)p->npre, sizeof *f->preset_names);
+  if (!f->preset_names) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }
+  f->npreset_names = p->npre;
   for (i = 0; i < p->npre; i++) {               /* bank 0, programs in the order given */
-    memcpy(f->phdr[i].name, p->pre[i].name, sizeof f->phdr[i].name);
+    size_t L = strlen(p->pre[i].name); if (L > sizeof f->phdr[i].name - 1) L = sizeof f->phdr[i].name - 1;
+    memcpy(f->phdr[i].name, p->pre[i].name, L); f->phdr[i].name[L] = 0;
+    memcpy(f->preset_names[i], p->pre[i].name, SF_PRESET_NAME);
     f->phdr[i].program = (uint16_t)i;
   }
   f->nphdr = p->npre;
-  memcpy(f->shdr, p->shdr, (size_t)p->ns * sizeof *f->shdr);
-  memcpy(f->src, p->src, (size_t)p->ns * sizeof *f->src);
+  if (p->ns) {
+    memcpy(f->shdr, p->shdr, (size_t)p->ns * sizeof *f->shdr);
+    memcpy(f->src, p->src, (size_t)p->ns * sizeof *f->src);
+  }
   f->nshdr = p->ns;
   f->paths = p->paths; f->npaths = p->npaths; p->paths = NULL; p->npaths = 0;
   {

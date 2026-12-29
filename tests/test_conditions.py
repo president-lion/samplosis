@@ -123,6 +123,34 @@ def test_round_robin_seq(T):
             assert amps[want] > 0.02 and all(a < 0.005 for j, a in enumerate(amps) if j != want), (i, amps)
 
 
+def test_round_robin_random(T):
+    """seq_mode=random picks randomly, never the same position twice running; the seed repeats it"""
+    regions = ["sample=0 lokey=60 hikey=60 seq_len=3 seq_pos=1 seq_mode=random",
+               "sample=1 lokey=60 hikey=60 seq_len=3 seq_pos=2 seq_mode=random",
+               "sample=2 lokey=60 hikey=60 seq_len=3 seq_pos=3 seq_mode=random"]
+    n = 30
+    ev = []
+    for i in range(n):
+        ev += [on(60, 100, 0.1 * i), off(60, 0.1 * i + 0.07)]
+    def play(seed):
+        s = T.synth(regions, seed=seed)
+        x = T.render(s, "\n".join(ev), 0.1 * n + 0.05)
+        return [heard(x, 0.1 * i + 0.015, 0.1 * i + 0.065)[0] for i in range(n)]
+    got = play(1234)
+    assert all(got[i] != got[i - 1] for i in range(1, n)), got
+    assert len(set(got)) == 3
+    assert play(1234) == got
+
+
+def test_ambient_trigger_starts_without_a_note(lib, T):
+    """trigger=ambient regions sound on their own when the preset loads, and keep playing"""
+    s = T.synth(["sample=0 lokey=120 hikey=120 lovel=1 hivel=5 trigger=ambient amp_veltrack=0"],
+                samples="sample s0 48000 48000 120 sine 300 0.5 loop 0 47999")
+    x = T.render(s, "", 0.5)
+    assert max(abs(x)) > 0.02
+    assert lib.smp_synth_voices(s, None) == 1
+
+
 def test_round_robin_counts_note_ons_not_regions(T):
     """two layers in each step of the same set: the counter still advances once per note-on"""
     s = T.synth(["sample=0 seq_len=2 seq_pos=1", "sample=2 seq_len=2 seq_pos=1",

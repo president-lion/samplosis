@@ -1242,11 +1242,27 @@ int smp_plug_knob_info(Plug *P, int i, SmpKnobInfo *k) { return P->s ? smp_synth
 double smp_plug_knob_get(Plug *P, int i) { return P->s ? smp_synth_knob_get(P->s, i) : 0; }
 void smp_plug_knob_set(Plug *P, int i, double v) { if (P->s) { smp_synth_knob_set(P->s, i, v); mark_dirty(P); } }
 
+/* a KSP scripted preset's UI controls, for the window (sfsynth.c's smp_synth_ksp_ui_*); a change marks the project */
+int smp_plug_ksp_ui_count(Plug *P) { return P->s ? smp_synth_ksp_ui_count(P->s) : 0; }
+int smp_plug_ksp_ui_unlabeled(Plug *P) { return P->s ? smp_synth_ksp_ui_unlabeled(P->s) : 0; }
+int smp_plug_ksp_ui_info(Plug *P, int i, SmpKspUiInfo *info) {
+  return P->s ? smp_synth_ksp_ui_info(P->s, i, info) : 0;
+}
+int smp_plug_ksp_ui_menu_count(Plug *P, int i) { return P->s ? smp_synth_ksp_ui_menu_count(P->s, i) : 0; }
+int smp_plug_ksp_ui_menu_item(Plug *P, int i, int k, char *label, int cap, double *value) {
+  return P->s ? smp_synth_ksp_ui_menu_item(P->s, i, k, label, cap, value) : 0;
+}
+double smp_plug_ksp_ui_get(Plug *P, int i) { return P->s ? smp_synth_ksp_ui_get(P->s, i) : 0; }
+void smp_plug_ksp_ui_set(Plug *P, int i, double v) {
+  if (P->s) { smp_synth_ksp_ui_set(P->s, i, v); mark_dirty(P); }
+}
+
 /* the font's format in words, or NULL for SoundFont 2 and 3 (their text is as it was before other formats came) */
 static const char *font_kind(const SmpFont *f) {
   if (f->is_gig) return "GigaStudio";
   if (f->is_ds) return "Decent Sampler";
   if (f->is_exs) return "EXS";
+  if (f->is_nki) return "Kontakt";
   if (f->is_sfz) return "SFZ";
   if (f->is_dls) return "DLS";
   if (f->is_pack) return "SF2Pack";
@@ -1294,7 +1310,8 @@ static void sf_status(Plug *P, char *out, int cap) {
     if (out[L - 1] == '.') out[L - 1] = 0;  /* statuses end without a full stop; ". " goes between parts */
   }
   k = smp_sf_ignored(f, first, sizeof first);
-  kind = f->is_gig ? "GigaStudio" : f->is_ds ? "Decent Sampler" : f->is_exs ? "EXS" : "SFZ";
+  kind = f->is_gig ? "GigaStudio" : f->is_ds ? "Decent Sampler" : f->is_exs ? "EXS" :
+         f->is_nki ? "Kontakt" : "SFZ";
   if (k > 0 && (L = strlen(out)) + 4 < (size_t)cap)
     snprintf(out + L, (size_t)cap - L, first[0] ? ". Ignored %d %s %s it doesn't support (first: %s)" :
              ". Ignored %d %s %s it doesn't support%s", k, kind, k == 1 ? "setting" : "settings", first);

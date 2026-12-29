@@ -67,20 +67,26 @@ enum { ID_VAL = 100,                          /* + parameter id: its slider or c
        ID_SFSETTINGS, ID_RAWRATE, ID_RAWCH, ID_RAWFMT, ID_RAWEND, ID_FFMPEG, ID_FFBROWSE,
        ID_ZLIST, ID_ZADD, ID_ZREMOVE, ID_ZEXPLODE, ID_ZLO, ID_ZHI, ID_ZVEL, ID_UPDATE, ID_UPDSTATUS,
        ID_BRDIR, ID_BRLIST, ID_BRPREVIEW, ID_BRMAP, ID_BRCANCEL, ID_KEYPAN,
+       ID_KSP_BTN = 470, ID_KSP_BACK, ID_KSP_PREV, ID_KSP_NEXT, ID_KSP_STAT,
        ID_EDIT = 300,                        /* + slider number: the edit box that stands in for it */
        ID_CHAN = 400,                         /* + channel - 1: its preset combo box */
        ID_OUT = 420,                          /* + channel - 1: its output combo box */
-       ID_KNOB = 440 };                       /* + knob: its slider */
-enum { PG_SAMPLER = 0, PG_SETTINGS = 1, PG_FONT = 2, PG_BROWSE = 3, NPAGES = 4 };
-#define PAGE_CTLS 128
-#define PAGE_STOPS 64
+       ID_KNOB = 440,                         /* + knob: its slider */
+       ID_KSP_CTL = 500 };                    /* + slot * 4 + {slider, edit, switch, menu} */
+enum { PG_SAMPLER = 0, PG_SETTINGS = 1, PG_FONT = 2, PG_BROWSE = 3, PG_KONTACT = 4, NPAGES = 5 };
+#define PAGE_CTLS 256
+#define PAGE_STOPS 128
 #define SL_LIMIT (-1)                         /* the slider that isn't a parameter: the cache size limit */
 #define SL_KNOB0 (-2)                         /* SL_KNOB0 - i: the sliders of a Decent Sampler preset's knobs */
 #define SL_ZLO (-100)                         /* the selected sample's Start key and End key */
 #define SL_ZHI (-101)
-#define IS_KNOB(w) ((w) <= SL_KNOB0 && (w) > SL_KNOB0 - NKNOB)
-#define IS_ZONE(w) ((w) == SL_ZLO || (w) == SL_ZHI)
+#define SL_KSP0 (-200)                        /* SL_KSP0 - slot: a Kontakt script control slider */
 #define NKNOB 16                              /* knob sliders on the SoundFont page */
+#define NKSP 44                               /* Kontakt control slots shown on a page (2 columns x 22 rows) */
+#define KSP_Y0 ROW                            /* first row of Kontakt controls: after the header */
+#define IS_KNOB(w) ((w) <= SL_KNOB0 && (w) > SL_KNOB0 - NKNOB)
+#define IS_KSP(w) ((w) <= SL_KSP0 && (w) > SL_KSP0 - NKSP)
+#define IS_ZONE(w) ((w) == SL_ZLO || (w) == SL_ZHI)
 enum { T_REFRESH = 1, T_OPEN = 2 };
 #define WM_DROPPED (WM_APP + 1)
 
@@ -88,6 +94,15 @@ typedef struct { IDropTarget t; struct Gui *g; int ok; } Drop;
 
 /* a value's slider and the edit box that stands in for it while typing */
 typedef struct { HWND tb, ed; int what; char said[96]; bool editing; const struct Gui *gui; } Slider;
+
+/* one visible Kontakt script control (slider, switch or menu) on the Kontakt controls page; its windows are made
+   when the page is first shown and destroyed when it is left */
+typedef struct {
+  int active, idx, kind, created;
+  SmpKspUiInfo info;
+  HWND label, tb, ed, chk, combo;
+  Slider sl;
+} KspSlot;
 
 typedef struct { wchar_t *path; int kind; } BrItem;   /* a line of the file browser */
 
@@ -100,6 +115,10 @@ typedef struct Gui {
   HWND sample, status, settings;
   HWND val[SMP_NALLPARAMS];                   /* each parameter's slider or combo box */
   Slider sl[SMP_NALLPARAMS + 1 + NKNOB + 2]; int nsl;
+  KspSlot ks[NKSP];                           /* Kontakt script controls on the Kontakt controls page */
+  HWND kspbtn, kspback, kspprev, kspnext, kspstat;
+  int ksp_has, ksp_count, ksp_pages, ksp_page, ksp_force, ksp_nbase;
+  uint64_t ksp_key;
   Slider *sl_of[SMP_NALLPARAMS];              /* a parameter's slider, or NULL (a choice) */
   IAccPropServices *aps;                      /* the words a screen reader reads for a slider; NULL: numbers */
   HWND stretcher, keeptone, declick, keypan, dir, dirbrowse, used, clear, back;
@@ -227,6 +246,12 @@ static int knob_of(const Slider *s, SmpKnobInfo *k) {
   return g && g->P && smp_plug_knob_info(g->P, SL_KNOB0 - s->what, k);
 }
 static bool knob_whole(const SmpKnobInfo *k) { return k->vtype != SF_KV_FLOAT; }
+static const KspSlot *ksp_slot_of(const Slider *s) {
+  const Gui *g = s->gui; int i;
+  if (!g || !IS_KSP(s->what)) return NULL;
+  i = SL_KSP0 - s->what;
+  return i >= 0 && i < NKSP && s == &g->ks[i].sl ? &g->ks[i] : NULL;
+}
 
 static void sl_range(const Slider *s, double *lo, double *hi, double *step) {
   const SmpParamInfo *pi;
@@ -238,12 +263,28 @@ static void sl_range(const Slider *s, double *lo, double *hi, double *step) {
     *lo = k.lo; *hi = k.hi; *step = knob_whole(&k) ? 1 : (k.hi - k.lo) / 100;
     return;
   }
+  if (IS_KSP(s->what)) {                        /* a Kontakt script slider or knob */
+    const KspSlot *k = ksp_slot_of(s);
+    if (!k || !k->active) { *lo = 0; *hi = 1; *step = 0.01; return; }
+    if (!(k->info.hi > k->info.lo)) { *lo = k->info.lo; *hi = k->info.lo + 1; *step = 1; return; }
+    *lo = k->info.lo; *hi = k->info.hi;
+    if (k->info.is_int) {
+      double span = *hi - *lo;
+      *step = span > 10000.0 ? floor(span / 20.0 + 0.5) : floor(span / 100.0 + 0.5);
+      if (*step < 1.0) *step = 1.0;
+    } else {
+      *step = (*hi - *lo) / 100.0;
+      if (*step < 1e-9) *step = 1e-9;
+    }
+    return;
+  }
   pi = smp_param_info(s->what);
   *lo = pi->lo; *hi = pi->hi; *step = pi->kind == SMP_K_MS ? 10 : 1;
 }
 static double sl_get(Gui *g, const Slider *s) {
   SmpSettings st;
   if (IS_KNOB(s->what)) return smp_plug_knob_get(g->P, SL_KNOB0 - s->what);
+  if (IS_KSP(s->what)) { const KspSlot *k = ksp_slot_of(s); return k && k->active ? smp_plug_ksp_ui_get(g->P, k->idx) : 0; }
   if (IS_ZONE(s->what)) {
     int a, b, c, d;
     smp_plug_zone_range(g->P, smp_plug_zone_selected(g->P), &a, &b, &c, &d);
@@ -255,6 +296,12 @@ static double sl_get(Gui *g, const Slider *s) {
 }
 static void sl_text(const Slider *s, double v, char *out, int cap) {
   if (IS_KNOB(s->what)) { SmpKnobInfo k; if (knob_of(s, &k)) smp_knob_text(&k, v, out, cap); else if (cap > 0) out[0] = 0; }
+  else if (IS_KSP(s->what)) {
+    const KspSlot *k = ksp_slot_of(s);
+    if (cap <= 0) return;
+    if ((k && k->info.is_int) || fabs(v - floor(v + 0.5)) < 1e-9) snprintf(out, (size_t)cap, "%.0f", v);
+    else snprintf(out, (size_t)cap, "%.9g", v);
+  }
   else if (IS_ZONE(s->what)) {                 /* a note in every octave reads "every C" on both */
     int pc = smp_plug_zone_key_class(s->gui->P, smp_plug_zone_selected(s->gui->P));
     if (pc) { char n[80]; smp_note_class_name(pc, n, sizeof n); snprintf(out, (size_t)cap, "every %s", n); }
@@ -265,6 +312,15 @@ static void sl_text(const Slider *s, double v, char *out, int cap) {
 static int sl_parse(const Slider *s, const char *t, double *v) {
   char *e;
   if (IS_KNOB(s->what)) { SmpKnobInfo k; return knob_of(s, &k) && smp_knob_parse(&k, t, v); }
+  if (IS_KSP(s->what)) {
+    const KspSlot *k = ksp_slot_of(s);
+    while (*t == ' ' || *t == '\t') t++;
+    *v = strtod(t, &e);
+    while (*e == ' ' || *e == '\t') e++;
+    if (e == t || *e || !(*v == *v) || fabs(*v) > 1e300) return 0;
+    if (k && k->info.is_int) *v = floor(*v + 0.5);
+    return 1;
+  }
   if (IS_ZONE(s->what)) return smp_value_parse(SMP_P_NOTE_LO, t, v);
   if (s->what != SL_LIMIT) return smp_value_parse(s->what, t, v);
   *v = strtod(t, &e);
@@ -295,6 +351,10 @@ static void sl_set(Gui *g, Slider *s, double v) {
   if (v < lo) v = lo;                            /* past either end it stays at the end */
   if (v > hi) v = hi;
   if (IS_KNOB(s->what)) smp_plug_knob_set(g->P, SL_KNOB0 - s->what, v);
+  else if (IS_KSP(s->what)) {
+    const KspSlot *k = ksp_slot_of(s);
+    if (k && k->active) smp_plug_ksp_ui_set(g->P, k->idx, v);
+  }
   else if (IS_ZONE(s->what)) {                   /* every picked sample; a key past the other end takes it along */
     int t[SMP_MULTI_MAX], nt = zone_targets(g, t), j, a, b, c, d, k = (int)floor(v + 0.5);
     if (!nt) { beep(); return; }                 /* no sample to set it for */
@@ -320,6 +380,7 @@ static void sl_nudge(Gui *g, Slider *s, double by) {
   int kind = s->what <= SL_LIMIT ? -1 : smp_param_info(s->what)->kind;
   bool whole = kind == SMP_K_NOTE || kind == SMP_K_SEMI || kind == SMP_K_CENT || kind == SMP_K_COUNT || kind == SMP_K_PAN;
   if (IS_KNOB(s->what)) { SmpKnobInfo k; whole = knob_of(s, &k) && knob_whole(&k); }
+  if (IS_KSP(s->what)) { const KspSlot *k = ksp_slot_of(s); whole = k && k->info.is_int; }
   if (IS_ZONE(s->what)) whole = true;
   sl_range(s, &lo, &hi, &step);
   step *= fabs(by);
@@ -1008,6 +1069,223 @@ static void sf_choose(Gui *g, int id, int k) {
   sf_show(g);
 }
 
+/* ---- the Kontakt controls page ---- */
+static HWND raw_ctl(Gui *g, const wchar_t *cls, const wchar_t *text, DWORD style, int x, int y, int w, int h,
+                    int id);
+static uint64_t ksp_hash_bytes(uint64_t h, const void *p, size_t n) {
+  const unsigned char *b = (const unsigned char *)p;
+  while (n--) { h ^= *b++; h *= 1099511628211ull; }
+  return h;
+}
+static uint64_t ksp_hash_num(uint64_t h, double v) {
+  unsigned char b[sizeof v]; memcpy(b, &v, sizeof v); return ksp_hash_bytes(h, b, sizeof b);
+}
+static uint64_t ksp_hash_key(Gui *g, int n) {
+  uint64_t h = 1469598103934665603ull; int i;
+  h = ksp_hash_bytes(h, &n, sizeof n);
+  for (i = 0; i < n; i++) {
+    SmpKspUiInfo inf;
+    if (!smp_plug_ksp_ui_info(g->P, i, &inf)) continue;
+    h = ksp_hash_bytes(h, inf.label, strlen(inf.label));
+    h = ksp_hash_bytes(h, inf.name, strlen(inf.name));
+    h = ksp_hash_bytes(h, inf.script_title, strlen(inf.script_title));
+    h = ksp_hash_bytes(h, &inf.kind, sizeof inf.kind);
+    h = ksp_hash_bytes(h, &inf.script, sizeof inf.script);
+    h = ksp_hash_bytes(h, &inf.is_int, sizeof inf.is_int);
+    h = ksp_hash_num(h, inf.lo); h = ksp_hash_num(h, inf.hi);
+    if (inf.kind == SMP_KSP_UI_MENU) {
+      int mc = smp_plug_ksp_ui_menu_count(g->P, i), j;
+      h = ksp_hash_bytes(h, &mc, sizeof mc);
+      for (j = 0; j < mc; j++) {
+        char lab[128] = ""; double v = 0;
+        if (smp_plug_ksp_ui_menu_item(g->P, i, j, lab, sizeof lab, &v)) {
+          h = ksp_hash_bytes(h, lab, strlen(lab)); h = ksp_hash_num(h, v);
+        }
+      }
+    }
+  }
+  return h;
+}
+static void ksp_apply_visibility(Gui *g) {
+  int i;
+  for (i = 0; i < NKSP; i++) {
+    KspSlot *k = &g->ks[i];
+    int show = g->page == PG_KONTACT && k->active && k->created;
+    if (!show) {
+      if (k->created) {
+        if (k->sl.editing) edit_end(g, &k->sl, true, false);
+        ShowWindow(k->label, SW_HIDE);
+        ShowWindow(k->tb, SW_HIDE);
+        ShowWindow(k->ed, SW_HIDE);
+        ShowWindow(k->chk, SW_HIDE);
+        ShowWindow(k->combo, SW_HIDE);
+      }
+      continue;
+    }
+    if (k->kind == SMP_KSP_UI_SLIDER) {
+      ShowWindow(k->label, SW_SHOW);
+      ShowWindow(k->chk, SW_HIDE); ShowWindow(k->combo, SW_HIDE);
+      ShowWindow(k->sl.editing ? k->ed : k->tb, SW_SHOW);
+      ShowWindow(k->sl.editing ? k->tb : k->ed, SW_HIDE);
+    } else if (k->kind == SMP_KSP_UI_SWITCH) {
+      ShowWindow(k->label, SW_HIDE);
+      ShowWindow(k->tb, SW_HIDE); ShowWindow(k->ed, SW_HIDE); ShowWindow(k->combo, SW_HIDE);
+      ShowWindow(k->chk, SW_SHOW);
+    } else {
+      ShowWindow(k->label, SW_SHOW);
+      ShowWindow(k->tb, SW_HIDE); ShowWindow(k->ed, SW_HIDE); ShowWindow(k->chk, SW_HIDE);
+      ShowWindow(k->combo, SW_SHOW);
+    }
+  }
+}
+/* the Kontakt page's controls are made on demand: hidden controls cost no window handles on other pages */
+static int ksp_ensure_controls(Gui *g, int i) {
+  KspSlot *k = &g->ks[i];
+  int col = i & 1, row = i / 2, x = col ? 384 : 8, lw = col ? 150 : 120, cw = col ? 202 : 236;
+  int yy = KSP_Y0 + row * ROW;
+  if (k->created) return 1;
+  k->label = raw_ctl(g, L"STATIC", L"", SS_LEFT, x, yy + 4, lw, 20, -1);
+  k->sl.what = SL_KSP0 - i; k->sl.gui = g; k->sl.editing = false; k->sl.said[0] = 0;
+  k->sl.ed = raw_ctl(g, L"EDIT", L"", ES_AUTOHSCROLL, x + lw + 4, yy, cw, 24, ID_KSP_CTL + i * 4 + 1);
+  if (k->sl.ed) SendMessageW(k->sl.ed, EM_SETLIMITTEXT, 60, 0);
+  k->sl.tb = raw_ctl(g, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_BOTH,
+                     x + lw + 4, yy, cw, 24, ID_KSP_CTL + i * 4);
+  k->ed = k->sl.ed; k->tb = k->sl.tb;
+  k->chk = raw_ctl(g, L"BUTTON", L"", WS_TABSTOP | BS_AUTOCHECKBOX, x, yy, col ? 352 : 360, 24,
+                   ID_KSP_CTL + i * 4 + 2);
+  k->combo = raw_ctl(g, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, x + lw + 4, yy, cw, 200,
+                     ID_KSP_CTL + i * 4 + 3);
+  k->created = k->label && k->sl.ed && k->sl.tb && k->chk && k->combo;
+  return k->created;
+}
+static void ksp_destroy_controls(Gui *g) {
+  int i, any = 0;
+  for (i = 0; i < NKSP; i++) {
+    KspSlot *k = &g->ks[i];
+    if (!k->created) continue;
+    any = 1;
+    if (k->sl.editing) edit_end(g, &k->sl, true, false);
+    if (k->label) DestroyWindow(k->label);
+    if (k->sl.tb) DestroyWindow(k->sl.tb);
+    if (k->sl.ed) DestroyWindow(k->sl.ed);
+    if (k->chk) DestroyWindow(k->chk);
+    if (k->combo) DestroyWindow(k->combo);
+    k->label = k->sl.tb = k->sl.ed = k->chk = k->combo = NULL;
+    k->tb = k->ed = NULL; k->created = 0; k->active = 0; k->idx = -1;
+    k->sl.editing = false; k->sl.said[0] = 0;
+  }
+  if (any) g->norder[PG_KONTACT] = g->ksp_nbase;
+}
+static void ksp_rebuild(Gui *g, int n) {
+  int i, pages = (n + NKSP - 1) / NKSP; HWND shown;
+  if (pages < 1) pages = 1;
+  if (g->ksp_page >= pages) g->ksp_page = pages - 1;
+  if (g->ksp_page < 0) g->ksp_page = 0;
+  g->ksp_count = n; g->ksp_pages = pages;
+  for (i = 0; i < NKSP; i++) if (g->ks[i].created && g->ks[i].sl.editing) edit_end(g, &g->ks[i].sl, true, false);
+  g->norder[PG_KONTACT] = g->ksp_nbase;
+  for (i = 0; i < NKSP; i++) {
+    KspSlot *k = &g->ks[i];
+    int idx = g->ksp_page * NKSP + i;
+    char label[280];
+    k->active = 0; k->idx = -1;
+    if (idx >= n) continue;
+    if (!smp_plug_ksp_ui_info(g->P, idx, &k->info)) continue;
+    if (!ksp_ensure_controls(g, i)) continue;
+    k->active = 1; k->idx = idx; k->kind = k->info.kind;
+    if (k->info.script_title[0] && strcmp(k->info.label, k->info.script_title))
+      snprintf(label, sizeof label, "%s: %s", k->info.script_title, k->info.label);
+    else snprintf(label, sizeof label, "%s", k->info.label);
+    if (k->kind == SMP_KSP_UI_SLIDER) {
+      Slider *s = &k->sl; double lo, hi, step, ns;
+      set_text(k->label, label);
+      annotate(g, s->tb, PROPID_ACC_NAME, label);
+      annotate(g, s->ed, PROPID_ACC_NAME, label);
+      sl_range(s, &lo, &hi, &step);
+      ns = step > 0 ? floor((hi - lo) / step + 0.5) : 1;
+      if (ns < 1) ns = 1; if (ns > 1000) ns = 1000;
+      SendMessageW(s->tb, TBM_SETRANGEMIN, FALSE, 0);
+      SendMessageW(s->tb, TBM_SETRANGEMAX, FALSE, (LPARAM)ns);
+      SendMessageW(s->tb, TBM_SETPAGESIZE, 0, 10);
+      s->said[0] = 0;
+      sl_show(g, s, true);
+      shown = s->tb;
+    } else if (k->kind == SMP_KSP_UI_SWITCH) {
+      wchar_t w[280]; MultiByteToWideChar(CP_UTF8, 0, label, -1, w, 280);
+      SetWindowTextW(k->chk, w);
+      SendMessageW(k->chk, BM_SETCHECK, k->info.value != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+      shown = k->chk;
+    } else {
+      int mc = smp_plug_ksp_ui_menu_count(g->P, idx), j, sel = -1;
+      set_text(k->label, label);
+      annotate(g, k->combo, PROPID_ACC_NAME, label);
+      SendMessageW(k->combo, CB_RESETCONTENT, 0, 0);
+      for (j = 0; j < mc; j++) {
+        char il[128] = ""; double v = 0;
+        if (!smp_plug_ksp_ui_menu_item(g->P, idx, j, il, sizeof il, &v)) continue;
+        cb_add(k->combo, il);
+        if (sel < 0 && fabs(v - k->info.value) < 1e-9) sel = j;
+      }
+      SendMessageW(k->combo, CB_SETCURSEL, (WPARAM)sel, 0);
+      shown = k->combo;
+    }
+    if (g->norder[PG_KONTACT] < PAGE_STOPS) g->order[PG_KONTACT][g->norder[PG_KONTACT]++] = shown;
+  }
+  ksp_apply_visibility(g);
+  {
+    HWND f = GetFocus();
+    if (f && IsChild(g->win, f) && !IsWindowVisible(f) && g->page == PG_KONTACT) focus(g->kspback);
+  }
+}
+static void ksp_sync(Gui *g) {
+  int i;
+  for (i = 0; i < NKSP; i++) {
+    KspSlot *k = &g->ks[i];
+    SmpKspUiInfo inf;
+    if (!k->active || !k->created || !smp_plug_ksp_ui_info(g->P, k->idx, &inf)) continue;
+    k->info = inf;
+    if (k->kind == SMP_KSP_UI_SLIDER) {
+      if (!k->sl.editing) sl_show(g, &k->sl, false);
+    } else if (k->kind == SMP_KSP_UI_SWITCH) {
+      LRESULT want = inf.value != 0 ? BST_CHECKED : BST_UNCHECKED;
+      if (SendMessageW(k->chk, BM_GETCHECK, 0, 0) != want) SendMessageW(k->chk, BM_SETCHECK, want, 0);
+    } else {
+      int mc = smp_plug_ksp_ui_menu_count(g->P, k->idx), j, sel = -1;
+      for (j = 0; j < mc; j++) {
+        double v = 0;
+        if (smp_plug_ksp_ui_menu_item(g->P, k->idx, j, NULL, 0, &v) && fabs(v - inf.value) < 1e-9) { sel = j; break; }
+      }
+      if ((int)SendMessageW(k->combo, CB_GETCURSEL, 0, 0) != sel)
+        SendMessageW(k->combo, CB_SETCURSEL, (WPARAM)sel, 0);
+    }
+  }
+}
+static void ksp_refresh(Gui *g) {
+  int n = smp_plug_ksp_ui_count(g->P), has = n > 0, unlabeled;
+  uint64_t key;
+  char st[200];
+  if (g->ksp_has != has) {
+    g->ksp_has = has;
+    if (g->page == PG_FONT) {
+      ShowWindow(g->kspbtn, has ? SW_SHOW : SW_HIDE);
+      if (!has && GetFocus() == g->kspbtn) focus(g->sfmode);
+    }
+  }
+  if (g->page != PG_KONTACT) { ksp_destroy_controls(g); return; }
+  key = ksp_hash_key(g, n);
+  if (g->ksp_force || key != g->ksp_key || n != g->ksp_count) {
+    g->ksp_force = 0; g->ksp_key = key;
+    ksp_rebuild(g, n);
+  } else ksp_sync(g);
+  unlabeled = smp_plug_ksp_ui_unlabeled(g->P);
+  if (!n) snprintf(st, sizeof st, "No controls");
+  else if (unlabeled) snprintf(st, sizeof st, "%d controls, page %d of %d, %d unlabeled hidden",
+                               n, g->ksp_page + 1, g->ksp_pages, unlabeled);
+  else snprintf(st, sizeof st, "%d controls, page %d of %d", n, g->ksp_page + 1, g->ksp_pages);
+  set_text(g->kspstat, st);
+  ksp_apply_visibility(g);
+}
+
 static void show_page(Gui *g, int page, HWND to);
 static void file_list(Gui *g, int kind, bool rescan);
 static void br_leave(Gui *g, HWND to);
@@ -1024,23 +1302,26 @@ static void refresh(Gui *g) {
   }
   if (g->P->e) smp_multi_collect(g->P->e, !g->P->active);   /* replaced samples (all, when nothing processes) */
   if (g->page == PG_BROWSE && smp_plug_plays(g->P)) br_leave(g, NULL);   /* the SoundFont plays now: no Add samples */
-  if (g->page != PG_SETTINGS && g->page != PG_BROWSE && g->page != (smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER)) {
+  if (g->page != PG_SETTINGS && g->page != PG_BROWSE &&
+      !(g->page == PG_KONTACT && smp_plug_plays(g->P)) &&
+      g->page != (smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER)) {
     show_page(g, smp_plug_plays(g->P) ? PG_FONT : PG_SAMPLER, NULL);   /* the tab follows what plays (it refreshes) */
     return;
   }
   show_sample(g);
   zones_show(g);
-  if (g->page != PG_SETTINGS) file_list(g, g->page == PG_FONT, false);
+  if (g->page == PG_SAMPLER || g->page == PG_FONT) file_list(g, g->page == PG_FONT, false);
   for (id = 0; id < SMP_NALLPARAMS; id++) show_param(g, id, false);
   show_status(g);
   if (g->page == PG_FONT) sf_show(g);
   if (g->page == PG_SETTINGS) show_settings(g);
+  if (g->page != PG_SETTINGS) ksp_refresh(g);
 }
 
 /* the SoundFont page's kinds: every instrument format the SoundFont player opens, for the File combo box and drops
    (Browse's filter below lists the same) */
 static const wchar_t *const font_exts[] = {L".sf2", L".sf3", L".sf4", L".sf2pack", L".sbk", L".dls", L".gig", L".sfz",
-                                           L".dspreset", L".dslibrary", L".exs"};
+                                           L".dspreset", L".dslibrary", L".exs", L".nki", L".nksn"};
 static bool font_name(const wchar_t *n) {
   const wchar_t *dot = wcsrchr(n, L'.'); size_t i;
   if (!dot) return false;
@@ -1122,7 +1403,7 @@ typedef struct {
 } FileKind;
 static const FileKind kinds[2] = {
   {smp_plug_sample_path, audio_name, NULL, L"Load a sample"},             /* filter: audio_filter() */
-  {smp_plug_font_path, font_name, L"SoundFonts and instruments\0*.sf2;*.sf3;*.sf4;*.sf2pack;*.sbk;*.dls;*.gig;*.sfz;*.dspreset;*.dslibrary;*.exs\0All files\0*.*\0",
+  {smp_plug_font_path, font_name, L"SoundFonts and instruments\0*.sf2;*.sf3;*.sf4;*.sf2pack;*.sbk;*.dls;*.gig;*.sfz;*.dspreset;*.dslibrary;*.exs;*.nki;*.nksn\0All files\0*.*\0",
    L"Load a SoundFont"},
 };
 
@@ -1609,6 +1890,7 @@ static void keep_focus(Gui *g) {
 
 /* a window that shows on the page: one of its own, and not one its SoundFont mode hides */
 static bool shows_on(Gui *g, int page, HWND h) {
+  if (page == PG_FONT && h == g->kspbtn && !g->ksp_has) return false;
   return in_list(g->all[page], g->nall[page], h) && !(page == PG_FONT && mode_hides(g, h));
 }
 /* Shows a page. The focus goes to `to`, or, when it was on one of ours that won't show, to the page's first control
@@ -1619,6 +1901,7 @@ static void show_page(Gui *g, int page, HWND to) {
   if (page == PG_SETTINGS) { rescan_used(g); find_ffmpeg(g, 0); show_settings(g); }
   if (page == PG_FONT) { SfCfg c; sf_cfg(g, &c); g->sf_one = c.one != 0; }
   if (g->page == PG_BROWSE && page != PG_BROWSE && g->br_playing[0]) { smp_plug_preview(g->P, NULL); g->br_playing[0] = 0; }
+  if (page == PG_KONTACT) g->ksp_force = 1;
   g->page = page;
   if (page == PG_SAMPLER || page == PG_FONT) {   /* the tab control shows the page's tab */
     int k = page == PG_FONT ? 1 : 0;
@@ -1651,6 +1934,14 @@ static void click(Gui *g, int id) {
     case ID_KEYPAN: set_keypan(g); break;
     case ID_ZREMOVE: zone_remove(g); break;
     case ID_ZEXPLODE: zone_explode(g); break;
+    case ID_KSP_BTN: show_page(g, PG_KONTACT, NULL); break;
+    case ID_KSP_BACK: show_page(g, PG_FONT, g->kspbtn); break;
+    case ID_KSP_PREV:
+      if (g->ksp_page > 0) { g->ksp_page--; g->ksp_force = 1; ksp_refresh(g); } else beep();
+      break;
+    case ID_KSP_NEXT:
+      if (g->ksp_page + 1 < g->ksp_pages) { g->ksp_page++; g->ksp_force = 1; ksp_refresh(g); } else beep();
+      break;
     case ID_SFBROWSE: browse_file(g, 1); break;
     case ID_SETTINGS: case ID_SFSETTINGS: show_page(g, PG_SETTINGS, NULL); break;
     case ID_BACK:                             /* to the main page that plays, on its Settings button */
@@ -1669,6 +1960,7 @@ static void click(Gui *g, int id) {
 static Slider *slider_of(Gui *g, HWND h) {
   int i;
   for (i = 0; i < g->nsl; i++) if (g->sl[i].tb == h || g->sl[i].ed == h) return &g->sl[i];
+  for (i = 0; i < NKSP; i++) if (g->ks[i].created && (g->ks[i].sl.tb == h || g->ks[i].sl.ed == h)) return &g->ks[i].sl;
   return NULL;
 }
 
@@ -1779,6 +2071,24 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       } else if (code == CBN_SELCHANGE && (id == ID_SFMODE || id == ID_SFPRESET || id == ID_SFCHANNEL ||
                                            (id >= ID_CHAN && id < ID_CHAN + NCH) || (id >= ID_OUT && id < ID_OUT + NCH))) {
         sf_choose(g, id, (int)SendMessageW((HWND)l, CB_GETCURSEL, 0, 0));
+      } else if (code == CBN_SELCHANGE && id >= ID_KSP_CTL && id < ID_KSP_CTL + NKSP * 4 &&
+                 (id - ID_KSP_CTL) % 4 == 3) {
+        int slot = (id - ID_KSP_CTL) / 4, k = (int)SendMessageW((HWND)l, CB_GETCURSEL, 0, 0);
+        if (slot < NKSP && g->ks[slot].active && k >= 0) {
+          double v = 0;
+          if (smp_plug_ksp_ui_menu_item(g->P, g->ks[slot].idx, k, NULL, 0, &v)) {
+            smp_plug_ksp_ui_set(g->P, g->ks[slot].idx, v);
+            ksp_refresh(g);
+          }
+        }
+      } else if (code == BN_CLICKED && id >= ID_KSP_CTL && id < ID_KSP_CTL + NKSP * 4 &&
+                 (id - ID_KSP_CTL) % 4 == 2) {
+        int slot = (id - ID_KSP_CTL) / 4;
+        if (slot < NKSP && g->ks[slot].active) {
+          LRESULT chk = SendMessageW((HWND)l, BM_GETCHECK, 0, 0);
+          smp_plug_ksp_ui_set(g->P, g->ks[slot].idx, chk == BST_CHECKED ? 1 : 0);
+          ksp_refresh(g);
+        }
       } else if (code == LBN_SELCHANGE && id == ID_ZLIST) {   /* samples picked in the list */
         zones_taken(g);
       } else if (code == LBN_SELCHANGE && id == ID_BRLIST) {  /* the browser's cursor moved: its preview */
@@ -1829,6 +2139,16 @@ static HWND ctl(Gui *g, int page, const wchar_t *cls, const wchar_t *text, DWORD
     if (g->norder[page] < PAGE_STOPS) g->order[page][g->norder[page]++] = c;
   }
   return c;                                   /* hidden: the page shows it (show_page) */
+}
+/* a control the Kontakt page shows and hides itself (not in a page's all[] list) */
+static HWND raw_ctl(Gui *g, const wchar_t *cls, const wchar_t *text, DWORD style, int x, int y, int w, int h,
+                    int id) {
+  HWND c = CreateWindowExW(!wcscmp(cls, L"EDIT") ? WS_EX_CLIENTEDGE : 0, cls, text, WS_CHILD | style,
+                           x, y, w, h, g->win, (HMENU)(INT_PTR)id, module(), NULL);
+  if (!c) return NULL;
+  SendMessageW(c, WM_SETFONT, (WPARAM)g->font, FALSE);
+  if (!wcscmp(cls, L"EDIT") || (style & WS_TABSTOP)) SetWindowSubclass(c, ctl_proc, (UINT_PTR)id, (DWORD_PTR)g);
+  return c;
 }
 /* a label, then its control: the order a screen reader names it by */
 static HWND labelled(Gui *g, int page, const char *label, const wchar_t *cls, DWORD style, int x, int y, int lw, int cw, int ch, int id) {
@@ -2052,6 +2372,21 @@ static bool build(Gui *g, HWND parent) {
   g->sfstatus_lab = g->all[PG_FONT][g->nall[PG_FONT] - 2];
   y += ROW;
   g->sfsettings = ctl(g, PG_FONT, L"BUTTON", L"Settings", T | BS_PUSHBUTTON, 132, y, 100, 26, ID_SFSETTINGS);
+  g->kspbtn = ctl(g, PG_FONT, L"BUTTON", L"Kontakt controls", T | BS_PUSHBUTTON, 240, y, 150, 26, ID_KSP_BTN);
+
+  /* Kontakt script controls: one page per set of visible controls, grouped in script order */
+  y = 8;
+  g->kspback = ctl(g, PG_KONTACT, L"BUTTON", L"Back", T | BS_PUSHBUTTON, 8, y, 90, 26, ID_KSP_BACK);
+  g->kspprev = ctl(g, PG_KONTACT, L"BUTTON", L"Previous", T | BS_PUSHBUTTON, 104, y, 100, 26, ID_KSP_PREV);
+  g->kspnext = ctl(g, PG_KONTACT, L"BUTTON", L"Next", T | BS_PUSHBUTTON, 210, y, 90, 26, ID_KSP_NEXT);
+  g->kspstat = labelled(g, PG_KONTACT, "Controls", L"EDIT", T | ES_AUTOHSCROLL | ES_READONLY, 308, y, 70,
+                        W_WIDTH - 308 - 70 - 4 - 8, 24, ID_KSP_STAT);
+  g->ksp_nbase = g->norder[PG_KONTACT];
+  for (id = 0; id < NKSP; id++) {
+    KspSlot *k = &g->ks[id];
+    memset(k, 0, sizeof *k); k->idx = -1;
+    k->sl.what = SL_KSP0 - id; k->sl.gui = g;
+  }
 
   /* Settings */
   y = 8;

@@ -3,7 +3,8 @@
       A-law, mu-law, ADPCM) in RIFF, RIFX, RF64 and Wave64 containers, and AIFF and AIFF-C, all through dr_wav; FLAC
       through dr_flac; MP3 through dr_mp3; Ogg Vorbis through stb_vorbis. All four are public domain (or MIT-0),
       single files in decode/ (dr_libs 8159355, stb 003501f). CAF (Apple's Core Audio Format) with PCM or float
-      audio is read here.
+      audio is read here. Native Instruments' NCW (Kontakt's compressed sample format) is read here too: delta
+      or truncated blocks, optional mid/side and 32-bit float, decoded to the same floats.
    2. the library decoders, picked by the first bytes too: Opus (an Ogg file whose first packet is OpusHead) through
       opusfile, libopus and libogg; WavPack ("wvpk"); Monkey's Audio ("MAC ") through the C++ SDK behind
       codecs/mac_shim.cpp. All are BSD licensed and vendored in codecs/ (each folder's VERSION.txt names the
@@ -41,6 +42,7 @@
 #include "decode.h"
 #include "mfdecode.h"
 #include "ffdecode.h"
+#include "sfnkx.h"
 
 /* The size limit, in one place for every decoder: 2 GiB of decoded float. A long recording still fits; anything
    bigger is refused with TOO_LONG. */
@@ -78,7 +80,7 @@ static const wchar_t *const audio_ext[] = {
   L".wav", L".flac", L".mp3", L".ogg", L".aif", L".aiff", L".aifc", L".w64", L".rf64", L".caf", L".raw", L".pcm",
   L".opus", L".wv", L".ape", L".m4a", L".aac", L".mp4", L".wma", L".ac3", L".amr", L".3gp", L".alac",
   L".dsf", L".dff", L".tta", L".mka", L".webm", L".au", L".snd", L".mpc", L".spx", L".oga", L".m4b", L".eac3",
-  L".dts", L".mlp", L".thd", L".voc", L".mov", L".mkv"};
+  L".dts", L".mlp", L".thd", L".voc", L".mov", L".mkv", L".ncw"};
 int smp_audio_extensions(const wchar_t ***list) {
   *list = (const wchar_t **)audio_ext;
   return (int)(sizeof audio_ext / sizeof audio_ext[0]);
@@ -194,6 +196,155 @@ static float *caf_read(const unsigned char *b, size_t len, unsigned *ch, unsigne
     at = body + (size_t)size;
   }
   snprintf(err, (size_t)cap, "it's a CAF file without its audio, or it's cut short");
+  return NULL;
+}
+
+/* NCW: Native Instruments' compressed WAV (Kontakt). A 120-byte header, a block offset table, then groups of up to
+   512 frames: per channel a 16-byte block header and either packed deltas from a base sample, packed narrower
+   samples, or raw bitsPerSample samples. Flags say mid/side stereo (1) and 32-bit float (2). The layout comes from
+   the public description in the ncw crate (monomadic/ncw). */
+static int32_t ncw_signed(uint32_t raw, int bits) {
+  uint32_t mask = bits >= 32 ? 0xFFFFFFFFu : (1u << bits) - 1;
+  raw &= mask;
+  if (bits < 32 && (raw & (1u << (bits - 1)))) raw |= ~mask;
+  return (int32_t)raw;
+}
+
+static int ncw_unpack(const unsigned char *d, size_t n, int bits, int32_t *out, int want) {
+  uint64_t acc = 0, mask = bits == 32 ? 0xFFFFFFFFull : (1ull << bits) - 1;
+  size_t at = 0; int have = 0, got = 0;
+  while (got < want) {
+    while (have < bits && at < n) { acc |= (uint64_t)d[at++] << have; have += 8; }
+    if (have < bits) break;
+    out[got++] = ncw_signed((uint32_t)(acc & mask), bits);
+    acc >>= bits; have -= bits;
+  }
+  return got;
+}
+
+static float *ncw_read(const unsigned char *b, size_t len, unsigned *ch, unsigned *sr, unsigned long long *n,
+                       char *err, int cap) {
+  static const unsigned char magic30[8] = {0x01, 0xA8, 0x9E, 0xD6, 0x30, 0x01, 0x00, 0x00};
+  static const unsigned char magic31[8] = {0x01, 0xA8, 0x9E, 0xD6, 0x31, 0x01, 0x00, 0x00};
+  unsigned channels, bits, rate, num, bps_bytes, k;
+  uint32_t tbl, dataoff, datasize, nblocks, i;
+  float *out = NULL; int32_t *ints = NULL, *chan = NULL;
+  if (len < 120 || (memcmp(b, magic30, 8) && memcmp(b, magic31, 8))) {
+    snprintf(err, (size_t)cap, "it isn't an NCW file");
+    return NULL;
+  }
+  channels = (unsigned)(b[8] | b[9] << 8);
+  bits = (unsigned)(b[10] | b[11] << 8);
+  rate = (uint32_t)b[12] | (uint32_t)b[13] << 8 | (uint32_t)b[14] << 16 | (uint32_t)b[15] << 24;
+  num = (uint32_t)b[16] | (uint32_t)b[17] << 8 | (uint32_t)b[18] << 16 | (uint32_t)b[19] << 24;
+  tbl = (uint32_t)b[20] | (uint32_t)b[21] << 8 | (uint32_t)b[22] << 16 | (uint32_t)b[23] << 24;
+  dataoff = (uint32_t)b[24] | (uint32_t)b[25] << 8 | (uint32_t)b[26] << 16 | (uint32_t)b[27] << 24;
+  datasize = (uint32_t)b[28] | (uint32_t)b[29] << 8 | (uint32_t)b[30] << 16 | (uint32_t)b[31] << 24;
+  if (!channels || channels > 8 || !(bits == 8 || bits == 16 || bits == 24 || bits == 32) || !rate) {
+    snprintf(err, (size_t)cap, "it's an NCW file with unsupported channels, bits or rate");
+    return NULL;
+  }
+  if (num == 0) { snprintf(err, (size_t)cap, "it's an empty NCW file"); return NULL; }
+  if ((uint64_t)dataoff + datasize > len || tbl < 120 || dataoff < tbl) {
+    snprintf(err, (size_t)cap, "it's an NCW file that is cut short");
+    return NULL;
+  }
+  nblocks = (num + 511u) / 512u;
+  if ((uint64_t)dataoff - tbl != ((uint64_t)nblocks + 1) * 4) {
+    snprintf(err, (size_t)cap, "it's an NCW file with a damaged block table");
+    return NULL;
+  }
+  *ch = channels; *sr = rate; *n = num;
+  if ((uint64_t)num * channels > DEC_MAX_FLOATS) { snprintf(err, (size_t)cap, TOO_LONG); return NULL; }
+  bps_bytes = bits / 8;
+  out = malloc(sizeof(float) * (size_t)num * channels);
+  ints = malloc(sizeof(int32_t) * 512 * channels);
+  chan = malloc(sizeof(int32_t) * 512 * channels);
+  if (!out || !ints || !chan) { snprintf(err, (size_t)cap, "out of memory"); goto bad; }
+  for (i = 0; i < nblocks; i++) {
+    uint32_t o0 = (uint32_t)b[tbl + i * 4] | (uint32_t)b[tbl + i * 4 + 1] << 8 |
+                  (uint32_t)b[tbl + i * 4 + 2] << 16 | (uint32_t)b[tbl + i * 4 + 3] << 24;
+    uint32_t o1 = (uint32_t)b[tbl + i * 4 + 4] | (uint32_t)b[tbl + i * 4 + 5] << 8 |
+                  (uint32_t)b[tbl + i * 4 + 6] << 16 | (uint32_t)b[tbl + i * 4 + 7] << 24;
+    size_t p, end, frames = num - i * 512u < 512u ? num - i * 512u : 512u;
+    int mid_side = 0, is_float = 0, c;
+    if (o0 > o1 || o1 > datasize || (uint64_t)dataoff + o1 > len) {
+      snprintf(err, (size_t)cap, "it's an NCW file with a damaged block");
+      goto bad;
+    }
+    p = (size_t)dataoff + o0; end = (size_t)dataoff + o1;
+    for (c = 0; c < (int)channels; c++) {
+      uint32_t base; int blkbits, flags, bps, count;
+      size_t bytes, at;
+      int32_t *dst = ints + (size_t)c * 512;
+      if (p + 16 > end || b[p] != 0x16 || b[p + 1] != 0x0C || b[p + 2] != 0x9A || b[p + 3] != 0x3E) {
+        snprintf(err, (size_t)cap, "it's an NCW file with a damaged block header");
+        goto bad;
+      }
+      base = (uint32_t)b[p + 4] | (uint32_t)b[p + 5] << 8 | (uint32_t)b[p + 6] << 16 | (uint32_t)b[p + 7] << 24;
+      blkbits = (int16_t)(b[p + 8] | b[p + 9] << 8);
+      flags = b[p + 10] | b[p + 11] << 8;
+      p += 16;
+      if (flags > 3) { snprintf(err, (size_t)cap, "it's an NCW file with unsupported flags"); goto bad; }
+      if (c == 0) { mid_side = flags & 1; is_float = (flags & 2) != 0; }
+      else if ((flags & 3) != (mid_side | (is_float ? 2 : 0))) {
+        snprintf(err, (size_t)cap, "it's an NCW file whose channels have different formats");
+        goto bad;
+      }
+      bps = blkbits > 0 ? blkbits : blkbits < 0 ? -blkbits : (int)bits;
+      if (bps > 32) { snprintf(err, (size_t)cap, "it's an NCW file with an unsupported block width"); goto bad; }
+      bytes = blkbits == 0 ? (size_t)bps_bytes * 512 : (size_t)bps * 512 / 8;
+      if (blkbits > 0 && bps < 1) { snprintf(err, (size_t)cap, "it's an NCW file with a damaged block"); goto bad; }
+      if (p + bytes > end) { snprintf(err, (size_t)cap, "it's an NCW file that is cut short"); goto bad; }
+      if (blkbits > 0) {
+        count = ncw_unpack(b + p, bytes, bps, chan, 512);
+        if (count != 512) { snprintf(err, (size_t)cap, "it's an NCW file with a damaged delta block"); goto bad; }
+        for (k = 0; k < 512; k++) {
+          dst[k] = (int32_t)base;
+          base += (uint32_t)chan[k];
+        }
+      } else if (blkbits < 0) {
+        count = ncw_unpack(b + p, bytes, bps, dst, 512);
+        if (count != 512) { snprintf(err, (size_t)cap, "it's an NCW file with a damaged sample block"); goto bad; }
+      } else {
+        for (k = 0; k < 512; k++) {
+          uint32_t raw = 0; unsigned x;
+          for (x = 0; x < bps_bytes; x++) raw |= (uint32_t)b[p + k * bps_bytes + x] << (8 * x);
+          dst[k] = ncw_signed(raw, (int)bits);
+        }
+      }
+      p += bytes;
+    }
+    if (p != end) { snprintf(err, (size_t)cap, "it's an NCW file with trailing block bytes"); goto bad; }
+    if (mid_side) {
+      if (channels != 2) { snprintf(err, (size_t)cap, "it's an NCW mid/side file that isn't stereo"); goto bad; }
+      for (k = 0; k < 512; k++) {
+        int32_t m = ints[k], s = ints[512 + k];
+        if (is_float) {
+          float fm, fs, fl, fr; uint32_t um = (uint32_t)m, us = (uint32_t)s;
+          memcpy(&fm, &um, 4); memcpy(&fs, &us, 4);
+          fl = fm + fs; fr = fm - fs;
+          memcpy(&ints[k], &fl, 4); memcpy(&ints[512 + k], &fr, 4);
+        } else {
+          ints[k] = (int32_t)((uint32_t)m + (uint32_t)s);
+          ints[512 + k] = (int32_t)((uint32_t)m - (uint32_t)s);
+        }
+      }
+    }
+    for (k = 0; k < frames; k++) {
+      for (c = 0; c < (int)channels; c++) {
+        int32_t v = ints[(size_t)c * 512 + k];
+        float f;
+        if (is_float) { uint32_t u = (uint32_t)v; memcpy(&f, &u, 4); }
+        else f = (float)((double)v / (double)(1ull << (bits - 1)));
+        out[((size_t)i * 512 + k) * channels + c] = f;
+      }
+    }
+  }
+  free(ints); free(chan);
+  return out;
+bad:
+  free(out); free(ints); free(chan);
   return NULL;
 }
 
@@ -435,7 +586,7 @@ static float *vorbis_read(const unsigned char *b, size_t len, unsigned *ch, unsi
 }
 
 /* the built-in decoders, then the library ones; D_WINDOWS is a container only Windows reads (from a file) */
-enum { D_NONE, D_WAV, D_FLAC, D_VORBIS, D_MP3, D_CAF, D_OPUS, D_WAVPACK, D_APE, D_WINDOWS };
+enum { D_NONE, D_WAV, D_FLAC, D_VORBIS, D_MP3, D_CAF, D_NCW, D_OPUS, D_WAVPACK, D_APE, D_WINDOWS };
 #define D_IS_LIBRARY(d) ((d) >= D_OPUS && (d) <= D_APE)
 
 /* an Ogg file whose first packet is OpusHead: the first page's header is 27 bytes, then its segment table */
@@ -455,6 +606,8 @@ static int sniff(const unsigned char *b, size_t len, int strict) {
                     !memcmp(b, "FORM", 4))) return D_WAV;
   if (len >= 16 && !memcmp(b, w64, 16)) return D_WAV;
   if (len >= 8 && !memcmp(b, "caff", 4)) return D_CAF;
+  if (len >= 8 && !memcmp(b, "\x01\xA8\x9E\xD6", 4) && (b[4] == 0x30 || b[4] == 0x31) &&
+      b[5] == 0x01 && b[6] == 0 && b[7] == 0) return D_NCW;
   if (len >= 4 && !memcmp(b, "fLaC", 4)) return D_FLAC;
   if (is_ogg_opus(b, len)) return D_OPUS;
   if (len >= 4 && !memcmp(b, "OggS", 4)) return D_VORBIS;
@@ -487,9 +640,10 @@ static float *run(int d, const unsigned char *b, size_t len, unsigned *ch, unsig
     }
     return out;
   }
-  /* interleaved, in a Grow; a library decoder writes its own message when it fails */
+  /* interleaved; a library decoder writes its own message when it fails */
   x = d == D_WAV ? wav_read(b, len, ch, sr, n, err, cap) : d == D_FLAC ? flac_read(b, len, ch, sr, n, err, cap)
     : d == D_MP3 ? mp3_read(b, len, ch, sr, n, err, cap) : d == D_VORBIS ? vorbis_read(b, len, ch, sr, n, err, cap)
+    : d == D_NCW ? ncw_read(b, len, ch, sr, n, err, cap)
     : d == D_OPUS ? opus_read(b, len, ch, sr, n, err, cap) : d == D_WAVPACK ? wavpack_read(b, len, ch, sr, n, err, cap)
     : d == D_APE ? ape_read(b, len, ch, sr, n, err, cap) : NULL;
   if (!x) return NULL;
@@ -521,7 +675,7 @@ static float *chain(const unsigned char *b, size_t len, const char *raw_name, un
     snprintf(err, (size_t)cap, "%s", why);
     return NULL;
   }
-  if (first == D_CAF || D_IS_LIBRARY(first)) { snprintf(err, (size_t)cap, "%s", why); return NULL; }
+  if (first == D_CAF || first == D_NCW || D_IS_LIBRARY(first)) { snprintf(err, (size_t)cap, "%s", why); return NULL; }
   if (first == D_WINDOWS) { snprintf(err, (size_t)cap, NOT_SOUND); return NULL; }   /* only Windows reads it */
   for (i = 0; i < 4; i++) {
     if (order[i] == first) continue;
@@ -576,7 +730,7 @@ static int windows_name(const char *path) {
 /* the extensions of the formats our own decoders read: a damaged file named so isn't a format that needs FFmpeg */
 static int own_name(const char *path) {
   static const char *const ext[] = {".wav", ".flac", ".mp3", ".ogg", ".aif", ".aiff", ".aifc", ".w64", ".rf64",
-                                    ".caf", ".opus", ".wv", ".ape"};
+                                    ".caf", ".ncw", ".opus", ".wv", ".ape"};
   const char *e = ext_of(path);
   for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
     if (!_stricmp(e, ext[i])) return 1;
@@ -644,11 +798,12 @@ static float *ffmpeg_stage(const char *path, unsigned *ch, unsigned *sr, unsigne
 float *decode_audio_full(const char *path, int *chans, long *frames, int *rate, SmpDecBy *by,
                          int (*cancel)(void *), void (*stage)(void *), void *arg, char *err, int cap) {
   size_t len = 0; unsigned char *b; float *x;
-  unsigned ch = 0, sr = 0; unsigned long long n = 0; int lib = 0, raw = smp_is_raw_name(path);
+  unsigned ch = 0, sr = 0; unsigned long long n = 0; int lib = 0, raw = smp_is_raw_name(path), nkx = sf_nkx_is_virtual(path);
   if (by) *by = SMP_DEC_BUILTIN;
   if (cancel && cancel(arg)) { snprintf(err, (size_t)cap, "cancelled"); return NULL; }
-  b = slurp(path, &len);
-  if (!b) { snprintf(err, (size_t)cap, "can't open %s", path); return NULL; }
+  if (nkx) b = sf_nkx_read_entry_utf8(path, &len, err, cap);
+  else b = slurp(path, &len);
+  if (!b) { if (!nkx) snprintf(err, (size_t)cap, "can't open %s", path); return NULL; }
   t_cancel = cancel; t_cancel_arg = arg;                    /* the built-in decoders stop on cancel too */
   x = chain(b, len, raw ? path : NULL, &ch, &sr, &n, &lib, err, cap);
   t_cancel = NULL; t_cancel_arg = NULL;
@@ -657,6 +812,7 @@ float *decode_audio_full(const char *path, int *chans, long *frames, int *rate, 
     double start = 0, dur = 0;
     int edit = smp_mp4_edit(b, len, &start, &dur), specific = strcmp(err, NOT_SOUND) != 0, wr = 0;
     free(b);
+    if (nkx) return NULL;
     if (cancel && cancel(arg)) { snprintf(err, (size_t)cap, "cancelled"); return NULL; }
     if ((x = windows_stage(path, edit, start, dur, &ch, &sr, &n, cancel, arg, &wr, err, cap)) != NULL) {
       if (by) *by = SMP_DEC_WINDOWS;

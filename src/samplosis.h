@@ -280,7 +280,7 @@ typedef struct {
 /* A region's conditions (SFZ's, which Decent Sampler and GigaStudio instruments map onto). Every field defaults to
    "always" (sf_cond_defaults in sf2.h); the SF2 family's loaders leave them so. The player checks them at note-on,
    and at note-off for release triggers; sfsynth.c's top comment says exactly how each one works. */
-enum { SMP_TRIG_ATTACK = 0, SMP_TRIG_RELEASE = 1, SMP_TRIG_FIRST = 2, SMP_TRIG_LEGATO = 3 };
+enum { SMP_TRIG_ATTACK = 0, SMP_TRIG_RELEASE = 1, SMP_TRIG_FIRST = 2, SMP_TRIG_LEGATO = 3, SMP_TRIG_AMBIENT = 4 };
 typedef struct {
   uint8_t trigger;              /* SMP_TRIG_* */
   uint16_t seq_len, seq_pos;    /* round robin: plays when (counter % seq_len) + 1 == seq_pos; 0 = always */
@@ -337,6 +337,7 @@ typedef struct {
      at the controller's 127, at note-on) */
   uint32_t offset_random;
   uint8_t ndelay_cc; struct { uint8_t cc; float amount; } delay_cc[2];
+  uint8_t reverse;             /* play the region backwards (Kontakt reversed groups, SFZ direction=reverse) */
 } SmpSfCond;
 
 /* SFZ's second filter (fil2_type, cutoff2, resonance2) and three EQ bands (eqN_freq, eqN_bw, eqN_gain), run in that
@@ -542,6 +543,25 @@ SMP_API int smp_synth_knob_info(SmpSynth *s, int i, SmpKnobInfo *out);   /* 1 ok
 SMP_API double smp_synth_knob_get(SmpSynth *s, int i);
 SMP_API void smp_synth_knob_set(SmpSynth *s, int i, double v);
 SMP_API int smp_synth_knob_by_preset(SmpSynth *s, int preset, int knob, double *v, int set);
+/* KSP script UI controls (ui_slider, ui_knob, ui_switch, ui_menu) of a script-driven preset, in script slot order.
+   Only visible controls are listed. Main thread; set is queued to the audio thread (and saved in the state). */
+enum { SMP_KSP_UI_SLIDER = 0, SMP_KSP_UI_SWITCH = 1, SMP_KSP_UI_MENU = 2 };
+typedef struct {
+  char label[128];             /* the control's label (falling back to help text or its variable name) */
+  char name[64];               /* script variable, e.g. "$gain" */
+  char script_title[96];       /* script title, or "Script N" */
+  int kind;                    /* SMP_KSP_UI_* */
+  int script;                  /* 0-based script slot */
+  int is_int;                  /* whole-number values */
+  double lo, hi, value;
+} SmpKspUiInfo;
+SMP_API int smp_synth_ksp_ui_count(SmpSynth *s);
+SMP_API int smp_synth_ksp_ui_unlabeled(SmpSynth *s);   /* visible controls hidden because they have no label */
+SMP_API int smp_synth_ksp_ui_info(SmpSynth *s, int i, SmpKspUiInfo *out);
+SMP_API int smp_synth_ksp_ui_menu_count(SmpSynth *s, int i);
+SMP_API int smp_synth_ksp_ui_menu_item(SmpSynth *s, int i, int k, char *label, int cap, double *value);
+SMP_API double smp_synth_ksp_ui_get(SmpSynth *s, int i);
+SMP_API void smp_synth_ksp_ui_set(SmpSynth *s, int i, double v);
 /* sfknob.c: a knob value in words ("40 percent", "plus 3 semitones", "1/8 dotted", "0.25") and back (the same
    words, or a bare number in the knob's units; 0 when the text isn't one) */
 SMP_API void smp_knob_text(const SmpKnobInfo *k, double v, char *out, int cap);

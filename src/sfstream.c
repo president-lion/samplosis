@@ -148,6 +148,7 @@ struct SfStream {
   Io io[NIO];
   int nbusy;
   uint8_t *pool;                         /* the heap buffer for wide layouts, made the first time one is read */
+  float *revbuf;                         /* one ring-sized float scratch for reversing completed reads */
   ULONGLONG last_sweep;                  /* when idle rings were last looked at */
   int leak;                              /* a cancelled read never finished: the memory it writes is never freed */
   SfMsg q[QN];
@@ -253,6 +254,19 @@ static void drain(SfStream *st) {
 /* path frames from p that map to consecutive sample frames, and the first of them in *s; 0 past the path's end */
 static int64_t run_at(const Rec *r, int64_t p, int64_t *s) {
   int64_t ls = r->m.ls, le = r->m.le, L = le - ls, end = r->m.end;
+  if (r->m.rev) {
+    *s = 0;   /* the caller works out the low frame after clamping the run length */
+    if (!r->m.loopy || p < le) return (r->m.loopy ? le : end) - p;
+    if (r->rel >= 0 && p >= le + r->rel * L) {
+      int64_t m = p - r->rel * L;
+      return end > m ? end - m : 0;
+    }
+    {
+      int64_t k = (p - le) % L, n = L - k;
+      if (r->rel >= 0 && p + n > le + r->rel * L) n = le + r->rel * L - p;
+      return n;
+    }
+  }
   if (!r->m.loopy || p < le) { *s = p; return (r->m.loopy ? le : end) - p; }
   if (r->rel >= 0 && p >= le + r->rel * L) { *s = p - r->rel * L; return *s < end ? end - *s : 0; }
   {
@@ -267,6 +281,7 @@ static int64_t run_at(const Rec *r, int64_t p, int64_t *s) {
    at fill is the first frame that must be read */
 static void skip_mem(Rec *r, int64_t limit) {
   int k;
+  if (r->m.rev) return;   /* reversed paths read every frame into the ring */
   for (k = 0; k < 8 && r->fill < limit; k++) {
     int64_t s, n = run_at(r, r->fill, &s);
     if (n <= 0) { r->fill = limit; return; }
@@ -357,11 +372,15 @@ static int issue(SfStream *st, Rec *r, int64_t upto) {
     n = run_at(r, r->ifill, &s);
     if (n > upto - r->ifill) n = upto - r->ifill;
     if (n <= 0) break;
-    if (s < r->m.t0 && s + n > r->m.t0) n = r->m.t0 - s;   /* the post-loop head's frames are in memory */
+    if (!r->m.rev && s < r->m.t0 && s + n > r->m.t0) n = r->m.t0 - s;   /* the post-loop head's frames are in memory */
     if (n > MAX_READ) n = MAX_READ;
     if (!(feat & SFS_F_BIGREAD) && n * fb > SMALL_READ) n = SMALL_READ / fb;
     wrap = SF_RING - (r->ifill & SF_RMASK);
     if (n > wrap) n = wrap;
+    if (r->m.rev) {
+      int64_t mapped = sf_path_frame(r->ifill, r->m.ls, r->m.le, r->m.loopy, r->rel);
+      s = (int64_t)r->m.rev_end - mapped - n;
+    }
     if (fb <= 4) {
       /* in place: the bytes land at the end of the ring stretch they become, and are converted front to back */
       io->raw = (uint8_t *)(sfs_ring(st, r->m.slot) + (r->ifill & SF_RMASK)) + (size_t)n * (size_t)(4 - fb);
@@ -442,13 +461,28 @@ static void complete(SfStream *st, int k) {
   frames = (long)(got / (DWORD)io->fb);
   if (frames > io->n) frames = io->n;
   io->got = frames;
+  if (r->m.rev && frames < io->n) { frames = 0; io->got = 0; }
   if (!r->dead && !r->bad && st->slot[io->rec].live == r->m.gen && frames > 0) {
     fo = r->lead >= 0 ? &st->rec[r->lead] : NULL;
-    /* the follower's channel first: in place, the leader's own conversion overwrites the bytes as it goes */
-    if (fo && fo->on && !fo->dead && fo->m.gen == r->fgen)
-      sf_pcm_convert(io->raw, p->enc, p->channels, ((const SfPcm *)fo->m.stream)->channel, (uint32_t)frames,
-                     sfs_ring(st, fo->m.slot) + (io->p & SF_RMASK), NULL);
-    sf_pcm_convert(io->raw, p->enc, p->channels, p->channel, (uint32_t)frames, sfs_ring(st, r->m.slot) + (io->p & SF_RMASK), NULL);
+    if (r->m.rev && st->revbuf) {
+      /* the read was ascending frames; the path plays them high to low */
+      if (fo && fo->on && !fo->dead && fo->m.gen == r->fgen) {
+        float *ring = sfs_ring(st, fo->m.slot); int j;
+        sf_pcm_convert(io->raw, p->enc, p->channels, ((const SfPcm *)fo->m.stream)->channel, (uint32_t)frames, st->revbuf, NULL);
+        for (j = 0; j < (int)frames; j++) ring[(io->p + frames - 1 - j) & SF_RMASK] = st->revbuf[j];
+      }
+      {
+        float *ring = sfs_ring(st, r->m.slot); int j;
+        sf_pcm_convert(io->raw, p->enc, p->channels, p->channel, (uint32_t)frames, st->revbuf, NULL);
+        for (j = 0; j < (int)frames; j++) ring[(io->p + frames - 1 - j) & SF_RMASK] = st->revbuf[j];
+      }
+    } else {
+      /* the follower's channel first: in place, the leader's own conversion overwrites the bytes as it goes */
+      if (fo && fo->on && !fo->dead && fo->m.gen == r->fgen)
+        sf_pcm_convert(io->raw, p->enc, p->channels, ((const SfPcm *)fo->m.stream)->channel, (uint32_t)frames,
+                       sfs_ring(st, fo->m.slot) + (io->p & SF_RMASK), NULL);
+      sf_pcm_convert(io->raw, p->enc, p->channels, p->channel, (uint32_t)frames, sfs_ring(st, r->m.slot) + (io->p & SF_RMASK), NULL);
+    }
   }
   apply(st, r);
 }
@@ -599,10 +633,11 @@ SfStream *sfs_new(int nslots) {
   st->rec = (Rec *)calloc((size_t)nslots, sizeof *st->rec);
   st->act = (int *)calloc((size_t)nslots, sizeof *st->act);
   st->rings = (float *)VirtualAlloc(NULL, (SIZE_T)nslots * SF_RING * sizeof(float), MEM_RESERVE, PAGE_READWRITE);
+  st->revbuf = (float *)malloc(sizeof(float) * SF_RING);
   st->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
   st->idle = CreateEventW(NULL, FALSE, FALSE, NULL);
   for (i = 0; i < NIO; i++) st->io[i].o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-  if (!st->slot || !st->rec || !st->act || !st->rings || !st->wake || !st->idle) { sfs_free(st); return NULL; }
+  if (!st->slot || !st->rec || !st->act || !st->rings || !st->revbuf || !st->wake || !st->idle) { sfs_free(st); return NULL; }
   for (i = 0; i < NIO; i++) if (!st->io[i].o.hEvent) { sfs_free(st); return NULL; }
   for (i = 0; i < nslots; i++) { st->slot[i].rel = -1; st->rec[i].lead = st->rec[i].led = -1; st->rec[i].pend = -1; }
   st->thread = CreateThread(NULL, 256 * 1024, streamer, st, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -633,7 +668,7 @@ void sfs_free(SfStream *st) {
   if (st->wake) CloseHandle(st->wake);
   if (st->idle) CloseHandle(st->idle);
   for (i = 0; i < NIO; i++) if (st->io[i].o.hEvent) CloseHandle(st->io[i].o.hEvent);
-  free(st->pool);
+  free(st->pool); free(st->revbuf);
   free(st->slot); free(st->rec); free(st->act); free(st->cand);
   free(st);
 }

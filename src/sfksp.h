@@ -1,0 +1,246 @@
+/* sfksp.h: the KSP (Kontakt Script Processor) compiler and small runtime, used for script-driven NKI instruments
+   and snapshots. A script source is parsed into variable declarations, callbacks and functions once; a KspState
+   runs those callbacks against a KspHost (the sampler's engine) and keeps the script's persistent variables.
+   UI-only declarations and calls are kept as plain variables/stubs so script logic that reads controls works. */
+#ifndef SFKSP_H
+#define SFKSP_H
+#include <stdint.h>
+#include "samplosis.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct KspProg KspProg;
+typedef struct KspState KspState;
+
+/* Engine parameters, control parameters and synthetic event parameters the VM understands. Values are private
+   to Samplosis (scripts only pass them back to us, or compare them with each other). */
+enum {
+  KSP_EP_VOLUME = 1000, KSP_EP_PAN, KSP_EP_STEREO_PAN, KSP_EP_TUNE, KSP_EP_CUTOFF, KSP_EP_RESONANCE,
+  KSP_EP_ATTACK, KSP_EP_HOLD, KSP_EP_DECAY, KSP_EP_SUSTAIN, KSP_EP_RELEASE,
+  KSP_EP_SEND_OUTPUT_GAIN, KSP_EP_SEND_DRY_LEVEL, KSP_EP_SEND_BYPASS, KSP_EP_EFFECT_BYPASS,
+  KSP_EP_MOD_INTENSITY, KSP_EP_MOD_INVERT, KSP_EP_MOD_BYPASS, KSP_EP_MOD_FREQUENCY,
+  KSP_EP_MOD_FREQ_UNIT,
+  /* effects/sends: slot types, filters, stereo width, delay and reverb parameters */
+  KSP_EP_EFFECT_TYPE, KSP_EP_EFFECT_SUBTYPE, KSP_EP_SEND_TYPE, KSP_EP_STEREO,
+  KSP_EP_INSERT_OUTPUT_GAIN, KSP_EP_SENDLEVEL0,
+  KSP_EP_RDL_TYPE, KSP_EP_RDL_TIME, KSP_EP_RDL_TIME_UNIT, KSP_EP_RDL_FEEDBACK, KSP_EP_RDL_LOWCUT,
+  KSP_EP_RDL_HIGHCUT, KSP_EP_RDL_PINGPONG, KSP_EP_RDL_STEREO, KSP_EP_RDL_DEPTH, KSP_EP_RDL_RATE,
+  KSP_EP_RDL_SATURATION,
+  KSP_EP_IRC_PREDELAY, KSP_EP_IRC_LEN_ER, KSP_EP_IRC_LP_ER, KSP_EP_IRC_HP_ER,
+  KSP_EP_IRC_LEN_LR, KSP_EP_IRC_LP_LR, KSP_EP_IRC_HP_LR,
+  KSP_EP_RV2_TIME, KSP_EP_RV2_SIZE, KSP_EP_RV2_DAMPING, KSP_EP_RV2_PREDELAY, KSP_EP_RV2_HIGHCUT,
+  KSP_EP_RV2_LOWSHELF, KSP_EP_RV2_STEREO,
+  KSP_EP_DL_TIME, KSP_EP_DL_TIME_UNIT, KSP_EP_DL_DAMPING, KSP_EP_DL_PAN, KSP_EP_DL_FEEDBACK,
+  KSP_EP_CH_DEPTH, KSP_EP_CH_SPEED, KSP_EP_CH_PHASE,
+  /* EQ / filter gain, legacy modulation and extra reverb controls */
+  KSP_EP_GAIN1, KSP_EP_GAIN2, KSP_EP_GAIN3,
+  KSP_EP_FREQ1, KSP_EP_BW1, KSP_EP_FREQ2, KSP_EP_BW2, KSP_EP_FREQ3, KSP_EP_BW3,
+  KSP_EP_SEQ_LF_GAIN, KSP_EP_SEQ_HF_GAIN, KSP_EP_SEQ_LF_FREQ, KSP_EP_SEQ_HF_FREQ,
+  KSP_EP_TP_GAIN, KSP_EP_TP_WARMTH, KSP_EP_TP_QUALITY, KSP_EP_TP_HF,
+  KSP_EP_LIM_IN_GAIN, KSP_EP_LIM_RELEASE,
+  KSP_EP_FILTER_GAIN, KSP_EP_GN_GAIN,
+  KSP_EP_FL_DEPTH, KSP_EP_FL_SPEED, KSP_EP_FL_SPEED_UNIT, KSP_EP_FL_PHASE, KSP_EP_FL_FEEDBACK,
+  KSP_EP_FL_COLOR,
+  KSP_EP_PH_DEPTH, KSP_EP_PH_SPEED, KSP_EP_PH_SPEED_UNIT, KSP_EP_PH_PHASE, KSP_EP_PH_FEEDBACK,
+  KSP_EP_CH_SPEED_UNIT,
+  KSP_EP_RV_COLOUR, KSP_EP_RV_STEREO,
+  KSP_EP_RV2_TYPE, KSP_EP_RV2_MOD, KSP_EP_RV2_DIFF,
+  KSP_EP_IRC_ER_LR_BOUNDARY, KSP_EP_IRC_AUTO_GAIN, KSP_EP_IRC_REVERSE,
+  KSP_EP_OUTPUT_CHANNEL, KSP_EP_PHASE_INVERT, KSP_EP_LR_SWAP,
+  KSP_EP_OTHER = 4000
+};
+/* effect type values (the ones scripts compare and set; 0 is an empty slot) */
+enum {
+  KSP_EFX_NONE = 0, KSP_EFX_FILTER, KSP_EFX_STEREO, KSP_EFX_REPLIKA, KSP_EFX_DELAY, KSP_EFX_IRC,
+  KSP_EFX_REVERB, KSP_EFX_REVERB2, KSP_EFX_CHORUS, KSP_EFX_FLANGER, KSP_EFX_PHASER, KSP_EFX_GAINER,
+  KSP_EFX_INVERTER, KSP_EFX_SEND_LEVELS, KSP_EFX_COMPRESSOR, KSP_EFX_LIMITER, KSP_EFX_SOLID_GEQ,
+  KSP_EFX_LOFI, KSP_EFX_DISTORTION, KSP_EFX_DSTORTION, KSP_EFX_SKREAMER, KSP_EFX_TAPE_SAT,
+  KSP_EFX_PLATEREVERB, KSP_EFX_RAUM, KSP_EFX_TRANS_MASTER, KSP_EFX_LIMITER_TC, KSP_EFX_OTHER = 100
+};
+/* KSP bus selector values (the fifth argument of set_engine_par) */
+enum { KSP_NI_SEND_BUS = 0, KSP_NI_INSERT_BUS = 1, KSP_NI_MAIN_BUS = 2, KSP_NI_BUS_OFFSET = 3 };
+/* sync unit ids (absolute and tempo-synced note values) */
+enum {
+  KSP_SYNC_ABS = 0, KSP_SYNC_WHOLE, KSP_SYNC_WHOLE_TRIPLET, KSP_SYNC_WHOLE_DOTTED,
+  KSP_SYNC_HALF, KSP_SYNC_HALF_TRIPLET, KSP_SYNC_HALF_DOTTED,
+  KSP_SYNC_QUARTER, KSP_SYNC_QUARTER_TRIPLET, KSP_SYNC_QUARTER_DOTTED,
+  KSP_SYNC_8TH, KSP_SYNC_8TH_TRIPLET, KSP_SYNC_8TH_DOTTED,
+  KSP_SYNC_16TH, KSP_SYNC_16TH_TRIPLET, KSP_SYNC_16TH_DOTTED,
+  KSP_SYNC_32ND, KSP_SYNC_32ND_TRIPLET, KSP_SYNC_32ND_DOTTED,
+  KSP_SYNC_64TH, KSP_SYNC_64TH_TRIPLET, KSP_SYNC_64TH_DOTTED
+};
+enum {
+  KSP_EVP_PLAY_POS = 2000, KSP_EVP_SOURCE, KSP_EVP_ALLOW_GROUP, KSP_EVP_VOLUME, KSP_EVP_PAN, KSP_EVP_TUNE,
+  KSP_EVP_OFFSET, KSP_EVP_LENGTH,
+  KSP_EVP_PAR0, KSP_EVP_PAR1, KSP_EVP_PAR2, KSP_EVP_PAR3,
+  KSP_EVP_NOTE, KSP_EVP_VELOCITY, KSP_EVP_REL_VELOCITY, KSP_EVP_MIDI_CHANNEL, KSP_EVP_ZONE_ID,
+  KSP_EVP_CUSTOM, KSP_EVP_OUTPUT_TYPE, KSP_EVP_OUTPUT_INDEX,
+  KSP_EVP_OTHER = 5000
+};
+enum {
+  KSP_CP_VALUE = 3000, KSP_CP_LABEL, KSP_CP_TEXT, KSP_CP_PICTURE, KSP_CP_HIDE, KSP_CP_MIN, KSP_CP_MAX,
+  KSP_CP_DEFAULT_VALUE, KSP_CP_POS_X, KSP_CP_POS_Y, KSP_CP_WIDTH, KSP_CP_HEIGHT, KSP_CP_OTHER = 6000
+};
+/* get_sample_length and zone_slice_start ... */
+enum { KSP_ZONE_SLICE_START = 0, KSP_ZONE_SLICE_LENGTH = 1 };
+/* declared UI control kinds */
+enum { KSP_UI_NONE = 0, KSP_UI_SLIDER, KSP_UI_KNOB, KSP_UI_SWITCH, KSP_UI_MENU,
+       KSP_UI_LABEL, KSP_UI_BUTTON, KSP_UI_TABLE, KSP_UI_VALUE_EDIT, KSP_UI_OTHER };
+
+typedef struct KspHost {
+  void *ctx;
+  double rate;
+  /* engine time in microseconds and the transport state */
+  double (*now_us)(void *ctx);
+  int (*num_groups)(void *ctx);
+  int (*played_voices)(void *ctx);
+  /* event actions */
+  int (*play_note)(void *ctx, int note, int vel, int offset_us, int length_us);
+  void (*ignore_event)(void *ctx, int event_id);
+  void (*note_off)(void *ctx, int event_id);
+  void (*change_tune)(void *ctx, int event_id, double amount, int relative);
+  void (*change_note)(void *ctx, int event_id, double semitones, int relative);
+  void (*change_vol)(void *ctx, int event_id, double amount, int relative);
+  void (*change_pan)(void *ctx, int event_id, double amount, int relative);
+  void (*fade_in)(void *ctx, int event_id, double microseconds);
+  void (*fade_out)(void *ctx, int event_id, double microseconds);
+  void (*allow_group)(void *ctx, int event_id, int group);
+  void (*disallow_group)(void *ctx, int event_id, int group);
+  void (*set_event_par)(void *ctx, int event_id, int par, double value, int relative);
+  double (*get_event_par)(void *ctx, int event_id, int par);
+  void (*set_engine_par)(void *ctx, int par, double value, int group, int slot, int bus);
+  double (*get_engine_par)(void *ctx, int par, int group, int slot, int bus);
+  int (*get_sample_length)(void *ctx, int zone);
+  int (*zone_slice_start)(void *ctx, int zone, int state);
+  int (*find_mod)(void *ctx, int zone, const char *name);
+  void (*set_controller)(void *ctx, int dest, int value);
+  void (*purge_group)(void *ctx, int group, int mode);
+  void (*set_key_pressed)(void *ctx, int key, int down);
+  int (*get_cc)(void *ctx, int cc);
+  /* transport query */
+  int (*transport_running)(void *ctx);
+  long (*song_position)(void *ctx);
+  /* perform a path load for a script's load_array_str/load_array (return 0 ok, nonzero failure), or NULL */
+  int (*load_array)(void *ctx, const char *path, int is_str, void *var_placeholder, int var_size);
+  /* NKI group lookup by name and Program Global Storage shared between script slots */
+  int (*find_group)(void *ctx, const char *name);
+  int (*pgs_create)(void *ctx, const char *name, int size, int is_str);
+  int (*pgs_get)(void *ctx, const char *name, int index);
+  void (*pgs_set)(void *ctx, const char *name, int index, double value);
+  const char *(*pgs_get_str)(void *ctx, const char *name);
+  void (*pgs_set_str)(void *ctx, const char *name, const char *value);
+  const char *(*persist_get)(void *ctx, const char *name);
+  /* event velocity, marks, event lists and group metadata */
+  void (*change_velo)(void *ctx, int id, int vel);
+  int (*get_event_ids)(void *ctx, int *out, int max);
+  int (*event_status)(void *ctx, int id);
+  int (*get_event_par_arr)(void *ctx, int id, int par, int index);
+  void (*set_event_mark)(void *ctx, int id, int mask);
+  void (*delete_event_mark)(void *ctx, int id, int mask);
+  int (*get_event_mark)(void *ctx, int id, int mask);
+  int (*get_purge_state)(void *ctx, int group);
+  const char *(*group_name)(void *ctx, int group);
+  int (*pgs_exists)(void *ctx, const char *name);
+} KspHost;
+
+/* compiler ---------------------------------------------------------------- */
+KspProg *ksp_compile(const char *source, char *err, int errcap);
+void ksp_prog_free(KspProg *p);
+int ksp_prog_has_callback(const KspProg *p, const char *name);
+
+/* runtime ----------------------------------------------------------------- */
+KspState *ksp_state_new(KspProg *p, const KspHost *host);
+void ksp_state_free(KspState *st);
+int ksp_state_apply_record(KspState *st, const char *text, int len);
+void ksp_state_clear_state(KspState *st);          /* back to declared defaults, before a snapshot is applied */
+void ksp_state_run_persist(KspState *st);
+void ksp_state_pgs_changed(KspState *st);
+void ksp_state_note(KspState *st, int on, int note, int vel, int event_id);
+void ksp_state_controller(KspState *st, int cc, int value);
+void ksp_state_poly_at(KspState *st, int note, int value);
+void ksp_state_rpn(KspState *st, int is_nrpn, int address, int value);
+void ksp_state_listener(KspState *st, int signal, int value);
+void ksp_state_async(KspState *st, int id, int status);
+void ksp_state_tick(KspState *st, double now_us);   /* resume waits and run due listener timers */
+int ksp_state_busy(const KspState *st);
+/* timer interval configured via set_listener($NI_SIGNAL_TIMER_MS, n), microseconds; 0 when off */
+double ksp_state_timer_ms(const KspState *st);
+/* note/keyboard state for scripts */
+void ksp_state_key_down(KspState *st, int key, int down);
+void ksp_state_set_cc(KspState *st, int cc, int value);
+void ksp_state_push_event(KspState *st, int note, int vel);
+void ksp_state_pop_event(KspState *st);
+/* inspect variables (tests and host integration) */
+int ksp_state_get_int(const KspState *st, const char *name, int index, int *out);
+int ksp_state_get_real(const KspState *st, const char *name, int index, double *out);
+int ksp_state_set_int(KspState *st, const char *name, int index, int v);
+int ksp_state_set_real(KspState *st, const char *name, int index, double v);
+
+/* UI controls: declarations in a program, and runtime labels/menus/visibility/values in a state */
+int ksp_prog_var_count(const KspProg *p);
+int ksp_prog_var_info(const KspProg *p, int sym, const char **name, int *type, int *is_int,
+                      int *ui_kind, double *lo, double *hi, double *step);
+int ksp_prog_find_var(const KspProg *p, const char *name);
+const char *ksp_state_ui_label(const KspState *st, int sym);
+const char *ksp_state_ui_help(const KspState *st, int sym);
+int ksp_state_ui_hide(const KspState *st, int sym);
+int ksp_state_ui_item_count(const KspState *st, int sym);
+int ksp_state_ui_item_at(const KspState *st, int sym, int index, const char **label, double *value,
+                         int *visible);
+double ksp_state_ui_value(const KspState *st, int sym);
+int ksp_state_ui_set_value(KspState *st, int sym, double value, int fire);
+const char *ksp_state_ui_title(const KspState *st);
+int ksp_state_take_ui_dirty(KspState *st);
+
+/* A script-driven font: the compiled program, each preset's snapshot records, and the raw NKI zones as voice
+   templates. Created by sfnki.c after its SFZ builder has made the font; sfsynth.c plays it through the host. */
+typedef struct {
+  char **recs; int *rec_slot; int nrec;   /* persistent records of this snapshot (rec_slot -1: any slot) */
+  int scripted;
+} KspPresetData;
+#define KSP_MAX_SCRIPT_SLOTS 5
+#define KSP_MAX_GROUP_CCVOL 4
+typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
+typedef struct KspFont {
+  KspProg **progs; int nprogs;
+  int npresets;
+  KspPresetData *presets;
+  int ngroups;
+  char **group_names;
+  KspCcVol *group_ccvol;                /* ngroups * KSP_MAX_GROUP_CCVOL controller->volume modulators */
+  uint8_t *group_nccvol;                /* ngroups */
+  int ncc_curves; float (*cc_curves)[128];
+  int nregions;
+  SmpSfRegion *regions;                 /* template regions (stereo pairs are two regions) */
+  int *region_group;                    /* NKI group of each template region */
+  int *region_zone;                     /* NKI zone of each template region */
+  int nzones;
+  uint32_t *zone_frames;                /* sample frames of each NKI zone */
+} KspFont;
+SMP_API void ksp_font_free(KspFont *kf);
+int ksp_font_apply_preset(KspFont *kf, int preset, int slot, KspState *st);
+int ksp_font_is_scripted(const KspFont *kf, int preset);
+
+/* test hooks (used by the test suite) */
+SMP_API void *smp_ksp_compile(const char *source, char *err, int cap);
+SMP_API void smp_ksp_free(void *prog);
+SMP_API void *smp_ksp_state_new(void *prog);
+SMP_API void *smp_ksp_state_new_host(void *prog, void *host);
+SMP_API void smp_ksp_state_free(void *state);
+SMP_API int smp_ksp_info(void *prog, int what); /* 0 vars, 1 funcs, 2 code, 3 ignored calls, 4 note cb, 5 persist cb */
+SMP_API int smp_ksp_get_int(void *state, const char *name, int index);
+SMP_API double smp_ksp_get_real(void *state, const char *name, int index);
+SMP_API void smp_ksp_set_int(void *state, const char *name, int index, int v);
+SMP_API void smp_ksp_set_real(void *state, const char *name, int index, double v);
+SMP_API int smp_ksp_apply_record(void *state, const char *record);
+SMP_API void smp_ksp_note(void *state, int on, int key, int vel);
+SMP_API void smp_ksp_controller(void *state, int cc, int val);
+SMP_API void smp_ksp_tick(void *state, double now_us);
+SMP_API void smp_ksp_persist(void *state);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

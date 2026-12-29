@@ -854,7 +854,7 @@ def test_gui_soundfont_browse_and_drop(P, tmp_path):
     os.replace(tmp_path / "s.wav", k / "s.wav")
     (k / "kit.sfz").write_text("<region> sample=s.wav key=60 foo_bar=100\n<region> sample=gone.wav key=62\n")
     make_dls(k / "bank.dls")
-    for n in ("g.gig", "h.dspreset", "hh.dslibrary", "i.sf4", "j.sf2pack", "k.exs", "l.sbk", "m.sf2", "n.sf3", "notes.txt", "o.wav"):
+    for n in ("g.gig", "h.dspreset", "hh.dslibrary", "i.sf4", "j.sf2pack", "k.exs", "l.sbk", "m.sf2", "n.sf3", "p.nki", "notes.txt", "o.wav"):
         (k / n).write_bytes(b"x")
     text = P.script(P.sample())
     out = gui(P, tmp_path, text, ["key right", "read SoundFont", "read File", "dialog pick %s" % (d / "a.sf2"),
@@ -894,7 +894,7 @@ def test_gui_soundfont_browse_and_drop(P, tmp_path):
     assert f[-3] == ["Tab", "Player", "SoundFont"], out              # a dropped .sfz: the SoundFont tab
     assert r[10] == "kit.sfz, SFZ, 1 preset", out
     assert got(out, "list")[1] == ["File", "bank.dls", "g.gig", "h.dspreset", "hh.dslibrary", "i.sf4", "j.sf2pack", "k.exs",
-                                   "kit.sfz", "l.sbk", "m.sf2", "n.sf3"], out    # every kind; notes.txt and o.wav aren't
+                                   "kit.sfz", "l.sbk", "m.sf2", "n.sf3", "p.nki"], out    # every kind; notes.txt and o.wav aren't
     assert r[11].startswith("Ready: kit.sfz, SFZ, 1 preset. ") or r[11].startswith("Loading samples")
     assert r[11].endswith(". Missing 1 sample (first: gone.wav). "
                           "Ignored 1 SFZ setting it doesn't support (first: foo_bar)"), out
@@ -1468,3 +1468,78 @@ def test_gui_update_button(P, tmp_path, server):
     assert f[-1] == f[-3]                                   # again: the same release, installed again
     assert target.read_bytes() == new_clap()
     assert (target.parent / "samplosis.clap.old").exists()
+
+
+def _ksp_ui_nki(tmp_path):
+    from test_nki import write_k5_nki, group_pub, zone_pub, pchunk, loop_array
+    inst = tmp_path / "KspLib" / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    n = 22050
+    write_wav(inst / "a.wav", (0.5 * np.sin(2 * np.pi * 440 * np.arange(n) / 44100.0)).astype(np.float32), 44100)
+    script = """{ Compiled on test }
+on init
+  set_script_title("Main")
+  declare ui_slider $gain (0, 1000)
+  set_text($gain, "Gain")
+  declare ui_switch $mute
+  set_text($mute, "Mute")
+  declare ui_menu $mode
+  set_text($mode, "Mode")
+  add_menu_item($mode, "First", 10)
+  add_menu_item($mode, "Second", 20)
+  declare ui_knob $level (0, 100, 2)
+  set_text($level, "Level")
+  declare ui_slider $hidden (0, 10)
+  hide_part($hidden, $HIDE_WHOLE_CONTROL)
+  declare $calls := 0
+end on
+on ui_control($gain)
+  $calls := $calls + 1
+  $level := $gain / 10
+end on
+on ui_control($mute)
+  $calls := $calls + 100
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    return write_k5_nki(inst / "KontaktUi.nki", name="KontaktUi",
+                        groups=[(group_pub("G0"), b"")],
+                        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                            num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=script)
+
+
+def test_gui_kontakt_script_controls(P, tmp_path):
+    nki = _ksp_ui_nki(tmp_path)
+    text = 'plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % nki
+    out = gui(P, tmp_path, text, [
+        "dump", "focus Kontakt controls", "key enter", "say", "dump",
+        "focus Main: Gain", "key up", "state sf_ksp_ui", "key enter", "type 500", "key enter", "say",
+        "blocks 1", "pump 300", "focus Main: Level", "read Main: Level",
+        "focus Main: Mute", "key enter", "state sf_ksp_ui",
+        "focus Main: Mode", "key down", "state sf_ksp_ui", "read Main: Mode",
+        "focus Back", "key enter", "say"])
+    d0 = [x for x in got(out, "control") if x[0] in ("Slider", "Button", "ComboBox")]
+    assert ["Button", "Kontakt controls", ""] in d0, d0
+    f = got(out, "focus")
+    assert f[0][:2] == ["Button", "Back"], f
+    assert ["Slider", "Main: Gain", "0"] in d0 and ["Button", "Main: Mute", ""] in d0, d0
+    assert ["ComboBox", "Main: Mode", ""] in d0 and ["Slider", "Main: Level", "0"] in d0, d0
+    assert not any("hidden" in x[1] for x in d0), d0
+    st = [x[0] for x in got(out, "state")]
+    assert "sf_ksp_ui 1 $gain 10" in st and "sf_ksp_ui 1 $gain 500" in st, st
+    r = {x[0]: x[1] for x in got(out, "read")}
+    assert r["Main: Level"] == "50", r
+    assert "sf_ksp_ui 1 $mute 1" in st and "sf_ksp_ui 1 $mode 10" in st, st
+    assert r["Main: Mode"] == "First", r
+    assert f[-1][:2] == ["Button", "Kontakt controls"], f
+
+
+def test_state_ksp_ui_missing_font_is_kept(P, tmp_path):
+    gone = tmp_path / "Missing.nki"
+    text = 'plays soundfont\nsoundfont "%s"\nsf_ksp_ui 1 $gain 500\n' % gone
+    out = gui(P, tmp_path, text, ["state sf_ksp_ui"])
+    assert [x[0] for x in got(out, "state")] == ["sf_ksp_ui 1 $gain 500"], out

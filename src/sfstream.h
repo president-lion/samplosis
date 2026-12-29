@@ -37,6 +37,8 @@ typedef struct SfMsg {
   uint32_t end, ls, le;                  /* the voice's end and loop */
   int64_t p0;                            /* the first path frame the voice reads */
   int loopy;                             /* the voice loops (sample mode 1 or 3, with a loop) */
+  int rev;                               /* play backwards from rev_end-1 down to rev_start: path p is sample frame rev_end-1-p */
+  uint32_t rev_start, rev_end;
   LONG speed;                            /* sample frames per second, estimated at the start */
 } SfMsg;
 

@@ -685,7 +685,7 @@ static double cond_gain(const SmpSfRegion *r, int key, int vel, double held) {
   }
   if (held >= 0 && c->rt_decay > 0) g *= pow(10.0, -c->rt_decay * held / 20.0);
   if (held >= 0 && c->rt_linear > 0) g *= clampd(1 - c->rt_linear * held, 0, 1);
-  if (c->gain > 0 && c->gain != 1) g *= c->gain;
+  if (c->gain >= 0 && c->gain != 1) g *= c->gain;   /* zero is silence, not an unset value */
   return g;
 }
 
@@ -710,6 +710,8 @@ static void stream_start(SmpSfVoice *v, SfStream *st, int slot, const void *stre
   m.hf = (uint32_t)v->hf; m.t0 = (uint32_t)v->t0; m.t1 = (uint32_t)v->t1; m.end = (uint32_t)v->end; m.ls = (uint32_t)v->ls; m.le = (uint32_t)v->le;
   m.p0 = v->start > 0 ? v->start - 1 : 0;
   m.loopy = v->loopy;
+  m.rev = v->rev; m.rev_start = (uint32_t)v->rev_start; m.rev_end = (uint32_t)v->rev_end;
+  if (v->rev) { m.p0 = 0; m.t0 = m.t1 = 0; }
   {                                            /* sample frames per second, from the pitch at the start */
     double sp = pow(2.0, v->cents0 / 1200.0) * v->srate;
     m.speed = sp > 1e7 ? 10000000 : sp < 100 ? 100 : (LONG)sp;
@@ -725,7 +727,7 @@ static void stream_start(SmpSfVoice *v, SfStream *st, int slot, const void *stre
     return;
   }
   v->ss = ss; v->ring = sfs_ring(st, slot); v->sgen = g;
-  v->fed0 = m.p0 > v->hf ? m.p0 : v->hf;
+  v->fed0 = v->rev ? 0 : (m.p0 > v->hf ? m.p0 : v->hf);
 }
 
 /* a random 0..1 for the randoms above: xorshift32 per thread (the audio thread's own; no lock, no allocation) */
@@ -777,16 +779,37 @@ int smp_sfv_start(SmpSfVoice *v, SmpFont *f, const SmpSfRegion *r, int key, int 
   if (lps < 0) lps = 0;
   if (lpe > end) lpe = end;
   if (lps > end) lps = end;
-  v->start = start; v->end = end; v->ls = lps; v->le = lpe;
-  v->mode = gen[G_MODES] & 3;
-  v->looping = (v->mode == 1 || v->mode == 3) && lpe > lps;     /* 0 and 2: no loop; a bad loop plays once */
-  v->pos = (double)start;
+  if (r->cond.reverse) {
+    int64_t len = end - start;
+    int mode = gen[G_MODES] & 3;
+    int64_t rls = end - lpe, rle = end - lps;
+    int has_loop;
+    v->rev = 1; v->rev_start = start; v->rev_end = end;
+    v->start = 0; v->end = len;
+    if (rls < 0) rls = 0;
+    if (rle > len) rle = len;
+    has_loop = (mode == 1 || mode == 3) && lpe > lps && rle > rls;
+    v->ls = has_loop ? rls : 0;
+    v->le = has_loop ? rle : 0;
+    v->mode = mode;
+    v->looping = has_loop;
+    v->loopy = has_loop;
+    v->L = has_loop ? rle - rls : 0;
+    v->pos = 0;
+    v->t0 = v->t1 = 0; v->tail = NULL;
+  } else {
+    v->start = start; v->end = end; v->ls = lps; v->le = lpe;
+    v->mode = gen[G_MODES] & 3;
+    v->looping = (v->mode == 1 || v->mode == 3) && lpe > lps;     /* 0 and 2: no loop; a bad loop plays once */
+    v->pos = (double)start;
 
-  /* Past the head? A loop wholly inside the head plays from it; a loop-until-release may go on to the end. */
-  v->loopy = v->looping;
-  v->L = v->looping ? lpe - lps : 0;
+    /* Past the head? A loop wholly inside the head plays from it; a loop-until-release may go on to the end. */
+    v->loopy = v->looping;
+    v->L = v->looping ? lpe - lps : 0;
+    v->streaming = vw.stream && ((v->looping && v->mode != 3) ? lpe > v->hf : end > v->hf);
+  }
   v->rel_w = -1; v->ug = 1;
-  v->streaming = vw.stream && ((v->looping && v->mode != 3) ? lpe > v->hf : end > v->hf);
+  if (v->rev) v->streaming = vw.stream && end > (int64_t)v->hf;
   v->live = 1;
   v->cond_gain = cond_gain(r, v->key, v->vel, held);
   {
@@ -847,7 +870,8 @@ void smp_sfv_off(SmpSfVoice *v) {
 }
 
 int smp_sfv_needs_ring_now(const SmpSfVoice *v) {
-  return v->live && v->streaming && v->ss && v->start + 2 >= v->hf;
+  if (!(v->live && v->streaming && v->ss)) return 0;
+  return v->rev ? (v->rev_end > v->hf) : (v->start + 2 >= v->hf);
 }
 
 static void read_avail(SmpSfVoice *v);
@@ -902,17 +926,41 @@ static __inline int64_t wrap_at(const SmpSfVoice *v, int64_t i) {
 }
 static __inline float frame_i16(const SmpSfVoice *v, int64_t i) {
   i = wrap_at(v, i);
-  return i < -SF_PCM_PAD ? 0 : ((const int16_t *)v->data)[i] * (1.0f / 32768.0f);
+  if (i < -SF_PCM_PAD) return 0;
+  if (v->rev) {
+    int64_t s = v->rev_end - 1 - i;
+    return s < v->rev_start || s >= v->rev_end ? 0 : ((const int16_t *)v->data)[s] * (1.0f / 32768.0f);
+  }
+  return ((const int16_t *)v->data)[i] * (1.0f / 32768.0f);
 }
 static __inline float frame_f32(const SmpSfVoice *v, int64_t i) {
   i = wrap_at(v, i);
-  return i < -SF_PCM_PAD ? 0 : ((const float *)v->data)[i];
+  if (i < -SF_PCM_PAD) return 0;
+  if (v->rev) {
+    int64_t s = v->rev_end - 1 - i;
+    return s < v->rev_start || s >= v->rev_end ? 0 : ((const float *)v->data)[s];
+  }
+  return ((const float *)v->data)[i];
 }
 
 /* A streaming voice's frame i (of the current lap): from the head or the post-loop head when the sample frame is in
    one of them, else from the ring at its path frame, if the streamer has got that far; else *dry is set and it is 0. */
 static __inline float frame_stream(const SmpSfVoice *v, int64_t i, int *dry) {
-  int64_t p = i + v->laps * v->L, s = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w);
+  int64_t p, s;
+  if (v->rev) {
+    int64_t m;
+    if (i < 0 || (i >= v->end && !v->loopy)) return 0;
+    p = i + v->laps * v->L;
+    m = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w);
+    if (m < 0 || m >= v->end) return 0;
+    s = v->rev_end - 1 - m;
+    if (s < v->rev_start || s >= v->rev_end) return 0;
+    if (s < v->hf) return v->is_float ? ((const float *)v->data)[s] : ((const int16_t *)v->data)[s] * (1.0f / 32768.0f);
+    if (p < v->avail) return v->ring[p & SF_RMASK];
+    *dry = 1;
+    return 0;
+  }
+  p = i + v->laps * v->L; s = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w);
   if (s >= v->end) return 0;
   if (s < v->hf) return v->is_float ? ((const float *)v->data)[s] : ((const int16_t *)v->data)[s] * (1.0f / 32768.0f);
   if (s >= v->t0 && s < v->t1)
@@ -933,7 +981,9 @@ static __inline int ring_short(const SmpSfVoice *v, int64_t i) {
    first (past it the path may be back in the head). */
 static int ahead_short(const SmpSfVoice *v, int m) {
   /* at a high pitch that many samples would be more frames than a ring holds: then a quarter ring (a quicker fade) */
-  double span = (SF_UFADE + m) * fabs(v->ratio);
+  double span;
+  if (v->rev) return 0;
+  span = (SF_UFADE + m) * fabs(v->ratio);
   int64_t a = (int64_t)v->pos, b = (int64_t)(v->pos + (span < SF_RING / 4 ? span : SF_RING / 4)) + 3;
   if (ring_short(v, b)) return 1;
   /* the frame before the post-loop head: when b lands in that head (in memory), the ring frames just before it
@@ -1025,7 +1075,7 @@ static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho,
   read_avail(v);
   if (!v->fed && v->avail > v->fed0) v->fed = 1;
   short_ahead = ahead_short(v, m);
-  if (!short_ahead && v->ug == 1) {
+  if (!short_ahead && v->ug == 1 && !v->rev) {
     /* Most stretches lie wholly in the head or wholly in the ring, with no loop joint in them (then no lap can end
        in the stretch either): they run the plain loops, which give the same output. */
     double rmax = v->ratio + (v->d_ratio > 0 ? v->d_ratio * m : 0);
@@ -1042,7 +1092,7 @@ static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho,
     int dry = 0;
     float x0, x1, x2, x3;
     /* the four frames straight on in the sample (no loop joint among them): from the head, or from the ring */
-    int lin = !v->loopy || ((v->laps == 0 || i0 - 1 >= v->ls) && (!v->looping || i0 + 2 < v->le));
+    int lin = !v->rev && (!v->loopy || ((v->laps == 0 || i0 - 1 >= v->ls) && (!v->looping || i0 + 2 < v->le)));
     if (lin && i0 + 2 < hend) {
       if (v->is_float) {
         const float *d = (const float *)v->data + i0;

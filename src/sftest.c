@@ -24,11 +24,12 @@ static int trig_of(const char *v) {
   if (!strcmp(v, "release")) return SMP_TRIG_RELEASE;
   if (!strcmp(v, "first")) return SMP_TRIG_FIRST;
   if (!strcmp(v, "legato")) return SMP_TRIG_LEGATO;
+  if (!strcmp(v, "ambient")) return SMP_TRIG_AMBIENT;
   return -1;
 }
 
 /* one name=value of a region line; 1 when it was understood */
-static int region_opt(SmpSfRegion *r, const char *name, const char *v) {
+static int region_opt(SmpSfRegion *r, uint8_t *seq_rand, const char *name, const char *v) {
   SmpSfCond *c = &r->cond; int n = atoi(v), k;
   if (!strcmp(name, "sample")) { r->sample = n; return 1; }
   if (!strcmp(name, "lokey")) { r->lokey = (uint8_t)n; return 1; }
@@ -39,6 +40,10 @@ static int region_opt(SmpSfRegion *r, const char *name, const char *v) {
   if (!strcmp(name, "trigger")) { int t = trig_of(v); if (t < 0) return 0; c->trigger = (uint8_t)t; return 1; }
   if (!strcmp(name, "seq_len")) { c->seq_len = (uint16_t)n; return 1; }
   if (!strcmp(name, "seq_pos")) { c->seq_pos = (uint16_t)n; return 1; }
+  if (!strcmp(name, "seq_mode")) {
+    if (!strcmp(v, "random")) *seq_rand = 1; else if (!strcmp(v, "cycle")) *seq_rand = 0; else return 0;
+    return 1;
+  }
   if (!strcmp(name, "lorand")) { c->lorand = (float)atof(v); return 1; }
   if (!strcmp(name, "hirand")) { c->hirand = (float)atof(v); return 1; }
   if (!strcmp(name, "sw_lokey")) { c->sw_lokey = (int8_t)n; return 1; }
@@ -83,6 +88,7 @@ static int region_opt(SmpSfRegion *r, const char *name, const char *v) {
 
 SMP_API SmpFont *smp_sf_test_font(const char *desc, const char *path, char *err, int cap) {
   TSample *sm = NULL; SfPhdr *ph = NULL; SmpSfRegion *rg = NULL; int *rp = NULL;   /* rp: each region's preset */
+  uint8_t *rrr = NULL;                                                              /* seq_mode=random per region */
   int ns = 0, np = 0, nr = 0, line = 0, ok = 0, i;
   const char *p = desc;
   SmpFont *f = NULL; FILE *out = NULL; wchar_t *full = NULL; wchar_t w[2048];
@@ -92,7 +98,8 @@ SMP_API SmpFont *smp_sf_test_font(const char *desc, const char *path, char *err,
   if (!desc || !path) { fail(err, cap, 0, "no description or path", NULL); return NULL; }
   sm = calloc(MAX_ITEMS, sizeof *sm); ph = calloc(MAX_ITEMS + 1, sizeof *ph);
   rg = calloc(MAX_ITEMS, sizeof *rg); rp = calloc(MAX_ITEMS, sizeof *rp);
-  if (!sm || !ph || !rg || !rp) { fail(err, cap, 0, "out of memory", NULL); goto done; }
+  rrr = calloc(MAX_ITEMS, 1);
+  if (!sm || !ph || !rg || !rp || !rrr) { fail(err, cap, 0, "out of memory", NULL); goto done; }
   while (*p) {                                 /* the description, a line at a time */
     char buf[2048], word[64]; const char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
     int used = 0;
@@ -125,7 +132,7 @@ SMP_API SmpFont *smp_sf_test_font(const char *desc, const char *path, char *err,
         q += used;
         if (!eq) { fail(err, cap, line, "not name=value:", tok); goto done; }
         *eq = 0;
-        if (!region_opt(r, tok, eq + 1)) { *eq = '='; fail(err, cap, line, "can't read", tok); goto done; }
+        if (!region_opt(r, &rrr[nr], tok, eq + 1)) { *eq = '='; fail(err, cap, line, "can't read", tok); goto done; }
       }
       if (r->sample < 0 || r->sample >= ns) { fail(err, cap, line, "no such sample", NULL); goto done; }
       r->gen[SF_GEN_KEYRANGE] = (int16_t)(r->lokey | r->hikey << 8);
@@ -180,14 +187,21 @@ SMP_API SmpFont *smp_sf_test_font(const char *desc, const char *path, char *err,
   {
     size_t sreg = (size_t)nr * sizeof(SmpSfRegion);
     char *block = malloc(sreg + ((size_t)np + 1) * sizeof(int));
-    int k = 0;
+    int k = 0, any_rand = 0;
     if (!block) { fail(err, cap, 0, "out of memory", NULL); goto done; }
     f->regions = (SmpSfRegion *)block;
     f->rstart = (int *)(block + sreg);
+    f->rr_random = calloc((size_t)nr + 1, 1);
+    if (!f->rr_random) { fail(err, cap, 0, "out of memory", NULL); goto done; }
+    for (i = 0; i < nr; i++) any_rand |= rrr[i] != 0;
+    if (!any_rand) { free(f->rr_random); f->rr_random = NULL; }
     for (i = 0; i < np; i++) {                 /* regions grouped by preset, keeping their order */
       int j;
       f->rstart[i] = k;
-      for (j = 0; j < nr; j++) if (rp[j] == i) f->regions[k++] = rg[j];
+      for (j = 0; j < nr; j++) if (rp[j] == i) {
+        if (f->rr_random) f->rr_random[k] = rrr[j];
+        f->regions[k++] = rg[j];
+      }
     }
     f->rstart[np] = k;
     f->nregions = nr;
@@ -201,7 +215,7 @@ SMP_API SmpFont *smp_sf_test_font(const char *desc, const char *path, char *err,
   ok = 1;
 done:
   if (out) fclose(out);
-  free(sm); free(ph); free(rg); free(rp);
+  free(sm); free(ph); free(rg); free(rp); free(rrr);
   if (!ok) { if (f) sf_free(f); free(full); return NULL; }
   return sf_register(f, full, err, cap);       /* frees the font on failure */
 }

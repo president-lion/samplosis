@@ -30,6 +30,7 @@ enum { SF_MONO = 1, SF_RIGHT = 2, SF_LEFT = 4, SF_LINKED = 8, SF_VORBIS = 0x10, 
 
 /* the hydra's records as read from the file. Each array keeps its terminal record (EOP, EOI, the last bag)
    so a zone's range is always [x[i], x[i+1]); the counts below leave the terminal record out. */
+#define SF_PRESET_NAME 64  /* preset names (longer than SF2's 20, for SFZ and Kontakt snapshots) */
 typedef struct { char name[21]; uint16_t program, bank, bag; } SfPhdr;
 typedef struct { char name[21]; uint16_t bag; } SfInst;
 typedef struct { uint16_t gen, mod; } SfBag;
@@ -82,6 +83,7 @@ struct SmpFont {
   int is_sfz;                           /* SFZ (sfsfz.c): paths, src, shdr, phdr, order and regions are filled */
   int is_ds;                            /* Decent Sampler (sfds.c, through sfsfz.c's builder): is_sfz is set too */
   int is_exs;                           /* Logic EXS (sfexs.c, through sfsfz.c's builder): is_sfz is set too */
+  int is_nki;                           /* Native Instruments Kontakt (sfnki.c, through sfsfz.c's builder): is_sfz is set too */
   SfKnobs **knobs;                      /* Decent Sampler: per phdr preset, its knobs, effects and CC bindings, or
                                            NULL (a preset without them); NULL when no preset has them */
   uint64_t dslib_key; int dslib_pinned; /* a Decent Sampler bundle: its unpacked folder's cache key, pinned while
@@ -93,6 +95,10 @@ struct SmpFont {
                                            can't play */
   char sfz_first_ignored[64];           /* SFZ and GigaStudio: the first of them */
   SfPhdr *phdr; int nphdr;
+  char (*preset_names)[SF_PRESET_NAME]; int npreset_names;   /* full preset names, when longer than SfPhdr allows */
+  uint8_t *rr_random;                  /* per region: its round-robin set picks randomly (seq_mode=random) */
+  uint8_t cc_route[128];               /* SFZ route: a CC also sets this destination CC (destination + 1; 0 none) */
+  void *ksp;                           /* KspFont* for script-driven NKI presets, NULL otherwise */
   SfBag *pbag; int npbag;
   SmpSfMod *pmod; int npmod;
   SfGen *pgen; int npgen;
@@ -274,11 +280,12 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
 void sfz_header(SfzBuild *b, const char *name);
 void sfz_opcode(SfzBuild *b, const char *name, const char *value);
 void sfz_ignored(SfzBuild *b, const char *name);
+void sfz_allow_empty(SfzBuild *b);        /* the feed calls sfz_preset itself and some preset may have no regions */
 int sfz_cancelled(SfzBuild *b);
 void sfz_loop_whole(SfzBuild *b);
-/* sfz_preset starts a new preset (bank 0, programs 0, 1, 2 ... in call order; name cut to 20 characters): the
-   regions fed after it are its own. Called at the same places in both passes. A feed that never calls it makes one
-   preset named after the file. */
+/* sfz_preset starts a new preset (bank 0, programs 0, 1, 2 ... in call order; name cut to SF_PRESET_NAME - 1
+   characters): the regions fed after it are its own. Called at the same places in both passes. A feed that never
+   calls it makes one preset named after the file. */
 void sfz_preset(SfzBuild *b, const char *name);
 /* sfz_set_knobs hands the current preset its Decent Sampler knobs: 1 when taken (the font frees it), which is in
    the second pass only; 0 and the caller keeps it. */
@@ -306,6 +313,11 @@ int sf_parse_dslib(SmpFont *f, const char *path, int (*cancel)(void *), void *ca
    block header. sf_parse_exs: as sf_parse_sfz, for an .exs (its samples are looked for near it) */
 int sf_is_exs(const char *path, const uint8_t *head, size_t n);
 int sf_parse_exs(SmpFont *f, const char *path, int (*cancel)(void *), void *carg, char *why, int wcap);
+/* sfnki.c: Kontakt instruments (.nki): old zlib-XML files and modern unencrypted containers. sf_is_nki: the name
+   ends .nki, or the first bytes are an old header magic or a modern "hsin" container. Encrypted libraries aren't
+   read. sf_parse_nki: as sf_parse_sfz, for an .nki (loose samples are looked for near it) */
+int sf_is_nki(const char *path, const uint8_t *head, size_t n);
+int sf_parse_nki(SmpFont *f, const char *path, int (*cancel)(void *), void *carg, char *why, int wcap);
 /* sffont.c: one more hold of a sample the caller already holds (a voice takes one for its streamer) */
 void sf_hold(SmpFont *f, int sample);
 /* cache.c: a positional read on a handle opened with FILE_FLAG_OVERLAPPED, waited for on an event of the calling

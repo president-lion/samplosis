@@ -60,6 +60,7 @@
 #include <string.h>
 #include <windows.h>
 #include "sf2.h"
+#include "sfksp.h"
 #include "sfstream.h"
 #include "decode.h"
 
@@ -824,6 +825,16 @@ static DWORD pass(SmpFont *f) {
     if (f->users[p] <= 0) continue;
     n = smp_sf_regions(f, p, &r);
     for (k = 0; k < n; k++) if (r[k].sample >= 0 && r[k].sample < f->nshdr) f->need[r[k].sample] = 1;
+  }
+  if (f->ksp) {
+    const KspFont *kf = (const KspFont *)f->ksp;
+    for (p = 0; p < f->nphdr; p++) if (f->users[p] > 0) {
+      for (k = 0; k < kf->nregions; k++) {
+        int sm = kf->regions[k].sample;
+        if (sm >= 0 && sm < f->nshdr) f->need[sm] = 1;
+      }
+      break;
+    }
   }
   /* what the decode worker finished: published like any load */
   for (s = 0; s < f->nshdr; s++) if (f->dq[s] == SF_DQ_DONE) {

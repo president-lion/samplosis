@@ -1,0 +1,1656 @@
+"""KSP script runtime: compiling and running KSP, snapshot state, and script-driven NKI presets."""
+import ctypes
+
+import numpy as np
+import soundfile as sf
+
+from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub, pchunk, loop_array,
+                      k2_xml, k2_group, k2_zone, write_k2, k2path)
+from test_sf2 import sf_open, presets, regions
+from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
+
+
+def _bind_ksp(lib):
+    vp, ci, cd, cp = ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_char_p
+    sigs = {
+        "smp_ksp_compile": (vp, [cp, cp, ci]), "smp_ksp_free": (None, [vp]),
+        "smp_ksp_state_new": (vp, [vp]), "smp_ksp_state_new_host": (vp, [vp, vp]),
+        "smp_ksp_state_free": (None, [vp]), "smp_ksp_info": (ci, [vp, ci]),
+        "smp_ksp_get_int": (ci, [vp, cp, ci]), "smp_ksp_get_real": (cd, [vp, cp, ci]),
+        "smp_ksp_set_int": (None, [vp, cp, ci, ci]),
+        "smp_ksp_apply_record": (ci, [vp, cp]), "smp_ksp_note": (None, [vp, ci, ci, ci]),
+        "smp_ksp_controller": (None, [vp, ci, ci]), "smp_ksp_tick": (None, [vp, cd]),
+        "smp_ksp_persist": (None, [vp]),
+    }
+    for name, (res, args) in sigs.items():
+        f = getattr(lib, name)
+        f.restype, f.argtypes = res, args
+
+
+def _compile(lib, source):
+    _bind_ksp(lib)
+    err = ctypes.create_string_buffer(512)
+    p = lib.smp_ksp_compile(source.encode(), err, 512)
+    assert p, err.value.decode("utf-8", "replace")
+    return p
+
+
+def test_ksp_vm_records_callbacks_waits_and_timer(lib):
+    """Declarations and defaults, persistent records, callbacks, functions, waits and the ms listener timers."""
+    source = """{ Compiled on test }
+on init
+  declare $x := 1
+  declare $y := 0
+  declare $ticks := 0
+  declare $slen := 0
+  declare $rel := 0
+  declare %a[4]
+  declare ~r := 0.0
+  declare @s := ""
+  declare !sa[2]
+  set_listener($NI_SIGNAL_TIMER_MS, 1000)
+end on
+function bump
+  inc($x)
+end function
+on persistence_changed
+  $y := $y + 1000
+  if (@s = "hello")
+    $slen := 5
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($EVENT_NOTE = 60)
+    call bump
+  end if
+  if ($EVENT_VELOCITY > 100)
+    wait(1000)
+    $y := $y + 42
+  else
+    $y := $y + 7
+  end if
+end on
+on release
+  $rel := $rel + 1
+end on
+on controller
+  if ($CC_NUM = 1)
+    $y := $y + 100
+  end if
+end on
+on listener
+  $ticks := $ticks + 1
+  %a[1] := 9
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_info(p, 0) >= 9
+        assert lib.smp_ksp_info(p, 1) == 1
+        for what in (4, 5, 6, 7, 8):
+            assert lib.smp_ksp_info(p, what) == 1, what
+        assert lib.smp_ksp_info(p, 12) > 10
+        gi = lambda name, idx=0: lib.smp_ksp_get_int(st, name.encode(), idx)
+        gr = lambda name, idx=0: lib.smp_ksp_get_real(st, name.encode(), idx)
+        assert gi("$x") == 1 and gi("$y") == 0
+        # persistent records by signature and type; omitted trailing array entries repeat the last
+        assert lib.smp_ksp_apply_record(st, b"$x 3") == 1
+        assert lib.smp_ksp_apply_record(st, b"%a 1 2") == 1
+        assert lib.smp_ksp_apply_record(st, b"~r 2.5") == 1
+        assert lib.smp_ksp_apply_record(st, b"@s hello") == 1
+        assert lib.smp_ksp_apply_record(st, b"!sa alpha\nbeta") == 1
+        assert lib.smp_ksp_apply_record(st, b"$unknown 1") == 0
+        assert gi("$x") == 3 and gi("%a", 0) == 1 and gi("%a", 1) == 2
+        assert gi("%a", 2) == 2 and gi("%a", 3) == 2
+        assert abs(gr("~r") - 2.5) < 1e-9
+        # persistence_changed runs after the snapshot values are restored
+        lib.smp_ksp_persist(st)
+        assert gi("$y") == 1000 and gi("$slen") == 5
+        # note callback: function call and a wait before setting $y
+        lib.smp_ksp_note(st, 1, 60, 120)
+        assert gi("$x") == 4 and gi("$y") == 1000
+        lib.smp_ksp_tick(st, 999.0)
+        assert gi("$y") == 1000 and gi("$ticks") == 0
+        lib.smp_ksp_tick(st, 1000.0)
+        assert gi("$y") == 1042 and gi("$ticks") == 1 and gi("%a", 1) == 9
+        # controllers, immediate branch, release callback
+        lib.smp_ksp_controller(st, 1, 64)
+        assert gi("$y") == 1142
+        lib.smp_ksp_controller(st, 2, 64)
+        assert gi("$y") == 1142
+        lib.smp_ksp_note(st, 1, 62, 80)
+        assert gi("$y") == 1149 and gi("$x") == 4
+        lib.smp_ksp_note(st, 0, 60, 0)
+        assert gi("$rel") == 1
+        lib.smp_ksp_note(st, 1, 64, 120)
+        lib.smp_ksp_tick(st, 1999.0)
+        assert gi("$y") == 1149
+        lib.smp_ksp_tick(st, 2000.0)
+        assert gi("$y") == 1191
+        lib.smp_ksp_set_int(st, b"$x", 0, 11)
+        assert gi("$x") == 11
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_parser_and_vm_edge_cases(lib):
+    """Else-if chains, calls to functions declared later, bitwise ops (., .and. .or.), hex literals, string
+    concatenation, continue, string/real array search and sort, and array_equal."""
+    source = """{ Compiled on test }
+on init
+  declare $x := 0
+  declare $y := 0
+  declare $z := 0
+  declare $b := 0
+  declare @s := ""
+  declare $ok := 0
+  declare $sum := 0
+  declare $i := 0
+  declare !words[3]
+  declare ?nums[4] := (3.5, 1.5, 4.5, 2.5)
+  declare %a1[3] := (1, 2, 3)
+  declare %a2[3] := (1, 2, 3)
+  if (0 = 1)
+    $x := 1
+  else if (1 = 1)
+    $x := 2
+  else if (1 = 1)
+    $x := 3
+  else
+    $x := 4
+  end if
+  if (0 = 1)
+    $y := 1
+  else if (0 = 1)
+    $y := 2
+  else
+    $y := 3
+  end if
+  call later
+  $b := 0F0h .and. 03Ch
+  $b := $b * 100 + sh_left(1, 4)
+  $b := $b * 100 + sh_right(1024, 3)
+  $b := $b * 10 + (1 .or. 4)
+  @s := "ab" & 12
+  if (@s = "ab12")
+    $ok := 1
+  end if
+  @s := 12 & 34
+  if (@s = "1234")
+    $ok := $ok + 10
+  end if
+  while ($i < 6)
+    inc($i)
+    if ($i mod 2 = 1)
+      continue
+    end if
+    $sum := $sum + $i
+  end while
+  !words[0] := "alpha"
+  !words[1] := "beta"
+  !words[2] := "gamma"
+  $i := search(!words, "beta")
+  sort(?nums, 1)
+  $sum := $sum * 100 + $i
+  if (array_equal(%a1, %a2))
+    $ok := $ok + 100
+  end if
+end on
+function later
+  $z := 99
+end function
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        gi = lambda name, idx=0: lib.smp_ksp_get_int(st, name.encode(), idx)
+        gr = lambda name, idx=0: lib.smp_ksp_get_real(st, name.encode(), idx)
+        assert gi("$x") == 2 and gi("$y") == 3 and gi("$z") == 99
+        assert gi("$b") == 4817285
+        assert gi("$ok") == 111
+        assert gi("$sum") == 1201
+        assert abs(gr("?nums", 0) - 1.5) < 1e-9 and abs(gr("?nums", 3) - 4.5) < 1e-9
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_change_velo_and_note_update_event_variables(lib):
+    """change_velo/change_note update the event values the rest of the callback sees, and the host hooks are
+    called with the event id."""
+    source = """{ Compiled on test }
+on note
+  declare $v := 0
+  declare $n := 0
+  $v := $EVENT_VELOCITY
+  $n := $EVENT_NOTE
+  change_velo($EVENT_ID, 55)
+  change_note($EVENT_ID, 67)
+  $v := $v * 1000 + $EVENT_VELOCITY
+  $n := $n * 1000 + $EVENT_NOTE
+end on
+"""
+    p = _compile(lib, source)
+    log, keep = [], []
+    host = _Host()
+    host.rate = 48000.0
+    void = ctypes.c_void_p
+    _callback(host, "change_velo", None, [void, ctypes.c_int, ctypes.c_int],
+              lambda ctx, eid, vel: log.append(("velo", eid, vel)), keep)
+    _callback(host, "change_note", None, [void, ctypes.c_int, ctypes.c_double, ctypes.c_int],
+              lambda ctx, eid, note, rel: log.append(("note", eid, note, rel)), keep)
+    st = lib.smp_ksp_state_new_host(p, ctypes.cast(ctypes.byref(host), ctypes.c_void_p))
+    assert st
+    try:
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert ("velo", 0, 55) in log
+        assert ("note", 0, 67.0, 0) in log
+        assert lib.smp_ksp_get_int(st, b"$v", 0) == 100055
+        assert lib.smp_ksp_get_int(st, b"$n", 0) == 60067
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+class _Host(ctypes.Structure):
+    _fields_ = [("ctx", ctypes.c_void_p), ("rate", ctypes.c_double)] + [
+        (name, ctypes.c_void_p) for name in (
+            "now_us", "num_groups", "played_voices", "play_note", "ignore_event", "note_off",
+            "change_tune", "change_note", "change_vol", "change_pan", "fade_in", "fade_out",
+            "allow_group", "disallow_group", "set_event_par", "get_event_par", "set_engine_par",
+            "get_engine_par", "get_sample_length", "zone_slice_start", "find_mod", "set_controller",
+            "purge_group", "set_key_pressed", "get_cc", "transport_running", "song_position",
+            "load_array", "find_group", "pgs_create", "pgs_get", "pgs_set", "pgs_get_str", "pgs_set_str",
+            "persist_get", "change_velo", "get_event_ids", "event_status", "get_event_par_arr",
+            "set_event_mark", "delete_event_mark", "get_event_mark", "get_purge_state", "group_name",
+            "pgs_exists")]
+
+
+def _callback(host, name, res, args, fn, keep):
+    cb = ctypes.CFUNCTYPE(res, *args)(fn)
+    setattr(host, name, ctypes.cast(cb, ctypes.c_void_p))
+    keep.append(cb)
+    return cb
+
+
+def test_ksp_host_callbacks(lib):
+    """The VM's host bridge: play_note, tuning, volume, group mask, engine params, fades and waits."""
+    source = """{ Compiled on test }
+on init
+  declare $id
+  declare $seen
+end on
+on note
+  ignore_event($EVENT_ID)
+  $id := play_note($EVENT_NOTE, $EVENT_VELOCITY, 100, 500000)
+  change_tune($id, 100000, 1)
+  change_vol($id, -6000, 1)
+  set_event_par_arr($id, $EVENT_PAR_ALLOW_GROUP, 0, 2)
+  set_engine_par($ENGINE_PAR_TUNE, 666667, 0, -1, -1)
+  fade_out($id, 2000)
+  wait(1000)
+  $seen := 7
+end on
+"""
+    p = _compile(lib, source)
+    log, keep = [], []
+    host = _Host()
+    host.rate = 48000.0
+    next_id = [40]
+    void = ctypes.c_void_p
+
+    def play(ctx, note, vel, off, length):
+        eid = next_id[0]
+        next_id[0] += 1
+        log.append(("play", eid, note, vel, off, length))
+        return eid
+
+    def ignore(ctx, eid):
+        log.append(("ign", eid))
+
+    def tune(ctx, eid, amt, rel):
+        log.append(("tune", eid, amt, rel))
+
+    def vol(ctx, eid, amt, rel):
+        log.append(("vol", eid, amt, rel))
+
+    def setev(ctx, eid, par, val, last):
+        log.append(("setev", eid, par, val, last))
+
+    def setep(ctx, par, val, g, slot, bus):
+        log.append(("setep", par, val, g, slot, bus))
+
+    def fout(ctx, eid, us):
+        log.append(("fout", eid, us))
+
+    _callback(host, "play_note", ctypes.c_int, [void, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int],
+              play, keep)
+    _callback(host, "ignore_event", None, [void, ctypes.c_int], ignore, keep)
+    _callback(host, "change_tune", None, [void, ctypes.c_int, ctypes.c_double, ctypes.c_int], tune, keep)
+    _callback(host, "change_vol", None, [void, ctypes.c_int, ctypes.c_double, ctypes.c_int], vol, keep)
+    _callback(host, "set_event_par", None,
+              [void, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int], setev, keep)
+    _callback(host, "set_engine_par", None,
+              [void, ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_int], setep, keep)
+    _callback(host, "fade_out", None, [void, ctypes.c_int, ctypes.c_double], fout, keep)
+    st = lib.smp_ksp_state_new_host(p, ctypes.cast(ctypes.byref(host), ctypes.c_void_p))
+    assert st
+    try:
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert ("play", 40, 60, 100, 100, 500000) in log
+        assert ("tune", 40, 100000.0, 1) in log
+        assert ("vol", 40, -6000.0, 1) in log
+        ev = [x for x in log if x[0] == "setev"]
+        assert len(ev) == 1 and ev[0][1] == 40 and ev[0][3] == 0 and ev[0][4] == 2
+        ep = [x for x in log if x[0] == "setep"]
+        assert len(ep) == 1 and ep[0][2] == 666667 and ep[0][3] == 0
+        assert ep[0][4] == -1 and ep[0][5] == -1
+        assert ("fout", 40, 2000.0) in log
+        assert lib.smp_ksp_get_int(st, b"$seen", 0) == 0
+        lib.smp_ksp_tick(st, 1000.0)
+        assert lib.smp_ksp_get_int(st, b"$seen", 0) == 7
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+SCRIPTED = """{ Compiled on test }
+on init
+  declare $which := 0
+  declare $tune := 0
+  declare $pan := 500000
+  declare $id
+  declare $g
+  declare $dummy
+end on
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_TUNE, 500000 + $tune * 125000 / 9, 0, -1, -1)
+  set_engine_par($ENGINE_PAR_TUNE, 500000 + $tune * 125000 / 9, 1, -1, -1)
+  set_engine_par($ENGINE_PAR_STEREO_PAN, $pan, 0, -1, -1)
+  set_engine_par($ENGINE_PAR_STEREO_PAN, $pan, 1, -1, -1)
+  $id := play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  $g := 0
+  while ($g < $NUM_GROUPS)
+    if ($g # $which)
+      set_event_par_arr($id, $EVENT_PAR_ALLOW_GROUP, 0, $g)
+    end if
+    inc($g)
+  end while
+end on
+"""
+
+
+def _snap_records(which, tune, pan):
+    recs = [("$dummy", [k]) for k in range(5)]
+    recs += [("$which", [which]), ("$tune", [tune]), ("$pan", [pan])]
+    return recs
+
+
+def _render(lib, path, preset, tmp_path, tag, secs=0.35, events=None):
+    s = lib.smp_synth_new(float(OUT), 256)
+    assert s
+    try:
+        lib.smp_synth_set_param(s, 33, 0.0)                       # no effects
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 %d\nsf_used 0:%d\n'
+                 % (str(path), preset, preset)).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        out = tmp_path / ("ksp_%s.wav" % tag)
+        frames = int(secs * OUT)
+        if events is None:
+            events = "midi 144 60 100 0\nmidi 128 60 0 %d\n" % (frames - 100)
+        assert lib.smp_synth_render_test(s, events.encode(), frames, 256, str(out).encode(), 0) == 0
+        x, rate = sf.read(str(out), dtype="float32", always_2d=True)
+        assert rate == OUT and x.shape == (frames, 2) and np.all(np.isfinite(x))
+        return x
+    finally:
+        lib.smp_synth_free(s)
+
+
+def _rms(x):
+    return float(np.sqrt(np.mean(np.square(x)) + 1e-30))
+
+
+def _freq(x, rate):
+    w = np.hanning(len(x))
+    spec = np.abs(np.fft.rfft(x * w, 4 * len(x)))
+    return float(np.argmax(spec) * rate / (4 * len(x)))
+
+
+def test_ksp_digit_leading_and_polyphonic_variables(lib):
+    """KSP variable names may start with a digit and may be declared polyphonic; both are ordinary variables."""
+    source = """{ Compiled on test }
+on init
+  declare $2x := 5
+  declare polyphonic $3y
+  $3y := $2x + 4
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$2x", 0) == 5
+        assert lib.smp_ksp_get_int(st, b"$3y", 0) == 9
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_scripted_nki_multiple_slots_pgs_find_group_and_pgs_changed(lib, tmp_path):
+    """All script slots run and share PGS: slot 0 sets a key, slot 1 reads it and find_group by name, on
+    pgs_changed runs once after init, and digit-leading / polyphonic variables work."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    write_wav(inst / "b.wav", sine(n, 880.0))
+    slot0 = """on init
+  declare $0slot := 1
+  pgs_create_key(SHARED_KEY, 2)
+  pgs_set_key_val(SHARED_KEY, 0, 7)
+end on
+"""
+    slot1 = """on init
+  declare polyphonic $3id
+  declare $g
+end on
+on pgs_changed
+  pgs_set_key_val(SHARED_KEY, 1, 1)
+end on
+on note
+  ignore_event($EVENT_ID)
+  disallow_group($ALL_GROUPS)
+  $g := find_group("SG1")
+  if (pgs_get_key_val(SHARED_KEY, 0) = 7 and pgs_get_key_val(SHARED_KEY, 1) = 1)
+    allow_group($g)
+    $3id := play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    nki = write_k5_nki(inst / "Multi.nki", name="Multi",
+                       groups=[(group_pub("SG0"), b""), (group_pub("SG1"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0))),
+                              (1, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=1), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav", "b.wav"], raw_scripts=[(slot0, []), (slot1, [])])
+    f, err = sf_open(lib, nki)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Multi")]
+        assert ignored(lib, f) == (0, "")
+    finally:
+        lib.smp_sf_close(f)
+    x = _render(lib, nki, 0, tmp_path, "multi", secs=0.2, events="midi 144 60 100 0\nmidi 128 60 0 4000\n")
+    assert _rms(x) > 0.02
+    assert abs(_freq(x[:, 0], OUT) - 880.0) < 12.0       # find_group selected group 1, not group 0
+
+
+def test_scripted_nki_read_persistent_var_during_init(lib, tmp_path):
+    """A saved variable record read inside on init is available to later init expressions."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    script = """on init
+  declare $v := 1
+  declare $w := 0
+  read_persistent_var($v)
+  $w := $v
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($w = 5)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    nki = write_k5_nki(inst / "Persist.nki", name="Persist",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"], raw_script=script, raw_records=["$v 5"])
+    x = _render(lib, nki, 0, tmp_path, "persist", secs=0.2)
+    assert _rms(x) > 0.02
+
+
+def test_scripted_nki_snapshots_nested_and_direct(lib, tmp_path):
+    """A timed KSP NKI with nested snapshots: all persistent records reach the VM; snapshot state selects the
+    group, tunes the group (-36..+36 semitones over 0..1000000) and pans it; template zones play only once."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments" / "Cat"
+    snapdir = libdir / "Snapshots" / "01. Scripted" / "Sub"
+    inst.mkdir(parents=True)
+    snapdir.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    write_wav(inst / "b.wav", sine(n, 880.0))
+    groups = [(group_pub("G0"), b""), (group_pub("G1"), b"")]
+    zones = [
+        (0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127, num_frames=n,
+                     filename_id=0), pchunk(0x39, loop_array(0))),
+        (1, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127, num_frames=n,
+                     filename_id=1), pchunk(0x39, loop_array(0))),
+    ]
+    nki = write_k5_nki(inst / "01. Scripted.nki", name="Scripted", groups=groups, zones=zones,
+                       files=["a.wav", "b.wav"], script=SCRIPTED)
+    default = snapdir / "Default.nksn"
+    wide = snapdir / "Wide.nksn"
+    # Default: group 0 (440 Hz), +12 semitones (880 Hz), hard left
+    write_nksn(default, snap_state([1.0, 1.0], [0.0, 0.0], [0, 0], _snap_records(0, 12, 0)))
+    # Wide: group 1 (880 Hz), -12 semitones (440 Hz), centre
+    write_nksn(wide, snap_state([1.0, 1.0], [0.0, 0.0], [0, 0], _snap_records(1, -12, 500000)))
+
+    f, err = sf_open(lib, nki)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Default"), (0, 1, "Wide")]
+        assert len(regions(lib, f, 0)) == 2                 # shared template bank
+        assert regions(lib, f, 1) == []                     # snapshots are played by the script
+        assert ignored(lib, f) == (0, "")                   # this script uses only supported parameters
+        assert lib.smp_sf_problem(f) in (None, b"")
+    finally:
+        lib.smp_sf_close(f)
+
+    # direct open of a nested snapshot finds the instrument under Instruments/Cat and gives just that snapshot
+    f, err = sf_open(lib, default)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Default")]
+        assert len(regions(lib, f, 0)) == 2
+    finally:
+        lib.smp_sf_close(f)
+
+    x0 = _render(lib, nki, 0, tmp_path, "default")
+    assert _rms(x0[:, 0]) > 0.02
+    assert _rms(x0[:, 1]) < _rms(x0[:, 0]) * 0.01           # hard left
+    assert abs(_freq(x0[:, 0], OUT) - 880.0) < 12.0
+    x1 = _render(lib, nki, 1, tmp_path, "wide")
+    assert _rms(x1[:, 0]) > 0.02
+    assert abs(_rms(x1[:, 0]) - _rms(x1[:, 1])) < 0.05 * _rms(x1[:, 0])   # centre
+    assert abs(_freq(x1[:, 0], OUT) - 440.0) < 12.0
+
+
+POLL_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_CUTOFF, 900000, 0, -1, -1)
+  while (get_engine_par($ENGINE_PAR_CUTOFF, 0, -1, -1) # 900000)
+    wait(100)
+    set_engine_par($ENGINE_PAR_CUTOFF, 900000, 0, -1, -1)
+  end while
+  set_engine_par($ENGINE_PAR_STEREO, 250000, 0, 0, -1)
+  while (get_engine_par($ENGINE_PAR_STEREO, 0, 0, -1) # 250000)
+    wait(100)
+    set_engine_par($ENGINE_PAR_STEREO, 250000, 0, 0, -1)
+  end while
+  set_engine_par($ENGINE_PAR_TUNE, 666667, 0, -1, -1)
+  while (get_engine_par($ENGINE_PAR_TUNE, 0, -1, -1) # 666667)
+    wait(1000)
+    set_engine_par($ENGINE_PAR_TUNE, 666667, 0, -1, -1)
+  end while
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+
+
+def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None):
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    n = n or RATE // 2
+    if stereo:
+        left = sine(n, 440.0)
+        right = sine(n, 880.0)
+        write_wav(inst / "a.wav", np.stack([left, right], axis=1))
+    else:
+        write_wav(inst / "a.wav", sine(n, 440.0))
+    return write_k5_nki(inst / (name + ".nki"), name=name,
+                        groups=[(group_pub("G0"), b"")],
+                        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                            num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=script)
+
+
+FX_DELAY_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_REPLIKA,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_DRY_LEVEL,0,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN,396851,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_TIME,100000,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_FEEDBACK,500000,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_LOWCUT,0,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_HIGHCUT,1000000,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_SATURATION,0,-1,6,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_DEPTH,0,-1,6,$NI_INSERT_BUS)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,50000)
+end on
+"""
+
+
+def test_scripted_delay_effect_and_bypass(lib, tmp_path):
+    """A KSP Replika insert delay with dry muted produces its echo at the set time, feeds back, and bypassing
+    it passes the dry note instead."""
+    nki = _simple_scripted_nki(tmp_path, "Delay", FX_DELAY_SCRIPT)
+    x = _render(lib, nki, 0, tmp_path, "delay", secs=0.65,
+                events="midi 144 60 100 0\n")
+    assert float(np.max(np.abs(x[:int(0.08 * OUT)]))) < 0.01        # delay time 100 ms, dry muted
+    echo1 = float(np.max(np.abs(x[int(0.09 * OUT):int(0.18 * OUT)])))
+    echo2 = float(np.max(np.abs(x[int(0.18 * OUT):int(0.28 * OUT)])))
+    assert echo1 > 0.02
+    assert 0.05 < echo2 < echo1 * 0.85                              # feedback repeats at half gain
+    bypass_nki = _simple_scripted_nki(
+        tmp_path, "DelayBypass", FX_DELAY_SCRIPT.replace(
+            "  set_engine_par($ENGINE_PAR_RDL_DEPTH,0,-1,6,$NI_INSERT_BUS)",
+            "  set_engine_par($ENGINE_PAR_RDL_DEPTH,0,-1,6,$NI_INSERT_BUS)\n"
+            "  set_engine_par($ENGINE_PAR_EFFECT_BYPASS,1,-1,6,$NI_INSERT_BUS)"))
+    y = _render(lib, bypass_nki, 0, tmp_path, "delaybp", secs=0.25,
+                events="midi 144 60 100 0\n")
+    assert float(np.max(np.abs(y[:int(0.05 * OUT)]))) > 0.02         # bypass: the dry note sounds
+    assert float(np.max(np.abs(y[int(0.12 * OUT):]))) < 0.002        # and there is no echo
+
+
+FX_REVERB_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_IRC,-1,7,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_DRY_LEVEL,0,-1,7,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN,396851,-1,7,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_IRC_PREDELAY,0,-1,7,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_IRC_LENGTH_RATIO_LR,700000,-1,7,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_IRC_FREQ_LOWPASS_LR,1000000,-1,7,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_IRC_FREQ_HIGHPASS_LR,0,-1,7,$NI_INSERT_BUS)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,50000)
+end on
+"""
+
+
+def test_scripted_reverb_effect_and_bypass(lib, tmp_path):
+    """A KSP IRC reverb insert with dry muted leaves a decaying tail after the note; bypass gives dry only."""
+    nki = _simple_scripted_nki(tmp_path, "Verb", FX_REVERB_SCRIPT)
+    x = _render(lib, nki, 0, tmp_path, "verb", secs=0.9, events="midi 144 60 100 0\n")
+    direct = float(np.max(np.abs(x[:int(0.07 * OUT)])))
+    tail = float(np.max(np.abs(x[int(0.25 * OUT):int(0.45 * OUT)])))
+    assert direct > 0.005 and tail > 0.002
+    assert float(np.max(np.abs(x[int(0.75 * OUT):]))) < tail * 0.6
+    bypass_nki = _simple_scripted_nki(
+        tmp_path, "VerbBypass", FX_REVERB_SCRIPT.replace(
+            "  set_engine_par($ENGINE_PAR_IRC_FREQ_HIGHPASS_LR,0,-1,7,$NI_INSERT_BUS)",
+            "  set_engine_par($ENGINE_PAR_IRC_FREQ_HIGHPASS_LR,0,-1,7,$NI_INSERT_BUS)\n"
+            "  set_engine_par($ENGINE_PAR_EFFECT_BYPASS,1,-1,7,$NI_INSERT_BUS)"))
+    y = _render(lib, bypass_nki, 0, tmp_path, "verb_bp", secs=0.25,
+                events="midi 144 60 100 0\n")
+    assert float(np.max(np.abs(y[:int(0.05 * OUT)]))) > 0.02
+    assert float(np.max(np.abs(y[int(0.12 * OUT):]))) < 0.002
+
+
+def _group_filter_script(subtype, bypass):
+    return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,4,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,%s,0,4,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,250000,0,4,-1)
+  set_engine_par($ENGINE_PAR_RESONANCE,0,0,4,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_BYPASS,%d,0,4,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,80000)
+end on
+""" % (subtype, bypass)
+
+
+def test_scripted_group_filter_type_and_bypass(lib, tmp_path):
+    """A group insert filter slot applies its subtype and cutoff, and bypass opens it again."""
+    x_lp = _render(lib, _simple_scripted_nki(tmp_path, "LP", _group_filter_script("$FILTER_TYPE_SV_LP1", 0)),
+                   0, tmp_path, "lp", secs=0.1, events="midi 144 60 100 0\n")
+    x_byp = _render(lib, _simple_scripted_nki(tmp_path, "LPB", _group_filter_script("$FILTER_TYPE_SV_LP1", 1)),
+                    0, tmp_path, "lpb", secs=0.1, events="midi 144 60 100 0\n")
+    x_hp = _render(lib, _simple_scripted_nki(tmp_path, "HP", _group_filter_script("$FILTER_TYPE_SV_HP1", 0)),
+                   0, tmp_path, "hp", secs=0.1, events="midi 144 60 100 0\n")
+    rlp, rbyp, rhp = _rms(x_lp), _rms(x_byp), _rms(x_hp)
+    assert rbyp > 0.01
+    assert rlp < rbyp * 0.5                   # 440 Hz is well above the lowered cutoff
+    assert rhp > rbyp * 0.6                   # a high-pass at the same cutoff keeps most of it
+
+
+def _insert_filter_script(subtype, bypass):
+    return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,-1,0,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,%s,-1,0,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_CUTOFF,250000,-1,0,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RESONANCE,0,-1,0,$NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_EFFECT_BYPASS,%d,-1,0,$NI_INSERT_BUS)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,80000)
+end on
+""" % (subtype, bypass)
+
+
+def test_scripted_instrument_filter_chain(lib, tmp_path):
+    """Instrument insert filter slots run on the script's mix with their subtype and bypass."""
+    x_lp = _render(lib, _simple_scripted_nki(tmp_path, "ILP", _insert_filter_script("$FILTER_TYPE_SV_LP1", 0)),
+                   0, tmp_path, "ilp", secs=0.1, events="midi 144 60 100 0\n")
+    x_hp = _render(lib, _simple_scripted_nki(tmp_path, "IHP", _insert_filter_script("$FILTER_TYPE_SV_HP1", 0)),
+                   0, tmp_path, "ihp", secs=0.1, events="midi 144 60 100 0\n")
+    x_byp = _render(lib, _simple_scripted_nki(tmp_path, "IBP", _insert_filter_script("$FILTER_TYPE_SV_LP1", 1)),
+                    0, tmp_path, "ibp", secs=0.1, events="midi 144 60 100 0\n")
+    rlp, rhp, rbyp = _rms(x_lp), _rms(x_hp), _rms(x_byp)
+    assert rbyp > 0.01
+    assert rlp < rbyp * 0.5
+    assert rhp > rbyp * 0.6
+
+
+def test_ksp_stop_wait_and_callback_id(lib):
+    """$NI_CALLBACK_ID identifies a waiting callback for stop_wait()."""
+    source = """{ Compiled on test }
+on init
+  declare $cid := 0
+  declare $after := 0
+end on
+on controller
+  if ($CC_NUM = 1)
+    $cid := $NI_CALLBACK_ID
+    wait(1000)
+    $after := 1
+  end if
+end on
+on note
+  if ($EVENT_NOTE = 60)
+    stop_wait($cid, 1)
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        lib.smp_ksp_controller(st, 1, 64)
+        cid = lib.smp_ksp_get_int(st, b"$cid", 0)
+        assert cid > 0
+        lib.smp_ksp_tick(st, 2000.0)
+        assert lib.smp_ksp_get_int(st, b"$after", 0) == 1
+        lib.smp_ksp_controller(st, 1, 64)
+        cid = lib.smp_ksp_get_int(st, b"$cid", 0)
+        lib.smp_ksp_note(st, 1, 60, 100)
+        lib.smp_ksp_tick(st, 4000.0)
+        assert cid > 0
+        # the second wait was stopped before it fired
+        assert lib.smp_ksp_get_int(st, b"$after", 0) == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+MASTER_VOLUME_SCRIPT = """{ Compiled on test }
+on init
+  set_engine_par($ENGINE_PAR_VOLUME, 315000, -1, -1, -1)
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 80000)
+end on
+"""
+
+
+def test_scripted_instrument_volume_master(lib, tmp_path):
+    """Instrument-level volume (group -1) scales the script's mix, and get_engine_par reports its neutral
+    defaults for pan and volume."""
+    plain = _simple_scripted_nki(tmp_path, "MasterVolPlain", PLAIN_PLAY_SCRIPT)
+    quiet = _simple_scripted_nki(tmp_path, "MasterVolQuiet", MASTER_VOLUME_SCRIPT)
+    xp = _render(lib, plain, 0, tmp_path, "mvp", secs=0.12, events="midi 144 60 100 0\n")
+    xq = _render(lib, quiet, 0, tmp_path, "mvq", secs=0.12, events="midi 144 60 100 0\n")
+    rp, rq = _rms(xp), _rms(xq)
+    assert rp > 0.02 and 0.05 < rq / rp < 0.25, (rp, rq)
+
+
+STEREO_WIDTH_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_STEREO,0,0,0,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,80000)
+end on
+"""
+
+PLAIN_PLAY_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,80000)
+end on
+"""
+
+
+def _tone_amp(x, hz):
+    spec = np.abs(np.fft.rfft(x))
+    k = int(round(hz * len(x) / OUT))
+    return float(spec[k] / max(len(x), 1))
+
+
+def test_scripted_stereo_width_modeller(lib, tmp_path):
+    """A stereo sample at normal group width keeps its channels apart; setting the Stereo Modeller to 0
+    collapses it to mono in both channels."""
+    nki_wide = _simple_scripted_nki(tmp_path, "StereoWide", PLAIN_PLAY_SCRIPT, stereo=True)
+    nki_mono = _simple_scripted_nki(tmp_path, "StereoMono", STEREO_WIDTH_SCRIPT, stereo=True)
+    xw = _render(lib, nki_wide, 0, tmp_path, "sw", secs=0.06, events="midi 144 60 100 0\n")
+    xm = _render(lib, nki_mono, 0, tmp_path, "sm", secs=0.06, events="midi 144 60 100 0\n")
+    segw = xw[int(0.01 * OUT):int(0.05 * OUT), 0]
+    segm = xm[int(0.01 * OUT):int(0.05 * OUT), 0]
+    assert _tone_amp(segw, 440) > _tone_amp(segw, 880) * 5       # normal: left is mostly 440
+    assert _tone_amp(segm, 880) > _tone_amp(segm, 440) * 0.5     # collapsed: 880 in left too
+
+
+def test_scripted_engine_param_polling_does_not_wedge_notes(lib, tmp_path):
+    """A script that waits until get_engine_par returns the value it just set must finish its note callback, so
+    repeated notes play (Breakout Pro polls cutoff, modulation and tuning this way)."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "Poll.nki", name="Poll",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"], script=POLL_SCRIPT)
+    f, err = sf_open(lib, nki)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Poll")]
+        assert len(regions(lib, f, 0)) == 1
+    finally:
+        lib.smp_sf_close(f)
+    events = "midi 144 60 100 0\nmidi 128 60 0 9600\nmidi 144 60 100 19200\nmidi 128 60 0 28800\n"
+    x = _render(lib, nki, 0, tmp_path, "poll", secs=0.9, events=events)
+    assert float(np.max(np.abs(x[:int(0.18 * OUT)]))) > 0.02
+    assert float(np.max(np.abs(x[int(0.45 * OUT):int(0.8 * OUT)]))) > 0.02
+
+
+MOD_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 0, 0, find_mod(0, "VOL_ENV_TABLE"), -1)
+  wait(50000)
+  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 1000000, 0, find_mod(0, "VOL_ENV_TABLE"), -1)
+  wait(50000)
+  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 0, 0, find_mod(0, "VOL_ENV_TABLE"), -1)
+end on
+"""
+
+
+def test_scripted_group_volume_modulator(lib, tmp_path):
+    """find_mod and MOD_TARGET_INTENSITY drive a live voice's gain: 0 is full level, 1000000 is silent."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "Mod.nki", name="Mod",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"], script=MOD_SCRIPT)
+    x = _render(lib, nki, 0, tmp_path, "mod", secs=0.22)
+    assert float(np.max(np.abs(x[:int(0.04 * OUT)]))) > 0.02
+    assert float(np.max(np.abs(x[int(0.07 * OUT):int(0.09 * OUT)]))) < 0.005
+    assert float(np.max(np.abs(x[int(0.14 * OUT):int(0.2 * OUT)]))) > 0.02
+
+
+LFO_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  set_engine_par($ENGINE_PAR_INTMOD_FREQUENCY, 1000000, 0, find_mod(0, "LFO_SINE"), -1)
+  set_engine_par($ENGINE_PAR_INTMOD_BYPASS, 0, 0, find_mod(0, "LFO_SINE"), -1)
+  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 1000000, 0, find_mod(0, "LFO_SINE"), -1)
+end on
+"""
+
+
+def test_scripted_lfo_volume_modulator(lib, tmp_path):
+    """An enabled LFO_SINE group modulator at full depth sweeps the voice gain."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "Lfo.nki", name="Lfo",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"], script=LFO_SCRIPT)
+    x = _render(lib, nki, 0, tmp_path, "lfo", secs=0.2)
+    hi = float(np.sqrt(np.mean(x[int(0.02 * OUT):int(0.04 * OUT)] ** 2)))
+    lo = float(np.sqrt(np.mean(x[int(0.065 * OUT):int(0.09 * OUT)] ** 2)))
+    assert hi > 0.02 and lo < hi * 0.4
+
+
+def test_banked_nki_uncompiled_script_records_and_default_note(lib, tmp_path):
+    """A BANK-wrapped NKI with an uncompiled script and saved records imports; a script with no on note
+    lets the default note play using its allowed groups, and disallow_group($ALL_GROUPS) masks the rest."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    write_wav(inst / "b.wav", sine(n, 880.0))
+    script = """on init
+  declare $g := 0
+end on
+on persistence_changed
+  disallow_group($ALL_GROUPS)
+  allow_group($g)
+end on
+"""
+    nki = write_k5_nki(inst / "Banked.nki", name="Banked",
+                       groups=[(group_pub("G0"), b""), (group_pub("G1"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0))),
+                              (1, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=1), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav", "b.wav"], banked=True, raw_script=script, raw_records=["$g 1"])
+    f, err = sf_open(lib, nki)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Banked")]
+        assert len(regions(lib, f, 0)) == 2
+        assert ignored(lib, f) == (0, "")
+    finally:
+        lib.smp_sf_close(f)
+    x = _render(lib, nki, 0, tmp_path, "banked", secs=0.2, events="midi 144 60 100 0\nmidi 128 60 0 4000\n")
+    assert _rms(x) > 0.02
+    assert abs(_freq(x[:, 0], OUT) - 880.0) < 12.0       # record selected group 1; group 0 is masked
+
+
+def test_sfz_direction_reverse_plays_backwards(lib, tmp_path):
+    """direction=reverse streams a long sample backwards from its end."""
+    n = RATE
+    write_wav(tmp_path / "a.wav", np.concatenate([sine(n // 2, 220.0), sine(n // 2, 880.0)]))
+    path = write_sfz(tmp_path / "r.sfz", "<region> sample=a.wav direction=reverse key=60 pitch_keycenter=60\n")
+    f = opened(lib, path)
+    try:
+        assert regions(lib, f, 0)[0].cond.reverse == 1
+    finally:
+        lib.smp_sf_close(f)
+    p = Player(lib, tmp_path, path)
+    try:
+        x = p.render([on(60, 100, 0), off(60, 0.8)], 0.7)
+        assert abs(_freq(x[:int(0.35 * OUT)], OUT) - 880.0) < 15.0
+    finally:
+        p.free()
+
+
+def test_sfz_direction_reverse_loops(lib, tmp_path):
+    """direction=reverse loops over the mapped loop range, both from held memory and while streaming a
+    sample longer than one second."""
+    tones = [220.0, 440.0, 880.0, 1760.0]
+    x = np.concatenate([sine(RATE // 2, hz) for hz in tones])
+    loop_start, loop_end = int(0.6 * RATE), int(0.9 * RATE) - 1
+    write_wav(tmp_path / "rloop.wav", x, loop=(loop_start, loop_end))
+    path = write_sfz(tmp_path / "rl.sfz",
+                     "<region> sample=rloop.wav key=60 pitch_keycenter=60 direction=reverse "
+                     "loop_mode=loop_continuous loop_start=%d loop_end=%d\n" % (loop_start, loop_end))
+    p = Player(lib, tmp_path, path)
+    try:
+        y = p.render([on(60, 100, 0), off(60, 1.45)], 1.5)
+        early = _freq(y[int(0.05 * OUT):int(0.25 * OUT)], OUT)
+        late = _freq(y[int(1.15 * OUT):int(1.40 * OUT)], OUT)
+        assert abs(early - 1760.0) < 40.0, early
+        assert abs(late - 440.0) < 20.0, late
+        assert _rms(y[int(1.15 * OUT):int(1.40 * OUT)]) > 0.05
+    finally:
+        p.free()
+    short = np.concatenate([sine(RATE // 10, 220.0), sine(RATE // 10, 440.0), sine(RATE // 10, 880.0)])
+    sls, sle = RATE // 10, RATE // 5 - 1
+    write_wav(tmp_path / "rs.wav", short, loop=(sls, sle))
+    spath = write_sfz(tmp_path / "rs.sfz",
+                      "<region> sample=rs.wav key=60 pitch_keycenter=60 direction=reverse "
+                      "loop_mode=loop_continuous loop_start=%d loop_end=%d\n" % (sls, sle))
+    p = Player(lib, tmp_path, spath)
+    try:
+        y = p.render([on(60, 100, 0), off(60, 0.5)], 0.55)
+        early = _freq(y[int(0.02 * OUT):int(0.08 * OUT)], OUT)
+        late = _freq(y[int(0.30 * OUT):int(0.45 * OUT)], OUT)
+        assert abs(early - 880.0) < 30.0, early
+        assert abs(late - 440.0) < 20.0, late
+        assert _rms(y[int(0.30 * OUT):int(0.45 * OUT)]) > 0.05
+    finally:
+        p.free()
+
+
+class SmpKspUiInfo(ctypes.Structure):
+    _fields_ = [("label", ctypes.c_char * 128), ("name", ctypes.c_char * 64),
+                ("script_title", ctypes.c_char * 96), ("kind", ctypes.c_int), ("script", ctypes.c_int),
+                ("is_int", ctypes.c_int), ("lo", ctypes.c_double), ("hi", ctypes.c_double),
+                ("value", ctypes.c_double)]
+
+
+def _bind_ui(lib):
+    vp, ci, cd, cp = ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_char_p
+    sigs = {
+        "smp_synth_ksp_ui_count": (ci, [vp]),
+        "smp_synth_ksp_ui_unlabeled": (ci, [vp]),
+        "smp_synth_ksp_ui_info": (ci, [vp, ci, ctypes.POINTER(SmpKspUiInfo)]),
+        "smp_synth_ksp_ui_menu_count": (ci, [vp, ci]),
+        "smp_synth_ksp_ui_menu_item": (ci, [vp, ci, ci, cp, ci, ctypes.POINTER(cd)]),
+        "smp_synth_ksp_ui_get": (cd, [vp, ci]),
+        "smp_synth_ksp_ui_set": (None, [vp, ci, cd]),
+    }
+    for name, (res, args) in sigs.items():
+        f = getattr(lib, name)
+        f.restype, f.argtypes = res, args
+
+
+def _ui_list(lib, s):
+    out = []
+    for i in range(lib.smp_synth_ksp_ui_count(s)):
+        inf = SmpKspUiInfo()
+        assert lib.smp_synth_ksp_ui_info(s, i, ctypes.byref(inf))
+        out.append(inf)
+    return out
+
+
+def _ui_index(lib, s, name):
+    for i, inf in enumerate(_ui_list(lib, s)):
+        if inf.name == name.encode():
+            return i
+    raise AssertionError(name)
+
+
+def _ui_render(lib, s, out, secs=0.2):
+    events = b"midi 144 60 100 0\nmidi 128 60 0 4000\n"
+    frames = int(secs * OUT)
+    assert lib.smp_synth_render_test(s, events, frames, 256, str(out).encode(), 0) == 0
+    return np.asarray(sf.read(str(out), dtype="float32", always_2d=True)[0])
+
+
+UI_TEST_SCRIPT = """{ Compiled on test }
+on init
+  set_script_title("Main")
+  declare ui_slider $gain (0, 1000)
+  set_text($gain, "Gain")
+  declare ui_knob $level (0, 100, 2)
+  set_text($level, "Level")
+  declare ui_switch $mute
+  set_text($mute, "Mute")
+  declare ui_menu $mode
+  set_text($mode, "Mode")
+  add_menu_item($mode, "First", 10)
+  add_menu_item($mode, "Second", 20)
+  add_menu_item($mode, "Hidden", 30)
+  set_menu_item_visibility($mode, 2, 0)
+  declare ui_slider $hidden (0, 10)
+  set_text($hidden, "Hidden")
+  hide_part($hidden, $HIDE_WHOLE_CONTROL)
+  declare ui_label $lab (1, 1)
+  set_text($lab, "A label")
+  declare $calls := 0
+end on
+on ui_control($gain)
+  $calls := $calls + 1
+  $level := $gain / 10
+end on
+on ui_control($mute)
+  $calls := $calls + 100
+end on
+on ui_control($mode)
+  if ($mode = 20)
+    $mute := 1
+  end if
+end on
+on ui_control($level)
+  $calls := $calls + 1
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+
+
+def test_ksp_ui_controls_declared_and_restored(lib, tmp_path):
+    """Declared sliders, knobs, switches and menus expose labels, ranges and visible menu items; hidden controls
+    and labels stay out; changing one fires ui_control, updates other controls, and the changed values survive a
+    state save/load."""
+    _bind_ui(lib)
+    nki = _simple_scripted_nki(tmp_path, "Ui", UI_TEST_SCRIPT)
+    err = ctypes.create_string_buffer(1024)
+    state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % str(nki)).encode()
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        ui = _ui_list(lib, s)
+        assert [(x.label.decode(), x.name.decode(), x.kind, x.script) for x in ui] == [
+            ("Gain", "$gain", 0, 0), ("Level", "$level", 0, 0), ("Mute", "$mute", 1, 0),
+            ("Mode", "$mode", 2, 0)], [x.label for x in ui]
+        assert all(x.script_title == b"Main" for x in ui)
+        gain, level, mute, mode = (ui[0], ui[1], ui[2], ui[3])
+        assert (gain.lo, gain.hi, gain.is_int) == (0, 1000, 1)
+        assert (level.lo, level.hi) == (0, 100)
+        assert lib.smp_synth_ksp_ui_menu_count(s, 3) == 2
+        items = []
+        for k in range(2):
+            lab = ctypes.create_string_buffer(64); val = ctypes.c_double()
+            assert lib.smp_synth_ksp_ui_menu_item(s, 3, k, lab, 64, ctypes.byref(val))
+            items.append((lab.value.decode(), val.value))
+        assert items == [("First", 10.0), ("Second", 20.0)]
+        # a change is applied on the next process, fires ui_control and syncs another control back
+        lib.smp_synth_ksp_ui_set(s, _ui_index(lib, s, "$gain"), 500)
+        lib.smp_synth_ksp_ui_set(s, _ui_index(lib, s, "$mode"), 20)
+        assert lib.smp_synth_ksp_ui_get(s, _ui_index(lib, s, "$gain")) == 500
+        _ui_render(lib, s, tmp_path / "ui1.wav")
+        vals = {x.name.decode(): x.value for x in _ui_list(lib, s)}
+        assert vals["$gain"] == 500 and vals["$level"] == 50
+        assert vals["$mode"] == 20 and vals["$mute"] == 1
+        buf = ctypes.create_string_buffer(4096)
+        n = lib.smp_synth_script_write(s, buf, 4096)
+        text = buf.value.decode()
+        assert "sf_ksp_ui 1 $gain 500" in text and "sf_ksp_ui 1 $mode 20" in text, text
+    finally:
+        lib.smp_synth_free(s)
+    # the saved state restores the override and runs its callbacks on a fresh player
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        assert lib.smp_synth_script_apply(s, text.encode(), err, 1024) == 0, err.value
+        assert _ui_list(lib, s)[0].value == 500
+        _ui_render(lib, s, tmp_path / "ui2.wav")
+        vals = {x.name.decode(): x.value for x in _ui_list(lib, s)}
+        assert vals["$gain"] == 500 and vals["$level"] == 50 and vals["$mode"] == 20 and vals["$mute"] == 1
+        bad = ctypes.create_string_buffer(1024)
+        bad_state = ('plays soundfont\nsoundfont "%s"\nsf_ksp_ui 1 $gain nope\n' % str(nki)).encode()
+        assert lib.smp_synth_script_apply(s, bad_state, bad, 1024) != 0
+        assert b"sf_ksp_ui" in bad.value
+    finally:
+        lib.smp_synth_free(s)
+
+
+UI_EVENTS_SCRIPT = """{ Compiled on test }
+on init
+  declare ui_slider $a (0, 100)
+  set_text($a, "A")
+  declare ui_slider $b (0, 100)
+  set_text($b, "B")
+end on
+on ui_controls
+  $b := 50
+end on
+on ui_update
+  $b := 25
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+
+
+def test_ksp_ui_controls_and_ui_update_callbacks(lib, tmp_path):
+    """on ui_update runs after init, and on ui_controls runs for any control change."""
+    _bind_ui(lib)
+    nki = _simple_scripted_nki(tmp_path, "UiCallbacks", UI_EVENTS_SCRIPT)
+    err = ctypes.create_string_buffer(1024)
+    state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % str(nki)).encode()
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        vals = {x.name.decode(): x.value for x in _ui_list(lib, s)}
+        assert vals["$a"] == 0 and vals["$b"] == 25, vals
+        lib.smp_synth_ksp_ui_set(s, _ui_index(lib, s, "$a"), 40)
+        _ui_render(lib, s, tmp_path / "ui_cb.wav")
+        vals = {x.name.decode(): x.value for x in _ui_list(lib, s)}
+        assert vals["$a"] == 40 and vals["$b"] == 50, vals
+    finally:
+        lib.smp_synth_free(s)
+
+
+EVENT_BROADCAST_SCRIPT = """{ Compiled on test }
+on init
+  declare $id
+  declare $ok := 0
+end on
+on note
+  ignore_event($EVENT_ID)
+  $id := play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  set_event_mark($id, $MARK_1)
+  set_event_par($id, $EVENT_PAR_1, 7)
+end on
+on controller
+  if ($CC_NUM = 1)
+    if (get_event_par($id, $EVENT_PAR_1) = 7 and event_status($id) = $EVENT_STATUS_NOTE_QUEUE)
+      change_tune(by_marks($MARK_1), 700000, 0)
+    end if
+  else
+    if ($CC_NUM = 2)
+      change_tune(-1, 0, 0)
+    end if
+  end if
+end on
+"""
+
+
+def test_ksp_event_marks_and_all_events_broadcast(lib, tmp_path):
+    """by_marks() tunes the marked note, and change_tune($ALL_EVENTS) resets it."""
+    nki = _simple_scripted_nki(tmp_path, "EvBroadcast", EVENT_BROADCAST_SCRIPT)
+    x = _render(lib, nki, 0, tmp_path, "evbroadcast", secs=0.35, events=(
+        "midi 144 60 100 0\nmidi 176 1 127 400\nmidi 176 2 127 9000\n"))
+    f1 = _freq(x[int(0.04 * OUT):int(0.08 * OUT), 0], OUT)
+    f2 = _freq(x[int(0.24 * OUT):int(0.30 * OUT), 0], OUT)
+    assert abs(f1 - 440.0 * 2 ** (7.0 / 12.0)) < 20.0, f1
+    assert abs(f2 - 440.0) < 15.0, f2
+
+
+def test_ksp_unlabeled_controls_hidden_or_named(lib, tmp_path):
+    """Obfuscated variable names don't leak into the window: unlabeled sliders/switches with lowercase variable names
+    are hidden (and counted), uppercase ones use their name without the sigil, unlabeled menus are named after their
+    readable items, and repeated labels in a script get numbers."""
+    _bind_ui(lib)
+    script = """{ Compiled on test }
+on init
+  declare ui_slider $gibberish (0, 10)
+  declare ui_slider $Volume (0, 10)
+  declare ui_switch $onoff
+  set_text($onoff, "ON")
+  declare ui_switch $Mute
+  declare ui_menu $pick
+  add_menu_item($pick, "Alpha", 1)
+  add_menu_item($pick, "Beta", 2)
+  declare ui_menu $fallone
+  add_menu_item($fallone, "Fall 1", 47)
+  add_menu_item($fallone, "Fall 2", 48)
+  declare ui_menu $falltwo
+  add_menu_item($falltwo, "Fall 1", 47)
+  add_menu_item($falltwo, "Fall 2", 48)
+  declare ui_menu $empty
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "Unlabeled", script)
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % str(nki)).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        ui = _ui_list(lib, s)
+        assert [(x.name.decode(), x.label.decode(), x.kind) for x in ui] == [
+            ("$Volume", "Volume", 0), ("$Mute", "Mute", 1), ("$pick", "Alpha / Beta", 2),
+            ("$fallone", "Fall 1 / Fall 2 (1)", 2), ("$falltwo", "Fall 1 / Fall 2 (2)", 2)], ui
+        assert lib.smp_synth_ksp_ui_unlabeled(s) == 3
+        assert lib.smp_synth_ksp_ui_menu_count(s, 2) == 2
+    finally:
+        lib.smp_synth_free(s)
+
+
+FX_MENTION_SCRIPT = """{ Compiled on test }
+on init
+  declare ui_slider $reverb (0, 600000)
+  declare ui_slider $delay (0, 500000)
+end on
+on ui_control($reverb)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, $reverb, -1, 1, $NI_SEND_BUS)
+end on
+on ui_control($delay)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, $delay, -1, 0, $NI_SEND_BUS)
+end on
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_RDL_TIME, 100000, -1, 6, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_IRC_PREDELAY, 100000, -1, 7, $NI_INSERT_BUS)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+
+SEND_DELAY_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_RDL_TIME_UNIT, $NI_SYNC_UNIT_ABS, -1, 0, -1)
+  set_engine_par($ENGINE_PAR_RDL_TIME, 100000, -1, 0, -1)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, 500000, -1, 0, $NI_SEND_BUS)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+
+SEND_REVERB_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, 500000, -1, 1, $NI_SEND_BUS)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+
+
+def _send_mod_script(params):
+    return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, 400000, -1, 1, $NI_SEND_BUS)
+%s
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+""" % params
+
+
+def test_scripted_legacy_send_modulation_effects(lib, tmp_path):
+    """Legacy chorus/flanger/phaser send parameters enable the matching send effect and change the sound."""
+    plain = _simple_scripted_nki(tmp_path, "DryMod", PLAIN_PLAY_SCRIPT)
+    dry = _render(lib, plain, 0, tmp_path, "dry_mod", secs=0.22, events="midi 144 60 100 0\n")
+    cases = [
+        ("Chorus", "  set_engine_par($ENGINE_PAR_CH_DEPTH, 500000, -1, 1, $NI_SEND_BUS)\n"
+                   "  set_engine_par($ENGINE_PAR_CH_SPEED, 500000, -1, 1, $NI_SEND_BUS)\n"),
+        ("Flanger", "  set_engine_par($ENGINE_PAR_FL_DEPTH, 700000, -1, 1, $NI_SEND_BUS)\n"
+                    "  set_engine_par($ENGINE_PAR_FL_SPEED, 400000, -1, 1, $NI_SEND_BUS)\n"
+                    "  set_engine_par($ENGINE_PAR_FL_FEEDBACK, 500000, -1, 1, $NI_SEND_BUS)\n"),
+        ("Phaser", "  set_engine_par($ENGINE_PAR_PH_DEPTH, 700000, -1, 1, $NI_SEND_BUS)\n"
+                   "  set_engine_par($ENGINE_PAR_PH_SPEED, 400000, -1, 1, $NI_SEND_BUS)\n"
+                   "  set_engine_par($ENGINE_PAR_PH_FEEDBACK, 300000, -1, 1, $NI_SEND_BUS)\n"),
+    ]
+    for name, pars in cases:
+        nki = _simple_scripted_nki(tmp_path, name, _send_mod_script(pars))
+        x = _render(lib, nki, 0, tmp_path, "mod_" + name.lower(), secs=0.22,
+                    events="midi 144 60 100 0\n")
+        assert float(np.max(np.abs(x.mean(axis=1) - dry.mean(axis=1)))) > 0.01, name
+
+
+def test_scripted_fx_parameters_do_not_enable_default_delay_or_reverb(lib, tmp_path):
+    """Touching delay or reverb parameters without setting an effect type leaves the instrument dry: insert slots
+    start empty, and send effects stay silent until a script sets their output gain."""
+    nki = _simple_scripted_nki(tmp_path, "FxMention", FX_MENTION_SCRIPT)
+    x = _render(lib, nki, 0, tmp_path, "fx_mention", secs=0.85, events="midi 144 60 100 0\n")
+    m = x.mean(axis=1)
+    assert float(np.sqrt(np.mean(np.square(m[:int(0.4 * OUT)])))) > 0.02
+    assert float(np.max(np.abs(m[int(0.62 * OUT):]))) < 1e-4      # no wet echo or reverb tail
+
+
+
+
+def _group_eq_script(gain):
+    return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_FREQ2,500000,0,0,1)
+  set_engine_par($ENGINE_PAR_BW2,500000,0,0,1)
+  set_engine_par($ENGINE_PAR_GAIN2,%s,0,0,1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,200000)
+end on
+""" % gain
+
+
+def _insert_eq_script(gain, bus, declare_type=True):
+    setup = "  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_SOLID_GEQ,-1,0,$NI_%s_BUS)\n" % bus if declare_type else ""
+    return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+%s  set_engine_par($ENGINE_PAR_FREQ2,500000,-1,0,$NI_%s_BUS)
+  set_engine_par($ENGINE_PAR_BW2,500000,-1,0,$NI_%s_BUS)
+  set_engine_par($ENGINE_PAR_GAIN2,%s,-1,0,$NI_%s_BUS)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,200000)
+end on
+""" % (setup, bus, bus, gain, bus)
+
+
+def test_scripted_group_and_instrument_three_band_eq(lib, tmp_path):
+    """KSP's gain/frequency/bandwidth parameters for the 3-band EQ are audible on groups and instrument buses."""
+    dry = _rms(_render(lib, _simple_scripted_nki(tmp_path, "EqDry", PLAIN_PLAY_SCRIPT),
+                       0, tmp_path, "eq_dry", secs=0.22, events="midi 144 60 100 0\n"))
+    grp_hi = _render(lib, _simple_scripted_nki(tmp_path, "EqGrpHi", _group_eq_script(750000)),
+                     0, tmp_path, "eq_grp_hi", secs=0.22, events="midi 144 60 100 0\n")
+    grp_lo = _render(lib, _simple_scripted_nki(tmp_path, "EqGrpLo", _group_eq_script(250000)),
+                     0, tmp_path, "eq_grp_lo", secs=0.22, events="midi 144 60 100 0\n")
+    assert _rms(grp_hi) > dry * 2.0 and _rms(grp_lo) < dry * 0.65
+    # an instrument insert EQ works both when its type is set and when setting EQ parameters enables it
+    for name, bus, declared in (("InsHi", "INSERT", True), ("InsLo", "INSERT", False),
+                                ("MainHi", "MAIN", True), ("MainLo", "MAIN", False)):
+        gain = 750000 if name.endswith("Hi") else 250000
+        x = _render(lib, _simple_scripted_nki(tmp_path, name, _insert_eq_script(gain, bus, declared)),
+                    0, tmp_path, "eq_" + name.lower(), secs=0.22, events="midi 144 60 100 0\n")
+        if name.endswith("Hi"):
+            assert _rms(x) > dry * 2.0, name
+        else:
+            assert _rms(x) < dry * 0.65, name
+
+
+def test_ksp_get_engine_par_disp_formats_values(lib, tmp_path):
+    """get_engine_par_disp returns readable values for engine parameters, usable in string expressions."""
+    _bind_ui(lib)
+    script = """{ Compiled on test }
+on init
+  declare ui_slider $s (0, 100)
+  set_engine_par($ENGINE_PAR_GAIN2, 750000, 0, 0, 1)
+  set_engine_par($ENGINE_PAR_FREQ2, 500000, 0, 0, 1)
+  set_text($s, get_engine_par_disp($ENGINE_PAR_GAIN2, 0, 0, 1) & " dB " & get_engine_par_disp($ENGINE_PAR_FREQ2, 0, 0, 1) & " Hz")
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "Disp", script)
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        err = ctypes.create_string_buffer(1024)
+        assert lib.smp_synth_script_apply(s, ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % nki).encode(),
+                                          err, 1024) == 0, err.value
+        _ui_render(lib, s, tmp_path / "disp.wav")
+        ui = _ui_list(lib, s)
+        assert ui and ui[0].label.decode() == "12.0 dB 632.5 Hz", ui[0].label if ui else None
+    finally:
+        lib.smp_synth_free(s)
+
+
+def test_ksp_array_nka_files_and_async(lib, tmp_path):
+    """save_array_str/load_array_str write and read .nka files (name line, then one value per line) and run
+    on async_complete."""
+    p1 = (tmp_path / "nums.nka").as_posix()
+    p2 = (tmp_path / "text.nka").as_posix()
+    source = """{ Compiled on test }
+on init
+  declare %%a[4] := (1, 2, 3, 4)
+  declare !s[2] := ("alpha", "beta")
+  declare $done := 0
+  save_array_str(%%a, "%s")
+  %%a[0] := 9
+  %%a[1] := 9
+  %%a[2] := 9
+  %%a[3] := 9
+  load_array_str(%%a, "%s")
+  save_array_str(!s, "%s")
+  !s[0] := "x"
+  !s[1] := "y"
+  load_array_str(!s, "%s")
+end on
+on async_complete
+  inc($done)
+end on
+""" % (p1, p1, p2, p2)
+    prog = _compile(lib, source)
+    st = lib.smp_ksp_state_new(prog)
+    try:
+        gi = lambda name, idx=0: lib.smp_ksp_get_int(st, name.encode(), idx)
+        assert [gi("%a", i) for i in range(4)] == [1, 2, 3, 4]
+        assert gi("$done") == 4
+        assert (tmp_path / "nums.nka").read_text().splitlines() == ["%a", "1", "2", "3", "4"]
+        assert (tmp_path / "text.nka").read_text().splitlines() == ["!s", "alpha", "beta"]
+        # wrong array name in the file is refused and leaves the target unchanged
+        (tmp_path / "nums.nka").write_text("%other\n9\n9\n9\n9\n")
+        assert lib.smp_ksp_apply_record(st, b"%a 7 7 7 7") == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(prog)
+
+
+def test_scripted_event_allow_group_all_groups(lib, tmp_path):
+    """set_event_par_arr(..., $ALL_GROUPS) clears every allowed group before enabling one, so only that group
+    plays."""
+    libdir = tmp_path / "Groups"; inst = libdir / "Instruments"; inst.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0)); write_wav(inst / "b.wav", sine(n, 880.0))
+    script = """{ Compiled on test }
+on init
+  declare $id
+end on
+on note
+  ignore_event($EVENT_ID)
+  $id := play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  set_event_par_arr($id, $EVENT_PAR_ALLOW_GROUP, 0, $ALL_GROUPS)
+  set_event_par_arr($id, $EVENT_PAR_ALLOW_GROUP, 1, 0)
+end on
+"""
+    nki = write_k5_nki(inst / "Groups.nki", name="Groups",
+                       groups=[(group_pub("G0"), b""), (group_pub("G1"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=0),
+                               pchunk(0x39, loop_array(0))),
+                              (1, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=1),
+                               pchunk(0x39, loop_array(0)))],
+                       files=["a.wav", "b.wav"], script=script)
+    x = _render(lib, nki, 0, tmp_path, "allow_all", secs=0.12, events="midi 144 60 100 0\n")
+    assert abs(_freq(x[:, 0], OUT) - 440.0) < 12.0
+
+
+def test_ksp_ui_value_edit_exposed(lib, tmp_path):
+    """ui_value_edit controls are exposed as editable numeric controls with their declared range."""
+    _bind_ui(lib)
+    script = """{ Compiled on test }
+on init
+  declare ui_value_edit $num (0, 100, 5)
+  set_text($num, "Number")
+  declare $calls := 0
+end on
+on ui_control($num)
+  $calls := $calls + 1
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "ValueEdit", script)
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        err = ctypes.create_string_buffer(1024)
+        assert lib.smp_synth_script_apply(s, ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % nki).encode(),
+                                          err, 1024) == 0, err.value
+        ui = _ui_list(lib, s)
+        assert [(x.label, x.name, x.kind, x.lo, x.hi) for x in ui] == \
+            [(b"Number", b"$num", 0, 0.0, 100.0)], ui
+        lib.smp_synth_ksp_ui_set(s, 0, 40)
+        _ui_render(lib, s, tmp_path / "ve.wav")
+        assert _ui_list(lib, s)[0].value == 40
+    finally:
+        lib.smp_synth_free(s)
+
+
+def test_scripted_group_filters_combine(lib, tmp_path):
+    """Two active group filter slots run in series rather than only the last one taking effect."""
+    script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,0,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP1,0,0,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,0,0,0,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,1,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_HP1,0,1,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,0,0,1,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,80000)
+end on
+"""
+    dry = _rms(_render(lib, _simple_scripted_nki(tmp_path, "ChainDry", PLAIN_PLAY_SCRIPT),
+                       0, tmp_path, "chain_dry", secs=0.1, events="midi 144 60 100 0\n"))
+    x = _render(lib, _simple_scripted_nki(tmp_path, "Chain", script),
+                0, tmp_path, "chain", secs=0.1, events="midi 144 60 100 0\n")
+    assert _rms(x) < dry * 0.5
+
+
+def test_ksp_poly_at_and_rpn_callbacks(lib, tmp_path):
+    """Polyphonic aftertouch and RPN callbacks receive their documented values and can retune notes."""
+    script = """{ Compiled on test }
+on init
+  declare $id
+end on
+on note
+  ignore_event($EVENT_ID)
+  $id := play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+end on
+on poly_at
+  if ($POLY_AT_NUM = 60)
+    change_tune(-1, %POLY_AT[60] * 100000, 0)
+  end if
+end on
+on rpn
+  if ($RPN_ADDRESS = 5)
+    change_tune(-1, $RPN_VALUE / 128 * 100000, 1)
+  end if
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "PolyRpn", script, n=RATE)
+    x = _render(lib, nki, 0, tmp_path, "poly", secs=0.5, events=(
+        "midi 144 60 100 0\n"
+        "midi 160 60 12 4800\n"
+        "midi 176 101 0 12000\nmidi 176 100 5 12001\nmidi 176 6 4 12002\n"))
+    f1 = _freq(x[int(0.02 * OUT):int(0.07 * OUT), 0], OUT)
+    f2 = _freq(x[int(0.13 * OUT):int(0.18 * OUT), 0], OUT)
+    f3 = _freq(x[int(0.30 * OUT):int(0.38 * OUT), 0], OUT)
+    assert abs(f1 - 440.0) < 20.0, f1
+    assert abs(f2 - 880.0) < 30.0, f2
+    assert abs(f3 - 880.0 * 2 ** (4 / 12)) < 35.0, f3
+
+
+def test_scripted_send_delay_and_reverb_return(lib, tmp_path):
+    """Send-bus output gain turns on a wet return: slot 0 as delay (with its RDL parameters) and slot 1 as reverb,
+    without changing the dry note."""
+    d = _simple_scripted_nki(tmp_path, "SendDelay", SEND_DELAY_SCRIPT)
+    xd = _render(lib, d, 0, tmp_path, "send_delay", secs=0.85, events="midi 144 60 100 0\n")
+    md = xd.mean(axis=1)
+    assert float(np.sqrt(np.mean(np.square(md[int(0.02 * OUT):int(0.15 * OUT)])))) > 0.02
+    assert float(np.max(np.abs(md[int(0.6 * OUT):int(0.8 * OUT)]))) > 0.005    # delay echo after the sample
+    r = _simple_scripted_nki(tmp_path, "SendVerb", SEND_REVERB_SCRIPT)
+    xr = _render(lib, r, 0, tmp_path, "send_verb", secs=0.85, events="midi 144 60 100 0\n")
+    mr = xr.mean(axis=1)
+    assert float(np.sqrt(np.mean(np.square(mr[int(0.02 * OUT):int(0.15 * OUT)])))) > 0.02
+    assert float(np.max(np.abs(mr[int(0.6 * OUT):int(0.8 * OUT)]))) > 0.002    # reverb tail
+
+
+def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):
+    """Old K2-K4 XML NKIs can carry KSP scripts in a <Scripts> block; they run and expose their UI like modern
+    scripted NKIs."""
+    _bind_ui(lib)
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare ui_knob $level (0, 100, 1)
+  set_text($level, "Level")
+  $level := 50
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE + 12, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    xml = k2_xml("OldScript", groups=[k2_group(0, "g")],
+                 zones=[k2_zone(0, 0, key=60, lo=0, hi=127, root=60, frames=RATE // 2,
+                                file=k2path("", "a.wav"))], scripts=[script])
+    p = write_k2(tmp_path / "OldScript.nki", xml)
+    x = _render(lib, p, 0, tmp_path, "old_script", secs=0.18,
+                events="midi 144 60 100 0\nmidi 128 60 0 8000\n")
+    assert abs(_freq(x[int(0.02 * OUT):int(0.12 * OUT), 0], OUT) - 880.0) < 15.0
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        err = ctypes.create_string_buffer(1024)
+        assert lib.smp_synth_script_apply(s, ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n'
+                                              % p).encode(), err, 1024) == 0, err.value
+        _ui_render(lib, s, tmp_path / "old_script_ui.wav")
+        ui = _ui_list(lib, s)
+        assert [(u.label, u.name, u.kind, u.lo, u.hi) for u in ui] == \
+            [(b"Level", b"$level", 0, 0.0, 100.0)], ui
+    finally:
+        lib.smp_synth_free(s)
