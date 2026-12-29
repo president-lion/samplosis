@@ -414,6 +414,27 @@ def _render(lib, path, preset, tmp_path, tag, secs=0.35, events=None):
         lib.smp_synth_free(s)
 
 
+def _render_all(lib, path, preset, tmp_path, tag, secs=0.12, events=None):
+    s = lib.smp_synth_new(float(OUT), 256)
+    assert s
+    try:
+        lib.smp_synth_set_param(s, 33, 0.0)
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 %d\nsf_used 0:%d\n'
+                 % (str(path), preset, preset)).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        out = tmp_path / ("ksp_%s.wav" % tag)
+        frames = int(secs * OUT)
+        if events is None:
+            events = "midi 144 60 100 0\nmidi 128 60 0 %d\n" % (frames - 100)
+        assert lib.smp_synth_render_test(s, events.encode(), frames, 256, str(out).encode(), 1) == 0
+        x, rate = sf.read(str(out), dtype="float32", always_2d=True)
+        assert rate == OUT and x.shape == (frames, 32) and np.all(np.isfinite(x))
+        return x.reshape(frames, 16, 2)
+    finally:
+        lib.smp_synth_free(s)
+
+
 def _rms(x):
     return float(np.sqrt(np.mean(np.square(x)) + 1e-30))
 
@@ -2006,6 +2027,143 @@ end on
     x = _render(lib, _simple_scripted_nki(tmp_path, "F3", script),
                 0, tmp_path, "f3", secs=0.1, events="midi 144 60 100 0\n")
     assert _rms(x) < dry * 0.5
+
+
+def _send_setup_script(body, send_slot=0):
+    return """{ Compiled on test }
+on init
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_REPLIKA,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_TIME_UNIT,$NI_SYNC_UNIT_ABS,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_TIME,100000,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_FEEDBACK,0,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_LOWCUT,0,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_HIGHCUT,1000000,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_DEPTH,0,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_RDL_SATURATION,0,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_DRY_LEVEL,0,-1,%d,$NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN,396851,-1,%d,$NI_SEND_BUS)
+%s
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,40000)
+end on
+""" % ((send_slot,) * 10 + (body,))
+
+
+def test_ksp_group_and_bus_output_channel_routing(lib, tmp_path):
+    """Group output channels route directly to a host output and bypass instrument inserts; -2 routes through the
+    instrument output with inserts bypassed. Instrument buses route and process their own output."""
+    def group_script(route, lowpass):
+        ins = ("  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,-1,0,$NI_INSERT_BUS)\n"
+               "  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP2,-1,0,$NI_INSERT_BUS)\n"
+               "  set_engine_par($ENGINE_PAR_CUTOFF,100000,-1,0,$NI_INSERT_BUS)\n") if lowpass else ""
+        return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+%s  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,%d,0,-1,-1)
+  if (get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,0,-1,-1) = %d)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,40000)
+  end if
+end on
+""" % (ins, route, route)
+    plain = _render(lib, _simple_scripted_nki(tmp_path, "RouteDry", PLAIN_PLAY_SCRIPT),
+                    0, tmp_path, "route_dry", secs=0.1, events="midi 144 60 100 0\n")
+    dry = _rms(plain)
+    ins_lp = _render_all(lib, _simple_scripted_nki(tmp_path, "RouteLp", group_script(-1, True)),
+                         0, tmp_path, "route_lp", secs=0.1, events="midi 144 60 100 0\n")
+    bypass = _render_all(lib, _simple_scripted_nki(tmp_path, "RouteByp", group_script(-2, True)),
+                         0, tmp_path, "route_bypass", secs=0.1, events="midi 144 60 100 0\n")
+    direct = _render_all(lib, _simple_scripted_nki(tmp_path, "RouteDirect", group_script(2, True)),
+                         0, tmp_path, "route_direct", secs=0.1, events="midi 144 60 100 0\n")
+    assert _rms(ins_lp[:, 0, :]) < dry * 0.3
+    assert _rms(bypass[:, 0, :]) > dry * 0.7
+    assert _rms(direct[:, 2, :]) > dry * 0.7
+    assert _rms(direct[:, 0, :]) < 1e-5 and _rms(direct[:, 1, :]) < 1e-5
+
+    def bus_script(lowpass):
+        filt = ("  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,-1,0,$NI_BUS_OFFSET+1)\n"
+                "  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP2,-1,0,$NI_BUS_OFFSET+1)\n"
+                "  set_engine_par($ENGINE_PAR_CUTOFF,100000,-1,0,$NI_BUS_OFFSET+1)\n") if lowpass else ""
+        return """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,$NI_BUS_OFFSET+1,0,-1,-1)
+  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,3,-1,-1,$NI_BUS_OFFSET+1)
+%s  if (get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,-1,-1,$NI_BUS_OFFSET+1) = 3 and get_engine_par($ENGINE_PAR_VOLUME,-1,-1,$NI_BUS_OFFSET+1) = 630000)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,40000)
+  end if
+end on
+""" % filt
+    bus_dry = _render_all(lib, _simple_scripted_nki(tmp_path, "BusDry", bus_script(False)),
+                          0, tmp_path, "bus_dry", secs=0.1, events="midi 144 60 100 0\n")
+    bus_lp = _render_all(lib, _simple_scripted_nki(tmp_path, "BusLp", bus_script(True)),
+                         0, tmp_path, "bus_lp", secs=0.1, events="midi 144 60 100 0\n")
+    assert _rms(bus_dry[:, 3, :]) > dry * 0.7 and _rms(bus_dry[:, 0, :]) < 1e-5
+    assert _rms(bus_lp[:, 3, :]) < _rms(bus_dry[:, 3, :]) * 0.3
+
+
+def test_ksp_send_levels_group_bus_instrument_taps(lib, tmp_path):
+    """Send Levels taps in group, instrument insert and bus insert slots feed the matching send effect; zero level
+    stays dry, and higher numbered send slots use their own SENDLEVEL parameter."""
+    def group_body(level, out_route=None):
+        s = ("  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_SEND_LEVELS,0,7,-1)\n"
+             "  set_engine_par($ENGINE_PAR_SENDLEVEL_0,%d,0,7,-1)\n" % level)
+        if out_route is not None:
+            s += "  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,%d,0,-1,-1)\n" % out_route
+        return s
+    inst_body = ("  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_SEND_LEVELS,-1,7,$NI_INSERT_BUS)\n"
+                 "  set_engine_par($ENGINE_PAR_SENDLEVEL_0,750000,-1,7,$NI_INSERT_BUS)\n")
+    bus_body = ("  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,$NI_BUS_OFFSET+2,0,-1,-1)\n"
+                "  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_SEND_LEVELS,-1,7,$NI_BUS_OFFSET+2)\n"
+                "  set_engine_par($ENGINE_PAR_SENDLEVEL_0,750000,-1,7,$NI_BUS_OFFSET+2)\n")
+    for tag, body, slot in (("group", group_body(750000), 0),
+                            ("group_zero", group_body(0), 0),
+                            ("instrument", inst_body, 0),
+                            ("bus", bus_body, 0),
+                            ("send1", group_body(750000).replace("$ENGINE_PAR_SENDLEVEL_0", "$ENGINE_PAR_SENDLEVEL_1"), 1)):
+        nki = _simple_scripted_nki(tmp_path, "SendTap_" + tag, _send_setup_script(body, slot))
+        x = _render(lib, nki, 0, tmp_path, "send_tap_" + tag, secs=0.42, events="midi 144 60 100 0\n")
+        dry = _rms(x[:int(0.04 * OUT)])
+        late = _rms(x[int(0.11 * OUT):int(0.35 * OUT)])
+        assert dry > 0.02, tag
+        if tag == "group_zero":
+            assert late < 0.002, (tag, late)
+        else:
+            assert late > 0.008, (tag, late)
+
+    # a group routed directly to output 1 sends before its output split: dry is on output 1, the delay return is
+    # summed into the instrument output (output 0)
+    nki = _simple_scripted_nki(tmp_path, "SendDirect", _send_setup_script(group_body(750000, out_route=1)))
+    y = _render_all(lib, nki, 0, tmp_path, "send_direct", secs=0.42, events="midi 144 60 100 0\n")
+    early, late = slice(int(0.01 * OUT), int(0.07 * OUT)), slice(int(0.11 * OUT), int(0.35 * OUT))
+    assert _rms(y[early, 1, :]) > 0.02 and _rms(y[late, 1, :]) < 0.003
+    assert _rms(y[early, 0, :]) < 0.01 and _rms(y[late, 0, :]) > 0.004
+
+
+def test_ksp_output_channel_name_and_count(lib):
+    """$NUM_OUTPUT_CHANNELS and output_channel_name() describe the 16 stereo outputs."""
+    source = """{ Compiled on test }
+on init
+  declare @s
+  declare $ok := 0
+  if ($NUM_OUTPUT_CHANNELS = 16)
+    $ok := $ok + 1
+  end if
+  @s := output_channel_name(1)
+  if (@s = "st.2")
+    $ok := $ok + 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 2
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
 
 
 def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):

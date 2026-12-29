@@ -24,7 +24,9 @@ enum {
   KSP_EP_MOD_FREQ_UNIT,
   /* effects/sends: slot types, filters, stereo width, delay and reverb parameters */
   KSP_EP_EFFECT_TYPE, KSP_EP_EFFECT_SUBTYPE, KSP_EP_SEND_TYPE, KSP_EP_STEREO,
-  KSP_EP_INSERT_OUTPUT_GAIN, KSP_EP_SENDLEVEL0,
+  KSP_EP_INSERT_OUTPUT_GAIN,
+  KSP_EP_SENDLEVEL0, KSP_EP_SENDLEVEL1, KSP_EP_SENDLEVEL2, KSP_EP_SENDLEVEL3,
+  KSP_EP_SENDLEVEL4, KSP_EP_SENDLEVEL5, KSP_EP_SENDLEVEL6, KSP_EP_SENDLEVEL7,
   KSP_EP_RDL_TYPE, KSP_EP_RDL_TIME, KSP_EP_RDL_TIME_UNIT, KSP_EP_RDL_FEEDBACK, KSP_EP_RDL_LOWCUT,
   KSP_EP_RDL_HIGHCUT, KSP_EP_RDL_PINGPONG, KSP_EP_RDL_STEREO, KSP_EP_RDL_DEPTH, KSP_EP_RDL_RATE,
   KSP_EP_RDL_SATURATION,
@@ -59,8 +61,10 @@ enum {
   KSP_EFX_LOFI, KSP_EFX_DISTORTION, KSP_EFX_DSTORTION, KSP_EFX_SKREAMER, KSP_EFX_TAPE_SAT,
   KSP_EFX_PLATEREVERB, KSP_EFX_RAUM, KSP_EFX_TRANS_MASTER, KSP_EFX_LIMITER_TC, KSP_EFX_OTHER = 100
 };
-/* KSP bus selector values (the fifth argument of set_engine_par) */
-enum { KSP_NI_SEND_BUS = 0, KSP_NI_INSERT_BUS = 1, KSP_NI_MAIN_BUS = 2, KSP_NI_BUS_OFFSET = 3 };
+/* KSP bus selector values (the fifth argument of set_engine_par). The offset is private to Samplosis and kept
+   above the host output-channel range so group/bus output routing can distinguish the two. */
+enum { KSP_NI_SEND_BUS = 0, KSP_NI_INSERT_BUS = 1, KSP_NI_MAIN_BUS = 2, KSP_NI_BUS_OFFSET = 1000 };
+enum { KSP_NUM_OUTPUT_CHANNELS = 16 };
 /* sync unit ids (absolute and tempo-synced note values) */
 enum {
   KSP_SYNC_ABS = 0, KSP_SYNC_WHOLE, KSP_SYNC_WHOLE_TRIPLET, KSP_SYNC_WHOLE_DOTTED,

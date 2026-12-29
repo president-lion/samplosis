@@ -106,7 +106,8 @@ enum {
   BI_GET_ENGINE_PAR_DISP_EXT, BI_SET_UI_HEIGHT, BI_SET_CONDITION, BI_ADD_TEXT_LINE,
   BI_SET_KEY_TYPE, BI_ATTACH_LEVEL_METER, BI_LOAD_PERFORMANCE_VIEW, BI_SET_SNAPSHOT_TYPE,
   BI_RESET_RLS_TRIG, BI_GET_CONTROL_PAR_STR_ARR,
-  BI_GET_UI_WF_PROPERTY, BI_GET_KEY_COLOR, BI_GET_KEY_TYPE, BI_SET_NOTE_CONTROLLER
+  BI_GET_UI_WF_PROPERTY, BI_GET_KEY_COLOR, BI_GET_KEY_TYPE, BI_SET_NOTE_CONTROLLER,
+  BI_OUTPUT_CHANNEL_NAME
 };
 
 typedef struct Expr Expr;
@@ -352,6 +353,7 @@ static const NamedConst g_consts[] = {
   {"$KNOB_UNIT_ST", 6}, {"$KNOB_UNIT_OCT", 7}, {"$KNOB_UNIT_TUNE", 8},
   {"$KNOB_UNIT_BPM", 9}, {"$KNOB_UNIT_DEG", 10}, {"$KNOB_UNIT_CC", 11},
   {"$NI_KEY_TYPE_DEFAULT", 0}, {"$NI_KEY_TYPE_CONTROL", 1}, {"$NI_KEY_TYPE_NONE", 2},
+  {"$NUM_OUTPUT_CHANNELS", KSP_NUM_OUTPUT_CHANNELS},
   {"$GET_FOLDER_LIBRARY_DIR", 1}, {"$GET_FOLDER_FACTORY_DIR", 2},
   {"$GET_FOLDER_PATCH_DIR", 3}, {"$GET_FOLDER_RC_DIR", 4},
   {"$VNC_PITCH_BEND", 512},
@@ -556,6 +558,7 @@ static int builtin_id(const char *name) {
     {"load_performance_view", BI_LOAD_PERFORMANCE_VIEW}, {"set_snapshot_type", BI_SET_SNAPSHOT_TYPE},
     {"reset_rls_trig_counter", BI_RESET_RLS_TRIG},
     {"get_control_par_str_arr", BI_GET_CONTROL_PAR_STR_ARR},
+    {"output_channel_name", BI_OUTPUT_CHANNEL_NAME},
     {NULL, 0}
   };
   int i;
@@ -1522,7 +1525,8 @@ static int expr_is_str(const KspState *st, const Expr *e) {
   if (e->kind == EX_BIN && e->op == OP_CONCAT) return 1;
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_FOLDER || e->u.call.bi == BI_PGS_GET_STR_KEY_VAL ||
                              e->u.call.bi == BI_GET_MENU_ITEM_STR || e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
-                             e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT)) return 1;
+                             e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT ||
+                             e->u.call.bi == BI_OUTPUT_CHANNEL_NAME)) return 1;
   return 0;
 }
 /* the human-readable text of an engine parameter, as get_engine_par_disp returns it */
@@ -1558,6 +1562,9 @@ static const char *engine_disp_str(KspState *st, const Expr *e, Buf *tmp) {
              par == KSP_EP_INSERT_OUTPUT_GAIN) {
     if (v <= 0) snprintf(nb, sizeof nb, "-inf");
     else snprintf(nb, sizeof nb, "%.1f", 60.0 * log10(v / 396851.0));
+  } else if (par >= KSP_EP_SENDLEVEL0 && par <= KSP_EP_SENDLEVEL0 + 7) {
+    if (v <= 0) snprintf(nb, sizeof nb, "-inf");
+    else snprintf(nb, sizeof nb, "%.1f", 20.0 * log10(v / 1000000.0));
   } else if (par == KSP_EP_MOD_INTENSITY) {
     snprintf(nb, sizeof nb, "%.0f", (v < 0 ? 0 : v > 1000000 ? 1000000 : v) / 10000.0);
   } else if (par >= 0) {
@@ -1597,6 +1604,16 @@ static const char *expr_str(KspState *st, const Expr *e, Buf *tmp) {
   if (e->kind == EX_CALL && e->u.call.bi == BI_GROUP_NAME) {
     int g = e->u.call.nargs > 0 ? to_int(eval_expr(st, e->u.call.args[0])) : 0;
     return st->host.group_name ? st->host.group_name(st->host.ctx, g) : "";
+  }
+  if (e->kind == EX_CALL && e->u.call.bi == BI_OUTPUT_CHANNEL_NAME) {
+    int on = e->u.call.nargs > 0 ? to_int(eval_expr(st, e->u.call.args[0])) : 0;
+    char nb[32];
+    if (on < 0 || on >= KSP_NUM_OUTPUT_CHANNELS) nb[0] = 0;
+    else snprintf(nb, sizeof nb, "st.%d", on + 1);
+    if (tmp) { tmp->n = 0; buf_str(tmp, nb); return tmp->d ? (char *)tmp->d : ""; }
+    static char output_name_reserve[32];
+    snprintf(output_name_reserve, sizeof output_name_reserve, "%s", nb);
+    return output_name_reserve;
   }
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
                              e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT))
@@ -2391,6 +2408,7 @@ static double call_builtin(KspState *st, const Expr *e) {
       }
       return 0;
     case BI_GET_FOLDER: return 0;
+    case BI_OUTPUT_CHANNEL_NAME: return 0;
     case BI_FIND_GROUP: case BI_GET_GROUP_IDX: {
       Buf kb = {0};
       const char *nm = n > 0 ? expr_str(st, c->args[0], &kb) : "";

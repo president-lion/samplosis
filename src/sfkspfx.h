@@ -18,8 +18,16 @@ void kspfx_set_param(KspFx *fx, int slot, int par, double value);  /* KSP_EP_* e
    should be KSP_EFX_IRC; its previous IR is replaced. Returns 0 on failure. */
 int kspfx_set_ir(KspFx *fx, int slot, const float *data, int chans, long frames, int src_rate);
 void kspfx_process(KspFx *fx, float *l, float *r, int n, double bpm);
-/* process send-bus slots in parallel: each wet return is added to l/r using tmp buffers (no dry through) */
-void kspfx_process_sends(KspFx *fx, float *l, float *r, int n, double bpm, float *tmp_l, float *tmp_r);
+/* Same as kspfx_process, and a non-bypassed Send Levels slot also taps the signal at its place in the chain
+   into send_l/send_r. Those are 8 stereo planes of stride floats (plane k at k * stride), writing at off. */
+void kspfx_process_tap(KspFx *fx, float *l, float *r, int n, double bpm,
+                       float *send_l, float *send_r, int stride, int off);
+/* Process send-bus slots in parallel, adding only their wet returns to l/r (using tmp_l/tmp_r scratch). Each slot
+   reads its input from send_l/send_r at slot * stride + off; stride 0 means every slot reads the same input. */
+void kspfx_process_sends(KspFx *fx, float *l, float *r, int n, double bpm,
+                         const float *send_l, const float *send_r, int stride, int off,
+                         float *tmp_l, float *tmp_r);
 int kspfx_active(const KspFx *fx);                        /* at least one slot has a sound-changing effect */
+int kspfx_has_send_levels(const KspFx *fx);               /* at least one Send Levels slot exists */
 
 #endif

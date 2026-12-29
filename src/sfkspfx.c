@@ -50,6 +50,7 @@ enum {
   P_GN_GAIN, P_FILTER_GAIN, P_PHASE_INVERT, P_LR_SWAP,
   P_EQ_G1, P_EQ_G2, P_EQ_G3, P_EQ_F1, P_EQ_BW1, P_EQ_F2, P_EQ_BW2, P_EQ_F3, P_EQ_BW3,
   P_TP_GAIN, P_TP_WARMTH, P_TP_QUALITY, P_TP_HF, P_LIM_IN, P_LIM_REL,
+  P_SEND0, P_SEND1, P_SEND2, P_SEND3, P_SEND4, P_SEND5, P_SEND6, P_SEND7,
   P_N
 };
 
@@ -318,6 +319,14 @@ void kspfx_set_param(KspFx *fx, int slot, int par, double value) {
     case KSP_EP_SEND_DRY_LEVEL: s->p[P_DRY] = value; break;
     case KSP_EP_SEND_OUTPUT_GAIN: s->p[P_GAIN] = value; break;
     case KSP_EP_INSERT_OUTPUT_GAIN: s->p[P_OUT_GAIN] = value; break;
+    case KSP_EP_SENDLEVEL0: s->p[P_SEND0] = value; break;
+    case KSP_EP_SENDLEVEL0 + 1: s->p[P_SEND1] = value; break;
+    case KSP_EP_SENDLEVEL0 + 2: s->p[P_SEND2] = value; break;
+    case KSP_EP_SENDLEVEL0 + 3: s->p[P_SEND3] = value; break;
+    case KSP_EP_SENDLEVEL0 + 4: s->p[P_SEND4] = value; break;
+    case KSP_EP_SENDLEVEL0 + 5: s->p[P_SEND5] = value; break;
+    case KSP_EP_SENDLEVEL0 + 6: s->p[P_SEND6] = value; break;
+    case KSP_EP_SENDLEVEL0 + 7: s->p[P_SEND7] = value; break;
     case KSP_EP_GN_GAIN: s->p[P_GN_GAIN] = value; break;
     case KSP_EP_FILTER_GAIN: s->p[P_FILTER_GAIN] = value; break;
     case KSP_EP_PHASE_INVERT: s->p[P_PHASE_INVERT] = value; break;
@@ -1065,34 +1074,58 @@ static void eq3_run(KFxSlot *s, float *l, float *r, int n, double rate) {
 
 /* ---- chain ---- */
 
-void kspfx_process(KspFx *fx, float *l, float *r, int n, double bpm) {
+static void kfx_run_slot(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
+  switch (s->type) {
+    case KSP_EFX_FILTER: filter_run(s, l, r, n, rate); break;
+    case KSP_EFX_STEREO: stereo_run(s, l, r, n); break;
+    case KSP_EFX_REPLIKA: delay_run(s, l, r, n, bpm, rate, 0); break;
+    case KSP_EFX_DELAY: delay_run(s, l, r, n, bpm, rate, 1); break;
+    case KSP_EFX_IRC: reverb_run(s, l, r, n, rate, 1); break;
+    case KSP_EFX_REVERB2: case KSP_EFX_REVERB: reverb_run(s, l, r, n, rate, 0); break;
+    case KSP_EFX_CHORUS: chorus_run(s, l, r, n, rate); break;
+    case KSP_EFX_FLANGER: flanger_run(s, l, r, n, rate); break;
+    case KSP_EFX_PHASER: phaser_run(s, l, r, n, rate); break;
+    case KSP_EFX_GAINER: gainer_run(s, l, r, n); break;
+    case KSP_EFX_INVERTER: inverter_run(s, l, r, n); break;
+    case KSP_EFX_SOLID_GEQ: eq3_run(s, l, r, n, rate); break;
+    case KSP_EFX_PLATEREVERB: case KSP_EFX_RAUM: reverb_run(s, l, r, n, rate, 0); break;
+    case KSP_EFX_TAPE_SAT: tape_run(s, l, r, n, rate); break;
+    case KSP_EFX_LIMITER: case KSP_EFX_LIMITER_TC: case KSP_EFX_COMPRESSOR:
+      limiter_run(s, l, r, n, rate); break;
+    case KSP_EFX_DISTORTION: case KSP_EFX_DSTORTION: case KSP_EFX_SKREAMER:
+      tape_run(s, l, r, n, rate); break;
+    default: break;
+  }
+}
+
+static void kfx_tap_sends(KFxSlot *s, const float *l, const float *r, int n,
+                          float *send_l, float *send_r, int stride, int off) {
+  int k, i;
+  for (k = 0; k < 8; k++) {
+    double lv = kclamp(s->p[P_SEND0 + k] / 1000000.0, 0.0, 1.0);
+    float *dl, *dr;
+    if (lv <= 0.0) continue;
+    dl = send_l + (size_t)k * (size_t)stride + off;
+    dr = send_r + (size_t)k * (size_t)stride + off;
+    for (i = 0; i < n; i++) {
+      dl[i] += (float)(l[i] * lv);
+      dr[i] += (float)(r[i] * lv);
+    }
+  }
+}
+
+void kspfx_process_tap(KspFx *fx, float *l, float *r, int n, double bpm,
+                       float *send_l, float *send_r, int stride, int off) {
   int sl, i;
-  (void)bpm;
   if (!fx || !l || !r || n <= 0) return;
   for (sl = 0; sl < 8; sl++) {
     KFxSlot *s = &fx->s[sl];
     if (s->type == KSP_EFX_NONE || s->bypass) continue;
-    switch (s->type) {
-      case KSP_EFX_FILTER: filter_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_STEREO: stereo_run(s, l, r, n); break;
-      case KSP_EFX_REPLIKA: delay_run(s, l, r, n, bpm, fx->rate, 0); break;
-      case KSP_EFX_DELAY: delay_run(s, l, r, n, bpm, fx->rate, 1); break;
-      case KSP_EFX_IRC: reverb_run(s, l, r, n, fx->rate, 1); break;
-      case KSP_EFX_REVERB2: case KSP_EFX_REVERB: reverb_run(s, l, r, n, fx->rate, 0); break;
-      case KSP_EFX_CHORUS: chorus_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_FLANGER: flanger_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_PHASER: phaser_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_GAINER: gainer_run(s, l, r, n); break;
-      case KSP_EFX_INVERTER: inverter_run(s, l, r, n); break;
-      case KSP_EFX_SOLID_GEQ: eq3_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_PLATEREVERB: case KSP_EFX_RAUM: reverb_run(s, l, r, n, fx->rate, 0); break;
-      case KSP_EFX_TAPE_SAT: tape_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_LIMITER: case KSP_EFX_LIMITER_TC: case KSP_EFX_COMPRESSOR:
-        limiter_run(s, l, r, n, fx->rate); break;
-      case KSP_EFX_DISTORTION: case KSP_EFX_DSTORTION: case KSP_EFX_SKREAMER:
-        tape_run(s, l, r, n, fx->rate); break;
-      default: break;
+    if (s->type == KSP_EFX_SEND_LEVELS) {
+      if (send_l && send_r) kfx_tap_sends(s, l, r, n, send_l, send_r, stride, off);
+      continue;
     }
+    kfx_run_slot(s, l, r, n, bpm, fx->rate);
     apply_out_gain(s, l, r, n);
   }
   for (i = 0; i < n; i++) {
@@ -1101,11 +1134,31 @@ void kspfx_process(KspFx *fx, float *l, float *r, int n, double bpm) {
   }
 }
 
-void kspfx_process_sends(KspFx *fx, float *l, float *r, int n, double bpm, float *tmp_l, float *tmp_r) {
+void kspfx_process(KspFx *fx, float *l, float *r, int n, double bpm) {
+  kspfx_process_tap(fx, l, r, n, bpm, NULL, NULL, 0, 0);
+}
+
+static int kfx_send_uses_gain(int type) {
+  switch (type) {
+    case KSP_EFX_REPLIKA: case KSP_EFX_DELAY: case KSP_EFX_IRC:
+    case KSP_EFX_REVERB2: case KSP_EFX_REVERB: case KSP_EFX_CHORUS:
+    case KSP_EFX_FLANGER: case KSP_EFX_PHASER: case KSP_EFX_PLATEREVERB:
+    case KSP_EFX_RAUM:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+void kspfx_process_sends(KspFx *fx, float *l, float *r, int n, double bpm,
+                         const float *send_l, const float *send_r, int stride, int off,
+                         float *tmp_l, float *tmp_r) {
   int sl, i;
-  if (!fx || !l || !r || !tmp_l || !tmp_r || n <= 0) return;
+  if (!fx || !l || !r || !send_l || !send_r || !tmp_l || !tmp_r || n <= 0) return;
   for (sl = 0; sl < 8; sl++) {
     KFxSlot *s = &fx->s[sl];
+    const float *in_l, *in_r;
+    double dry;
     if (s->type == KSP_EFX_NONE || s->bypass) continue;
     if (s->p[P_GAIN] <= 0.0) continue;
     switch (s->type) {
@@ -1132,26 +1185,17 @@ void kspfx_process_sends(KspFx *fx, float *l, float *r, int n, double bpm, float
         break;
       default: continue;
     }
-    memcpy(tmp_l, l, sizeof(float) * (size_t)n);
-    memcpy(tmp_r, r, sizeof(float) * (size_t)n);
-    switch (s->type) {
-      case KSP_EFX_REPLIKA: delay_run(s, tmp_l, tmp_r, n, bpm, fx->rate, 0); break;
-      case KSP_EFX_DELAY: delay_run(s, tmp_l, tmp_r, n, bpm, fx->rate, 1); break;
-      case KSP_EFX_IRC: reverb_run(s, tmp_l, tmp_r, n, fx->rate, 1); break;
-      case KSP_EFX_REVERB2: case KSP_EFX_REVERB: reverb_run(s, tmp_l, tmp_r, n, fx->rate, 0); break;
-      case KSP_EFX_CHORUS: chorus_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      case KSP_EFX_FLANGER: flanger_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      case KSP_EFX_PHASER: phaser_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      case KSP_EFX_GAINER: gainer_run(s, tmp_l, tmp_r, n); break;
-      case KSP_EFX_INVERTER: inverter_run(s, tmp_l, tmp_r, n); break;
-      case KSP_EFX_SOLID_GEQ: eq3_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      case KSP_EFX_PLATEREVERB: case KSP_EFX_RAUM: reverb_run(s, tmp_l, tmp_r, n, fx->rate, 0); break;
-      case KSP_EFX_TAPE_SAT: tape_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      case KSP_EFX_LIMITER: case KSP_EFX_LIMITER_TC: case KSP_EFX_COMPRESSOR:
-        limiter_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      case KSP_EFX_DISTORTION: case KSP_EFX_DSTORTION: case KSP_EFX_SKREAMER:
-        tape_run(s, tmp_l, tmp_r, n, fx->rate); break;
-      default: break;
+    in_l = send_l + (size_t)sl * (size_t)stride + off;
+    in_r = send_r + (size_t)sl * (size_t)stride + off;
+    memcpy(tmp_l, in_l, sizeof(float) * (size_t)n);
+    memcpy(tmp_r, in_r, sizeof(float) * (size_t)n);
+    dry = s->p[P_DRY];
+    s->p[P_DRY] = 0.0;              /* a send return is wet only */
+    kfx_run_slot(s, tmp_l, tmp_r, n, bpm, fx->rate);
+    s->p[P_DRY] = dry;
+    if (!kfx_send_uses_gain(s->type)) {
+      double g = ksp_gain(s->p[P_GAIN]);
+      for (i = 0; i < n; i++) { tmp_l[i] = (float)(tmp_l[i] * g); tmp_r[i] = (float)(tmp_r[i] * g); }
     }
     apply_out_gain(s, tmp_l, tmp_r, n);
     for (i = 0; i < n; i++) {
@@ -1166,5 +1210,12 @@ int kspfx_active(const KspFx *fx) {
   int i;
   if (!fx) return 0;
   for (i = 0; i < 8; i++) if (fx->s[i].type != KSP_EFX_NONE && !fx->s[i].bypass) return 1;
+  return 0;
+}
+
+int kspfx_has_send_levels(const KspFx *fx) {
+  int i;
+  if (!fx) return 0;
+  for (i = 0; i < 8; i++) if (fx->s[i].type == KSP_EFX_SEND_LEVELS) return 1;
   return 0;
 }
