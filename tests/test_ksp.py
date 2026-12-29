@@ -269,7 +269,9 @@ class _Host(ctypes.Structure):
             "load_array", "find_group", "pgs_create", "pgs_get", "pgs_set", "pgs_get_str", "pgs_set_str",
             "persist_get", "change_velo", "get_event_ids", "event_status", "get_event_par_arr",
             "set_event_mark", "delete_event_mark", "get_event_mark", "get_purge_state", "group_name",
-            "pgs_exists", "get_folder", "resolve_array", "set_note_controller", "load_ir")]
+            "pgs_exists", "get_folder", "resolve_array", "set_note_controller", "load_ir",
+            "num_zones", "zone_get_par", "zone_set_par", "zone_sample", "find_zone",
+            "zone_get_loop", "zone_set_loop")]
 
 
 def _callback(host, name, res, args, fn, keep):
@@ -2375,6 +2377,306 @@ def test_ksp_modulation_and_dynamics_effect_fidelity(lib, tmp_path):
         _fx_param("TP_GAIN", 850000), _fx_param("TP_WARMTH", 500000),
         _fx_param("TP_HF_ROLLOFF", 1000000), _fx_param("TP_QUALITY", 500000)], secs=0.2)
     assert _hf_rms(tape_dark) < _hf_rms(tape_bright) * 0.8
+
+
+def test_ksp_midi_object_editing_and_navigation(lib):
+    """The in-script MIDI object tracks buffer size, event parameters, navigation, marks and removal."""
+    source = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $i1
+  declare $i2
+  $i1 := mf_insert_event(0,10,$MIDI_COMMAND_NOTE_ON,60,100)
+  if ($i1 = 0)
+    $ok := $ok + 1
+  end if
+  mf_set_buffer_size(3)
+  if (mf_get_buffer_size() = 3)
+    $ok := $ok + 1
+  end if
+  $i1 := mf_insert_event(0,10,$MIDI_COMMAND_NOTE_ON,60,100)
+  $i2 := mf_insert_event(1,20,$MIDI_COMMAND_CC,74,64)
+  if ($i1 # 0 and $i2 # 0 and mf_get_buffer_size() = 1 and mf_get_num_tracks() = 2)
+    $ok := $ok + 1
+  end if
+  mf_set_event_par($i1,$EVENT_PAR_NOTE_LENGTH,480)
+  mf_set_event_par($i1,$EVENT_PAR_MIDI_CHANNEL,2)
+  mf_set_event_par($i1,$EVENT_PAR_0,77)
+  if (mf_get_event_par($i1,$EVENT_PAR_NOTE_LENGTH) = 480 and mf_get_event_par($i1,$EVENT_PAR_MIDI_CHANNEL) = 2 and mf_get_event_par($i1,$EVENT_PAR_0) = 77)
+    $ok := $ok + 1
+  end if
+  if (mf_get_event_par($i1,$EVENT_PAR_MIDI_COMMAND) = $MIDI_COMMAND_NOTE_ON and mf_get_event_par($i1,$EVENT_PAR_TRACK_NR) = 0 and mf_get_event_par($i1,$EVENT_PAR_POS) = 10 and mf_get_event_par($i1,$EVENT_PAR_MIDI_BYTE_1) = 60 and mf_get_event_par($i1,$EVENT_PAR_MIDI_BYTE_2) = 100)
+    $ok := $ok + 1
+  end if
+  if (mf_get_first(-1) = $i1 and mf_get_id() = $i1 and mf_get_next(-1) = $i2 and mf_get_prev(-1) = $i1)
+    $ok := $ok + 1
+  end if
+  if (mf_get_last(0) = $i1 and mf_get_first(1) = $i2 and mf_get_next_at(-1,10) = $i2 and mf_get_prev_at(-1,20) = $i1)
+    $ok := $ok + 1
+  end if
+  mf_set_mark($i1,$MARK_1,1)
+  if (mf_get_mark($i1,$MARK_1) = 1 and mf_get_mark($i2,$MARK_1) = 0)
+    $ok := $ok + 1
+  end if
+  mf_set_mark(-1,$MARK_2,1)
+  if (mf_get_mark($i2,$MARK_2) = 1)
+    $ok := $ok + 1
+  end if
+  mf_remove_event($i2)
+  if (mf_get_buffer_size() = 2 and mf_get_num_tracks() = 1)
+    $ok := $ok + 1
+  end if
+  mf_reset()
+  if (mf_get_buffer_size() = 0 and mf_get_num_tracks() = 0 and mf_get_id() = -1)
+    $ok := $ok + 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 11
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_midi_file_save_and_insert_roundtrip(lib, tmp_path):
+    """save_midi_file writes a standard MIDI file from the export area, and mf_insert_file loads it back."""
+    mid = (tmp_path / "songmidi.mid").as_posix()
+    mk = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $i1
+  declare $i2
+  mf_set_buffer_size(4)
+  $i1 := mf_insert_event(0,0,$MIDI_COMMAND_NOTE_ON,60,100)
+  mf_set_event_par($i1,$EVENT_PAR_NOTE_LENGTH,480)
+  $i2 := mf_insert_event(1,120,$MIDI_COMMAND_CC,74,64)
+  if (mf_set_export_area("song",-1,-1,-1,-1) = 0)
+    $ok := 1
+  end if
+  save_midi_file("%s")
+end on
+""" % mid
+    p = _compile(lib, mk)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+    data = (tmp_path / "songmidi.mid").read_bytes()
+    assert data[:4] == b"MThd" and len(data) > 30
+    assert int.from_bytes(data[10:12], "big") == 2 and data.count(b"MTrk") == 2
+    load = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $id
+  declare $c
+  mf_insert_file("%s",0,0,0)
+  if (mf_get_num_tracks() = 2 and mf_get_last_filename() = "songmidi.mid")
+    $ok := $ok + 1
+  end if
+  $id := mf_get_first(-1)
+  if ($id # -1 and mf_get_event_par($id,$EVENT_PAR_NOTE_LENGTH) = 480 and mf_get_event_par($id,$EVENT_PAR_MIDI_BYTE_1) = 60)
+    $ok := $ok + 1
+  end if
+  $c := mf_get_next(-1)
+  if ($c # -1 and mf_get_event_par($c,$EVENT_PAR_MIDI_COMMAND) = $MIDI_COMMAND_CC and mf_get_event_par($c,$EVENT_PAR_MIDI_BYTE_1) = 74 and mf_get_event_par($c,$EVENT_PAR_MIDI_BYTE_2) = 64)
+    $ok := $ok + 1
+  end if
+end on
+""" % mid
+    p = _compile(lib, load)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 3
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_user_zones_and_zone_helpers(lib, tmp_path):
+    """User zones can be created, edited, assigned sample paths, queried for length and sample metadata."""
+    wav = tmp_path / "z.wav"
+    write_wav(wav, sine(RATE // 2, 440.0))
+    wpath = wav.as_posix()
+    source = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare %ids[2]
+  set_num_user_zones(2)
+  %ids[0] := %NI_USER_ZONE_IDS[0]
+  %ids[1] := %NI_USER_ZONE_IDS[1]
+  if (get_num_zones() = 2 and %ids[0] # 0 and %ids[1] # %ids[0])
+    $ok := $ok + 1
+  end if
+  if (get_zone_id(0) = %ids[0] and get_zone_id(1) = %ids[1])
+    $ok := $ok + 1
+  end if
+  set_zone_par(%ids[0],$ZONE_PAR_GROUP,3)
+  set_zone_par(%ids[0],$ZONE_PAR_LOW_KEY,24)
+  set_zone_par(%ids[0],$ZONE_PAR_HIGH_KEY,96)
+  set_zone_par(%ids[0],$ZONE_PAR_ROOT_KEY,60)
+  if (get_zone_par(%ids[0],$ZONE_PAR_GROUP) = 3 and get_zone_par(%ids[0],$ZONE_PAR_LOW_KEY) = 24 and get_zone_par(%ids[0],$ZONE_PAR_HIGH_KEY) = 96 and get_zone_par(%ids[0],$ZONE_PAR_ROOT_KEY) = 60)
+    $ok := $ok + 1
+  end if
+  set_loop_par(%ids[0],0,$LOOP_PAR_MODE,1)
+  set_loop_par(%ids[0],0,$LOOP_PAR_START,100)
+  set_loop_par(%ids[0],0,$LOOP_PAR_LENGTH,200)
+  if (get_loop_par(%ids[0],0,$LOOP_PAR_MODE) = 1 and get_loop_par(%ids[0],0,$LOOP_PAR_START) = 100 and get_loop_par(%ids[0],0,$LOOP_PAR_LENGTH) = 200)
+    $ok := $ok + 1
+  end if
+  set_sample(%ids[0],"@PATH@")
+  if (get_zone_status(%ids[0]) = $NI_ZONE_STATUS_LOADED and get_zone_status(%ids[1]) = $NI_ZONE_STATUS_EMPTY)
+    $ok := $ok + 1
+  end if
+  if (get_sample_length(%ids[0]) = 500000 and get_sample(%ids[0],$NI_FILE_NAME) = "z.wav" and get_sample(%ids[0],$NI_FILE_EXTENSION) = ".wav")
+    $ok := $ok + 1
+  end if
+  if (get_sample(%ids[0],$NI_FILE_FULL_PATH) = "@PATH@")
+    $ok := $ok + 1
+  end if
+end on
+""".replace("@PATH@", wpath)
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 7
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_key_names_ranges_and_trigger_state(lib):
+    """Key names, key ranges and key trigger state are stored and queried per note."""
+    source = """{ Compiled on test }
+on init
+  declare $ok := 0
+  set_key_name(60,"Middle C")
+  if (get_key_name(60) = "Middle C")
+    $ok := $ok + 1
+  end if
+  set_keyrange(48,60,"Low")
+  set_keyrange(62,72,"High")
+  if (get_keyrange_min_note(55) = 48 and get_keyrange_max_note(55) = 60 and get_keyrange_name(55) = "Low")
+    $ok := $ok + 1
+  end if
+  if (get_keyrange_min_note(65) = 62 and get_keyrange_max_note(65) = 72 and get_keyrange_name(65) = "High")
+    $ok := $ok + 1
+  end if
+  remove_keyrange(55)
+  if (get_keyrange_min_note(55) = -1 and get_keyrange_name(55) = "" and get_keyrange_name(65) = "High")
+    $ok := $ok + 1
+  end if
+  set_key_pressed(64,1)
+  if (get_key_triggerstate(64) = 1)
+    $ok := $ok + 1
+  end if
+  set_key_pressed(64,0)
+  if (get_key_triggerstate(64) = 0)
+    $ok := $ok + 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 6
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_midi_and_user_zones_shared_across_slots(lib, tmp_path):
+    """The MIDI object and user zones are shared by all script slots of one instrument; normal zone metadata is
+    readable and editable from scripts."""
+    groups, zones, files = _lib_zone()
+    slot0 = """on init
+  declare $id
+  mf_set_buffer_size(2)
+  $id := mf_insert_event(0,10,$MIDI_COMMAND_NOTE_ON,60,100)
+  set_num_user_zones(1)
+  set_zone_par(%NI_USER_ZONE_IDS[0],$ZONE_PAR_GROUP,5)
+end on
+"""
+    slot1 = """on init
+  declare $ok := 0
+  declare $z
+  if (get_num_zones() >= 2 and get_sample_length(get_zone_id(0)) > 0)
+    $ok := $ok + 1
+  end if
+  $z := get_zone_id(0)
+  if (get_zone_par($z,$ZONE_PAR_LOW_KEY) = 0 and get_zone_par($z,$ZONE_PAR_HIGH_KEY) = 127 and get_zone_par($z,$ZONE_PAR_ROOT_KEY) = 60)
+    $ok := $ok + 1
+  end if
+  if (get_sample($z,$NI_FILE_NAME) = "a.wav" and find_zone("a.wav") = $z)
+    $ok := $ok + 1
+  end if
+  set_zone_par($z,$ZONE_PAR_GROUP,7)
+  if (get_zone_par($z,$ZONE_PAR_GROUP) = 7)
+    $ok := $ok + 1
+  end if
+  if (mf_get_num_tracks() = 1 and mf_get_buffer_size() = 1 and get_zone_par(%NI_USER_ZONE_IDS[0],$ZONE_PAR_GROUP) = 5)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 5)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+  end if
+end on
+"""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    nki = write_k5_nki(inst / "Shared.nki", name="Shared", groups=groups, zones=zones, files=files,
+                       raw_scripts=[(slot0, []), (slot1, [])])
+    x = _render(lib, nki, 0, tmp_path, "shared_zones", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_factory_folder_and_mode2_array_save(lib, tmp_path):
+    """The factory folder falls back to the library root, and save_array mode 2 writes Resources/data files."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare %a[2] := (3, 4)
+  declare $ok := 0
+  if (get_folder($GET_FOLDER_FACTORY_DIR) # "")
+    $ok := $ok + 1
+  end if
+  save_array(%a, 2)
+  %a[0] := 0
+  %a[1] := 0
+  load_array(%a, 2)
+  if (%a[0] = 3 and %a[1] = 4)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 2)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "Mode2.nki", name="Mode2", groups=groups, zones=zones, files=files, script=script)
+    x = _render(lib, nki, 0, tmp_path, "mode2_save", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+    assert (libdir / "Resources" / "data" / "a.nka").read_text().splitlines() == ["%a", "3", "4"]
 
 
 def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):

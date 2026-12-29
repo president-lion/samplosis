@@ -106,6 +106,22 @@ enum { KSP_ZONE_SLICE_START = 0, KSP_ZONE_SLICE_LENGTH = 1 };
 enum { KSP_UI_NONE = 0, KSP_UI_SLIDER, KSP_UI_KNOB, KSP_UI_SWITCH, KSP_UI_MENU,
        KSP_UI_LABEL, KSP_UI_BUTTON, KSP_UI_TABLE, KSP_UI_VALUE_EDIT, KSP_UI_OTHER };
 
+/* MIDI object commands, event parameters and zone/user-zone constants */
+enum { KSP_MIDI_NOTE_OFF = 0x80, KSP_MIDI_NOTE_ON = 0x90, KSP_MIDI_POLY_AT = 0xA0,
+       KSP_MIDI_CC = 0xB0, KSP_MIDI_PROGRAM_CHANGE = 0xC0, KSP_MIDI_MONO_AT = 0xD0,
+       KSP_MIDI_PITCH_BEND = 0xE0 };
+enum { KSP_MFP_COMMAND = 6000, KSP_MFP_BYTE1, KSP_MFP_BYTE2, KSP_MFP_POS,
+       KSP_MFP_NOTE_LENGTH, KSP_MFP_ID, KSP_MFP_TRACK, KSP_MFP_CURRENT_EVENT };
+enum { KSP_ZP_HIGH_KEY = 0, KSP_ZP_LOW_KEY, KSP_ZP_HIGH_VELO, KSP_ZP_LOW_VELO, KSP_ZP_ROOT_KEY,
+       KSP_ZP_FADE_LOW_KEY, KSP_ZP_FADE_HIGH_KEY, KSP_ZP_FADE_LOW_VELO, KSP_ZP_FADE_HIGH_VELO,
+       KSP_ZP_VOLUME, KSP_ZP_PAN, KSP_ZP_TUNE, KSP_ZP_GROUP, KSP_ZP_SAMPLE_START, KSP_ZP_SAMPLE_END,
+       KSP_ZP_SAMPLE_MOD_RANGE, KSP_ZP_SAMPLE_RATE, KSP_ZP_SELECTED, KSP_ZP_BPM, KSP_ZP_COUNT };
+enum { KSP_LP_MODE = 0, KSP_LP_START, KSP_LP_LENGTH, KSP_LP_XFADE, KSP_LP_COUNT, KSP_LP_TUNING,
+       KSP_LP_NPARAMS };
+enum { KSP_ZS_EMPTY = 0, KSP_ZS_LOADED, KSP_ZS_PURGED, KSP_ZS_IGNORED };
+enum { KSP_FILE_NAME = 0, KSP_FILE_FULL_PATH, KSP_FILE_FULL_PATH_OS, KSP_FILE_EXTENSION };
+enum { KSP_USER_ZONE_BASE = 100000 };
+
 typedef struct KspHost {
   void *ctx;
   double rate;
@@ -167,6 +183,14 @@ typedef struct KspHost {
                        unsigned char **bytes, int *len);
   void (*set_note_controller)(void *ctx, int controller, int note, int value);
   int (*load_ir)(void *ctx, const char *name, int slot, int bus);
+  /* normal-zone metadata and editing (user zones live in the VM's shared zone store) */
+  int (*num_zones)(void *ctx);
+  int (*zone_get_par)(void *ctx, int zone, int par);
+  void (*zone_set_par)(void *ctx, int zone, int par, int value);
+  const char *(*zone_sample)(void *ctx, int zone, int which);
+  int (*find_zone)(void *ctx, const char *name);
+  int (*zone_get_loop)(void *ctx, int zone, int loop, int par);
+  void (*zone_set_loop)(void *ctx, int zone, int loop, int par, int value);
 } KspHost;
 
 /* compiler ---------------------------------------------------------------- */
@@ -176,6 +200,7 @@ int ksp_prog_has_callback(const KspProg *p, const char *name);
 
 /* runtime ----------------------------------------------------------------- */
 KspState *ksp_state_new(KspProg *p, const KspHost *host);
+KspState *ksp_state_new_shared(KspProg *p, const KspHost *host, KspState *share_with);
 void ksp_state_free(KspState *st);
 int ksp_state_apply_record(KspState *st, const char *text, int len);
 void ksp_state_clear_state(KspState *st);          /* back to declared defaults, before a snapshot is applied */
@@ -185,6 +210,7 @@ void ksp_state_note(KspState *st, int on, int note, int vel, int event_id);
 void ksp_state_controller(KspState *st, int cc, int value);
 void ksp_state_poly_at(KspState *st, int note, int value);
 void ksp_state_note_controller(KspState *st, int controller, int note, int value);
+void ksp_state_share_shared(KspState *dst, KspState *src);   /* share MIDI object and user zones between script slots */
 void ksp_state_rpn(KspState *st, int is_nrpn, int address, int value);
 void ksp_state_listener(KspState *st, int signal, int value);
 void ksp_state_async(KspState *st, int id, int status);
@@ -243,6 +269,7 @@ typedef struct KspFont {
   int *region_zone;                     /* NKI zone of each template region */
   int nzones;
   uint32_t *zone_frames;                /* sample frames of each NKI zone */
+  int *zone_rate;                       /* original sample rate of each zone, 0 unknown */
   char *patch_dir;                      /* folder of the patch (.nki), slash separated, trailing slash */
   char *library_dir;                    /* library root (above Instruments), slash separated, trailing slash */
   char *rc_dir;                         /* folder containing the resource container, or NULL */

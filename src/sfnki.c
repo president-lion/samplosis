@@ -4638,6 +4638,15 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
     kf->zone_frames = calloc((size_t)x->nz, sizeof *kf->zone_frames);
     if (!kf->zone_frames) { ksp_font_free(kf); return 0; }
     for (i = 0; i < x->nz; i++) kf->zone_frames[i] = x->z[i].frames;
+    if (nr > 0 && f->shdr) {
+      kf->zone_rate = calloc((size_t)x->nz, sizeof *kf->zone_rate);
+      if (!kf->zone_rate) { ksp_font_free(kf); return 0; }
+      for (i = 0; i < nr; i++) {
+        int zi = kf->region_zone[i], si = kf->regions[i].sample;
+        if (zi >= 0 && zi < x->nz && !kf->zone_rate[zi] && si >= 0 && si < f->nshdr)
+          kf->zone_rate[zi] = (int)f->shdr[si].rate;
+      }
+    }
   }
   kf->cc_curves = x->curves; kf->ncc_curves = x->ncurves;
   x->curves = NULL; x->ncurves = x->capcurves = 0;

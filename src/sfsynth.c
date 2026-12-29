@@ -288,6 +288,8 @@ struct ScriptCtx {
   double note_vol_gain, note_tune_semi, note_pan_sf2;
   int slots[MAXV]; int nslots;
   char folder_buf[1024];          /* get_folder() result */
+  uint8_t zone_sample_buf[1024];  /* zone_sample() result */
+  int *zone_ov;                   /* nzones * KSP_ZP_COUNT zone parameter overrides, -1 none */
 };
 
 /* published KSP UI snapshots, read on the main thread: all controls of the chosen scripted channel, including hidden
@@ -1946,14 +1948,90 @@ static double host_get_engine_par(void *ctx, int par, int group, int slot, int b
 }
 static int host_get_sample_length(void *ctx, int zone) {
   ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  if (!kf) return 0;
+  int rate;
+  if (!kf || kf->nzones <= 0) return 0;
   if (zone < 0) zone = 0;
-  if (zone < kf->nzones) return (int)kf->zone_frames[zone];
-  if (kf->nzones > 0) return (int)kf->zone_frames[0];
-  return 0;
+  if (zone >= kf->nzones) zone = 0;
+  rate = (kf->zone_rate && kf->zone_rate[zone] > 0) ? kf->zone_rate[zone] : (int)(sc->s->rate + 0.5);
+  if (rate <= 0 || kf->zone_frames[zone] == 0) return 0;
+  return (int)((double)kf->zone_frames[zone] * 1000000.0 / (double)rate);
 }
 static int host_zone_slice_start(void *ctx, int zone, int state) {
   (void)ctx; (void)zone; (void)state; return 0;
+}
+static int host_num_zones(void *ctx) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  return kf ? kf->nzones : 0;
+}
+static int script_zone_region(ScriptCtx *sc, int zone) {
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int i;
+  if (!kf || zone < 0 || zone >= kf->nzones) return -1;
+  for (i = 0; i < kf->nregions; i++) if (kf->region_zone && kf->region_zone[i] == zone) return i;
+  return -1;
+}
+static int host_zone_get_par(void *ctx, int zone, int par) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  int ri; const SmpSfRegion *r;
+  if (!kf || zone < 0 || zone >= kf->nzones || par < 0 || par >= KSP_ZP_COUNT) return 0;
+  if (sc->zone_ov) { int v = sc->zone_ov[zone * KSP_ZP_COUNT + par]; if (v >= 0) return v; }
+  ri = script_zone_region(sc, zone); if (ri < 0) return 0;
+  r = &kf->regions[ri];
+  switch (par) {
+    case KSP_ZP_HIGH_KEY: return r->hikey;
+    case KSP_ZP_LOW_KEY: return r->lokey;
+    case KSP_ZP_HIGH_VELO: return r->hivel;
+    case KSP_ZP_LOW_VELO: return r->lovel;
+    case KSP_ZP_ROOT_KEY: return (r->gen[58] > 0 && r->gen[58] <= 127) ? r->gen[58] : 60;
+    case KSP_ZP_GROUP: return kf->region_group ? kf->region_group[ri] : 0;
+    case KSP_ZP_VOLUME: return (int)(r->cond.gain * 630000.0 + 0.5);
+    case KSP_ZP_PAN: return 500000;
+    case KSP_ZP_TUNE: return 500000;
+    case KSP_ZP_SAMPLE_START: return r->gen[0] > 0 ? r->gen[0] : 0;
+    case KSP_ZP_SAMPLE_END: return (int)r->cond.end_frame;
+    case KSP_ZP_SAMPLE_MOD_RANGE: return 0;
+    case KSP_ZP_SAMPLE_RATE:
+      if (sc->s->cur && sc->s->cur->shdr && r->sample >= 0 && r->sample < sc->s->cur->nshdr)
+        return (int)sc->s->cur->shdr[r->sample].rate;
+      return 0;
+    case KSP_ZP_SELECTED: return 0;
+    case KSP_ZP_BPM: return 120000;
+    default: return 0;
+  }
+}
+static void host_zone_set_par(void *ctx, int zone, int par, int value) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  if (!kf || !sc->zone_ov || zone < 0 || zone >= kf->nzones || par < 0 || par >= KSP_ZP_COUNT) return;
+  sc->zone_ov[zone * KSP_ZP_COUNT + par] = value;
+}
+static const char *host_zone_sample(void *ctx, int zone, int which) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  int ri, si; const SmpSfSample *sh;
+  sc->zone_sample_buf[0] = 0;
+  ri = script_zone_region(sc, zone); if (ri < 0) return (const char *)sc->zone_sample_buf;
+  if (!sc->s->cur || !sc->s->cur->shdr || kf->regions[ri].sample < 0) return (const char *)sc->zone_sample_buf;
+  si = kf->regions[ri].sample;
+  if (si >= sc->s->cur->nshdr) return (const char *)sc->zone_sample_buf;
+  sh = &sc->s->cur->shdr[si];
+  if (which == KSP_FILE_EXTENSION) {
+    const char *dot = strrchr(sh->name, '.');
+    snprintf((char *)sc->zone_sample_buf, sizeof sc->zone_sample_buf, "%s", dot ? dot : "");
+  } else snprintf((char *)sc->zone_sample_buf, sizeof sc->zone_sample_buf, "%s", sh->name);
+  return (const char *)sc->zone_sample_buf;
+}
+static int host_find_zone(void *ctx, const char *name) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int z;
+  if (!kf || !name || !name[0]) return -1;
+  for (z = 0; z < kf->nzones; z++) {
+    const char *s = host_zone_sample(sc, z, KSP_FILE_NAME);
+    if (s && !_stricmp(s, name)) return z;
+  }
+  return -1;
+}
+static int host_zone_get_loop(void *ctx, int zone, int loop, int par) {
+  (void)ctx; (void)zone; (void)loop; (void)par; return 0;
+}
+static void host_zone_set_loop(void *ctx, int zone, int loop, int par, int value) {
+  (void)ctx; (void)zone; (void)loop; (void)par; (void)value;
 }
 static int host_find_mod(void *ctx, int zone, const char *name) {
   (void)ctx; (void)zone;
@@ -2117,6 +2195,7 @@ static const char *host_get_folder(void *ctx, int which) {
   const char *s = "";
   if (kf) {
     if (which == 1 && kf->library_dir) s = kf->library_dir;
+    else if (which == 2 && kf->library_dir) s = kf->library_dir;   /* no separate factory folder: use the library root */
     else if (which == 3 && kf->patch_dir) s = kf->patch_dir;
     else if (which == 4 && kf->rc_dir) s = kf->rc_dir;
   }
@@ -2162,11 +2241,23 @@ static int host_resolve_array(void *ctx, int mode, int is_save, const char *name
   if (!name || !name[0]) return 0;
   if (mode == 2) {
     const char *dirs[3]; int nd = 0, i; char cand[1200];
-    if (is_save) return 0;
     if (kf) {
       if (kf->rc_dir && kf->rc_dir[0]) dirs[nd++] = kf->rc_dir;
       if (kf->library_dir && kf->library_dir[0]) dirs[nd++] = kf->library_dir;
       if (kf->patch_dir && kf->patch_dir[0]) dirs[nd++] = kf->patch_dir;
+    }
+    if (is_save) {
+      for (i = 0; i < nd; i++) {
+        char rdir[1100], ddir[1100];
+        snprintf(rdir, sizeof rdir, "%sResources", dirs[i]);
+        if (!ssf_dir_exists(rdir)) ssf_mkdir_one(rdir);
+        snprintf(ddir, sizeof ddir, "%sResources/data", dirs[i]);
+        if (ssf_dir_exists(ddir) || ssf_mkdir_one(ddir)) {
+          snprintf(path, (size_t)cap, "%s/%s", ddir, name);
+          return 1;
+        }
+      }
+      return ssf_array_data_path(sc, name, 1, path, cap) ? 1 : 0;
     }
     for (i = 0; i < nd; i++) {
       int L = 0; unsigned char *b;
@@ -2354,6 +2445,9 @@ static void script_host_init(ScriptCtx *sc) {
   h->group_name = host_group_name; h->pgs_exists = host_pgs_exists;
   h->get_folder = host_get_folder; h->resolve_array = host_resolve_array;
   h->set_note_controller = host_set_note_controller; h->load_ir = host_load_ir;
+  h->num_zones = host_num_zones; h->zone_get_par = host_zone_get_par; h->zone_set_par = host_zone_set_par;
+  h->zone_sample = host_zone_sample; h->find_zone = host_find_zone;
+  h->zone_get_loop = host_zone_get_loop; h->zone_set_loop = host_zone_set_loop;
 }
 static void script_ctx_dispose(ScriptCtx *sc) {
   int i;
@@ -2376,7 +2470,7 @@ static void script_ctx_dispose(ScriptCtx *sc) {
   free(sc->bus_l); free(sc->bus_r); free(sc->send_l); free(sc->send_r);
   free(sc->byp_l); free(sc->byp_r); free(sc->vox_l); free(sc->vox_r);
   free(sc->ibus_l); free(sc->ibus_r); free(sc->dir_l); free(sc->dir_r);
-  free(sc->sndin_l); free(sc->sndin_r);
+  free(sc->sndin_l); free(sc->sndin_r); free(sc->zone_ov);
   free(sc->group_allow); free(sc->group_purged); free(sc->masks); free(sc->ep);
   free(sc);
 }
@@ -2434,6 +2528,11 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->group_phase_inv = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
   sc->group_lr_swap = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
   sc->gslot_send = calloc((size_t)(sc->ngroups ? sc->ngroups : 1) * 8 * 8, sizeof *sc->gslot_send);
+  if (kf->nzones > 0) {
+    int zi;
+    sc->zone_ov = malloc((size_t)kf->nzones * KSP_ZP_COUNT * sizeof *sc->zone_ov);
+    if (sc->zone_ov) for (zi = 0; zi < kf->nzones * KSP_ZP_COUNT; zi++) sc->zone_ov[zi] = -1;
+  }
   sc->masks = malloc((size_t)KSP_MAX_EV * (size_t)mb);
   sc->kfx = kspfx_new(s->rate, s->max_block);
   sc->mfx = kspfx_new(s->rate, s->max_block);
@@ -2469,6 +2568,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
       !sc->group_lfo_freq || !sc->group_lfo_depth || !sc->group_lfo_bypass ||
       !sc->gslot_type || !sc->gslot_sub || !sc->gslot_bypass || !sc->gslot_fc || !sc->gslot_q ||
       !sc->gslot_send || !sc->group_out || !sc->group_phase_inv || !sc->group_lr_swap ||
+      (kf->nzones > 0 && !sc->zone_ov) ||
       !sc->group_stereo || !sc->group_eq_gain || !sc->group_eq_freq || !sc->group_eq_bw || !sc->group_eq_used ||
       !sc->kfx || !sc->mfx || !sc->sfx || !sc->bus_l || !sc->bus_r || !sc->send_l || !sc->send_r ||
       !sc->byp_l || !sc->byp_r || !sc->vox_l || !sc->vox_r ||
@@ -2510,7 +2610,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
   for (i = 0; i < kf->nprogs && i < KSP_MAX_SCRIPT_SLOTS; i++) {
     KspState *st;
     sc->cur_slot = i;
-    st = ksp_state_new(kf->progs[i], &sc->host);
+    st = ksp_state_new_shared(kf->progs[i], &sc->host, sc->nst > 0 ? sc->sts[0] : NULL);
     if (!st) { h->scr = NULL; script_ctx_dispose(sc); return; }
     sc->sts[sc->nst++] = st;
     for (j = 0; j < 128; j++) ksp_state_set_cc(st, j, h->c.cc[j]);

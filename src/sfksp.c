@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
+#include "decode.h"
 #include "sfksp.h"
 
 #define KSP_MAX_ARGS 12
@@ -107,7 +109,19 @@ enum {
   BI_SET_KEY_TYPE, BI_ATTACH_LEVEL_METER, BI_LOAD_PERFORMANCE_VIEW, BI_SET_SNAPSHOT_TYPE,
   BI_RESET_RLS_TRIG, BI_GET_CONTROL_PAR_STR_ARR,
   BI_GET_UI_WF_PROPERTY, BI_GET_KEY_COLOR, BI_GET_KEY_TYPE, BI_SET_NOTE_CONTROLLER,
-  BI_OUTPUT_CHANNEL_NAME
+  BI_OUTPUT_CHANNEL_NAME,
+  BI_MF_INSERT_FILE, BI_MF_GET_BUFFER_SIZE, BI_MF_GET_EVENT_PAR, BI_MF_SET_EVENT_PAR,
+  BI_MF_GET_FIRST, BI_MF_GET_LAST, BI_MF_GET_NEXT, BI_MF_GET_PREV,
+  BI_MF_GET_NEXT_AT, BI_MF_GET_PREV_AT, BI_MF_GET_ID, BI_MF_GET_NUM_TRACKS,
+  BI_MF_GET_LAST_FILENAME, BI_MF_GET_MARK, BI_MF_SET_MARK, BI_MF_REMOVE_EVENT,
+  BI_MF_COPY_EXPORT_AREA, BI_MF_SET_NUM_EXPORT_AREAS, BI_SAVE_MIDI_FILE,
+  BI_FIND_ZONE, BI_GET_NUM_ZONES, BI_GET_ZONE_ID, BI_GET_ZONE_PAR, BI_SET_ZONE_PAR,
+  BI_GET_ZONE_STATUS, BI_GET_SAMPLE, BI_SET_SAMPLE, BI_SET_NUM_USER_ZONES,
+  BI_GET_LOOP_PAR, BI_SET_LOOP_PAR, BI_ZONE_SLICE_LENGTH, BI_ZONE_SLICE_IDX_LOOP_START,
+  BI_ZONE_SLICE_IDX_LOOP_END, BI_ZONE_SLICE_LOOP_COUNT, BI_GET_SEL_ZONES_IDX,
+  BI_DONT_USE_MACHINE_MODE,
+  BI_SET_KEY_NAME, BI_GET_KEY_NAME, BI_GET_KEY_TRIGGERSTATE, BI_SET_KEYRANGE,
+  BI_REMOVE_KEYRANGE, BI_GET_KEYRANGE_MIN_NOTE, BI_GET_KEYRANGE_MAX_NOTE, BI_GET_KEYRANGE_NAME
 };
 
 typedef struct Expr Expr;
@@ -198,6 +212,35 @@ typedef struct {
 typedef struct { int sym, prop, idx; double val; } KspWfProp;
 #define KSP_MAX_WF_PROPS 64
 
+/* Shared between all script slots of one instrument: the MIDI object and user zones. */
+typedef struct {
+  int active, id, track, pos, cmd, ch, b1, b2, len, marks;
+  int par[4];
+} KspMidiEv;
+typedef struct {
+  int set, start, end, start_track, end_track;
+  char name[128];
+} KspMidiArea;
+typedef struct {
+  KspMidiEv *ev; int nev, capev;
+  int buffer_size, next_id, cur, n_tracks;
+  KspMidiArea *area; int narea, caparea;
+  char last_filename[256];
+} KspMidiObj;
+typedef struct {
+  int par[KSP_ZP_COUNT];
+  int loop[8][KSP_LP_NPARAMS];
+  char *sample_path;
+  int status;
+  uint32_t frames;
+  int rate;
+} KspUserZone;
+typedef struct {
+  KspMidiObj midi;
+  KspUserZone *uz; int nuz, capuz;
+} KspShared;
+typedef struct { int lo, hi; char *name; } KspKeyRange;
+
 struct KspState {
   KspProg *p;
   KspHost host;
@@ -228,11 +271,17 @@ struct KspState {
   int pending_control_idx;
   int async_seq;
   int key_color[128], key_type[128];
+  char *key_name[128];
+  KspKeyRange *kranges; int nkranges, capkranges;
+  KspShared *shared; int shared_owned;
   int *wf_zone, *wf_flags;            /* per variable: attached zone and waveform flags */
   KspWfProp wf[KSP_MAX_WF_PROPS]; int nwf;
   int sync_async;                      /* on init: load/save results are available synchronously */
   int pend_id[32], pend_status[32], npend;   /* async completions waiting for the next tick / wait_async */
 };
+
+static KspShared *ksp_shared(KspState *st);
+static KspUserZone *ksp_user_zone(KspState *st, int id, int *idx);
 
 /* ---------------- utility ---------------- */
 static int grow(void **p, int *cap, int need, size_t each) {
@@ -378,6 +427,31 @@ static const NamedConst g_consts[] = {
   {"$EVENT_PAR_MIDI_CHANNEL", KSP_EVP_MIDI_CHANNEL}, {"$EVENT_PAR_ZONE_ID", KSP_EVP_ZONE_ID},
   {"$EVENT_PAR_CUSTOM", KSP_EVP_CUSTOM}, {"$EVENT_PAR_OUTPUT_TYPE", KSP_EVP_OUTPUT_TYPE},
   {"$EVENT_PAR_OUTPUT_INDEX", KSP_EVP_OUTPUT_INDEX},
+  {"$EVENT_PAR_MIDI_COMMAND", KSP_MFP_COMMAND}, {"$EVENT_PAR_MIDI_BYTE_1", KSP_MFP_BYTE1},
+  {"$EVENT_PAR_MIDI_BYTE_2", KSP_MFP_BYTE2}, {"$EVENT_PAR_POS", KSP_MFP_POS},
+  {"$EVENT_PAR_NOTE_LENGTH", KSP_MFP_NOTE_LENGTH}, {"$EVENT_PAR_ID", KSP_MFP_ID},
+  {"$EVENT_PAR_TRACK_NR", KSP_MFP_TRACK}, {"$CURRENT_EVENT", KSP_MFP_CURRENT_EVENT},
+  {"$MIDI_COMMAND_NOTE_OFF", KSP_MIDI_NOTE_OFF}, {"$MIDI_COMMAND_NOTE_ON", KSP_MIDI_NOTE_ON},
+  {"$MIDI_COMMAND_POLY_AT", KSP_MIDI_POLY_AT}, {"$MIDI_COMMAND_CC", KSP_MIDI_CC},
+  {"$MIDI_COMMAND_PROGRAM_CHANGE", KSP_MIDI_PROGRAM_CHANGE},
+  {"$MIDI_COMMAND_MONO_AT", KSP_MIDI_MONO_AT}, {"$MIDI_COMMAND_PITCH_BEND", KSP_MIDI_PITCH_BEND},
+  {"$ZONE_PAR_HIGH_KEY", KSP_ZP_HIGH_KEY}, {"$ZONE_PAR_LOW_KEY", KSP_ZP_LOW_KEY},
+  {"$ZONE_PAR_HIGH_VELO", KSP_ZP_HIGH_VELO}, {"$ZONE_PAR_LOW_VELO", KSP_ZP_LOW_VELO},
+  {"$ZONE_PAR_ROOT_KEY", KSP_ZP_ROOT_KEY}, {"$ZONE_PAR_FADE_LOW_KEY", KSP_ZP_FADE_LOW_KEY},
+  {"$ZONE_PAR_FADE_HIGH_KEY", KSP_ZP_FADE_HIGH_KEY}, {"$ZONE_PAR_FADE_LOW_VELO", KSP_ZP_FADE_LOW_VELO},
+  {"$ZONE_PAR_FADE_HIGH_VELO", KSP_ZP_FADE_HIGH_VELO}, {"$ZONE_PAR_VOLUME", KSP_ZP_VOLUME},
+  {"$ZONE_PAR_PAN", KSP_ZP_PAN}, {"$ZONE_PAR_TUNE", KSP_ZP_TUNE},
+  {"$ZONE_PAR_GROUP", KSP_ZP_GROUP}, {"$ZONE_PAR_SAMPLE_START", KSP_ZP_SAMPLE_START},
+  {"$ZONE_PAR_SAMPLE_END", KSP_ZP_SAMPLE_END}, {"$ZONE_PAR_SAMPLE_MOD_RANGE", KSP_ZP_SAMPLE_MOD_RANGE},
+  {"$ZONE_PAR_SAMPLE_RATE", KSP_ZP_SAMPLE_RATE}, {"$ZONE_PAR_SELECTED", KSP_ZP_SELECTED},
+  {"$ZONE_PAR_BPM", KSP_ZP_BPM},
+  {"$LOOP_PAR_MODE", KSP_LP_MODE}, {"$LOOP_PAR_START", KSP_LP_START},
+  {"$LOOP_PAR_LENGTH", KSP_LP_LENGTH}, {"$LOOP_PAR_XFADE", KSP_LP_XFADE},
+  {"$LOOP_PAR_COUNT", KSP_LP_COUNT}, {"$LOOP_PAR_TUNING", KSP_LP_TUNING},
+  {"$NI_ZONE_STATUS_EMPTY", KSP_ZS_EMPTY}, {"$NI_ZONE_STATUS_LOADED", KSP_ZS_LOADED},
+  {"$NI_ZONE_STATUS_PURGED", KSP_ZS_PURGED}, {"$NI_ZONE_STATUS_IGNORED", KSP_ZS_IGNORED},
+  {"$NI_FILE_NAME", KSP_FILE_NAME}, {"$NI_FILE_FULL_PATH", KSP_FILE_FULL_PATH},
+  {"$NI_FILE_FULL_PATH_OS", KSP_FILE_FULL_PATH_OS}, {"$NI_FILE_EXTENSION", KSP_FILE_EXTENSION},
   {"$MARK_1", 1}, {"$MARK_2", 2}, {"$MARK_3", 4}, {"$MARK_4", 8}, {"$MARK_5", 16},
   {"$MARK_6", 32}, {"$MARK_7", 64}, {"$MARK_8", 128}, {"$MARK_9", 256}, {"$MARK_10", 512},
   {"$MARK_11", 1024}, {"$MARK_12", 2048}, {"$MARK_13", 4096}, {"$MARK_14", 8192},
@@ -601,6 +675,31 @@ static int builtin_id(const char *name) {
     {"reset_rls_trig_counter", BI_RESET_RLS_TRIG},
     {"get_control_par_str_arr", BI_GET_CONTROL_PAR_STR_ARR},
     {"output_channel_name", BI_OUTPUT_CHANNEL_NAME},
+    {"mf_insert_file", BI_MF_INSERT_FILE}, {"mf_get_buffer_size", BI_MF_GET_BUFFER_SIZE},
+    {"mf_get_event_par", BI_MF_GET_EVENT_PAR}, {"mf_set_event_par", BI_MF_SET_EVENT_PAR},
+    {"mf_get_first", BI_MF_GET_FIRST}, {"mf_get_last", BI_MF_GET_LAST},
+    {"mf_get_next", BI_MF_GET_NEXT}, {"mf_get_prev", BI_MF_GET_PREV},
+    {"mf_get_next_at", BI_MF_GET_NEXT_AT}, {"mf_get_prev_at", BI_MF_GET_PREV_AT},
+    {"mf_get_id", BI_MF_GET_ID}, {"mf_get_num_tracks", BI_MF_GET_NUM_TRACKS},
+    {"mf_get_last_filename", BI_MF_GET_LAST_FILENAME}, {"mf_get_mark", BI_MF_GET_MARK},
+    {"mf_set_mark", BI_MF_SET_MARK}, {"mf_remove_event", BI_MF_REMOVE_EVENT},
+    {"mf_copy_export_area", BI_MF_COPY_EXPORT_AREA}, {"mf_set_num_export_areas", BI_MF_SET_NUM_EXPORT_AREAS},
+    {"save_midi_file", BI_SAVE_MIDI_FILE},
+    {"find_zone", BI_FIND_ZONE}, {"get_num_zones", BI_GET_NUM_ZONES},
+    {"get_zone_id", BI_GET_ZONE_ID}, {"get_zone_par", BI_GET_ZONE_PAR},
+    {"set_zone_par", BI_SET_ZONE_PAR}, {"get_zone_status", BI_GET_ZONE_STATUS},
+    {"get_sample", BI_GET_SAMPLE}, {"set_sample", BI_SET_SAMPLE},
+    {"set_num_user_zones", BI_SET_NUM_USER_ZONES}, {"get_loop_par", BI_GET_LOOP_PAR},
+    {"set_loop_par", BI_SET_LOOP_PAR}, {"zone_slice_length", BI_ZONE_SLICE_LENGTH},
+    {"zone_slice_idx_loop_start", BI_ZONE_SLICE_IDX_LOOP_START},
+    {"zone_slice_idx_loop_end", BI_ZONE_SLICE_IDX_LOOP_END},
+    {"zone_slice_loop_count", BI_ZONE_SLICE_LOOP_COUNT},
+    {"get_sel_zones_idx", BI_GET_SEL_ZONES_IDX}, {"dont_use_machine_mode", BI_DONT_USE_MACHINE_MODE},
+    {"set_key_name", BI_SET_KEY_NAME}, {"get_key_name", BI_GET_KEY_NAME},
+    {"get_key_triggerstate", BI_GET_KEY_TRIGGERSTATE}, {"set_keyrange", BI_SET_KEYRANGE},
+    {"remove_keyrange", BI_REMOVE_KEYRANGE}, {"get_keyrange_min_note", BI_GET_KEYRANGE_MIN_NOTE},
+    {"get_keyrange_max_note", BI_GET_KEYRANGE_MAX_NOTE},
+    {"get_keyrange_name", BI_GET_KEYRANGE_NAME},
     {NULL, 0}
   };
   int i;
@@ -1510,6 +1609,11 @@ static int ext_value(KspState *st, const char *name, const Expr *idx, double *ou
     if (k < 0) k = 0; if (k > 127) k = 127;
     *outi = st->keydown[k] ? 1 : 0; return 1;
   }
+  if (!strcmp(name, "%NI_USER_ZONE_IDS")) {
+    KspShared *sh = ksp_shared(st);
+    int k = idx ? (int)eval_expr(st, idx) : 0;
+    *outi = (k >= 0 && k < sh->nuz) ? KSP_USER_ZONE_BASE + k : 0; return 1;
+  }
   *outi = const_lookup(name);
   return 1;
 }
@@ -1568,7 +1672,9 @@ static int expr_is_str(const KspState *st, const Expr *e) {
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_FOLDER || e->u.call.bi == BI_PGS_GET_STR_KEY_VAL ||
                              e->u.call.bi == BI_GET_MENU_ITEM_STR || e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
                              e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT ||
-                             e->u.call.bi == BI_OUTPUT_CHANNEL_NAME)) return 1;
+                             e->u.call.bi == BI_OUTPUT_CHANNEL_NAME ||
+                             e->u.call.bi == BI_MF_GET_LAST_FILENAME || e->u.call.bi == BI_GET_SAMPLE ||
+                             e->u.call.bi == BI_GET_KEY_NAME || e->u.call.bi == BI_GET_KEYRANGE_NAME)) return 1;
   return 0;
 }
 /* the human-readable text of an engine parameter, as get_engine_par_disp returns it */
@@ -1656,6 +1762,54 @@ static const char *expr_str(KspState *st, const Expr *e, Buf *tmp) {
     static char output_name_reserve[32];
     snprintf(output_name_reserve, sizeof output_name_reserve, "%s", nb);
     return output_name_reserve;
+  }
+  if (e->kind == EX_CALL && e->u.call.bi == BI_MF_GET_LAST_FILENAME) {
+    const char *s = ksp_shared(st)->midi.last_filename;
+    if (!s) s = "";
+    if (tmp) { tmp->n = 0; buf_str(tmp, s); return tmp->d ? (char *)tmp->d : ""; }
+    return s;
+  }
+  if (e->kind == EX_CALL && e->u.call.bi == BI_GET_KEY_NAME) {
+    int k = e->u.call.nargs > 0 ? to_int(eval_expr(st, e->u.call.args[0])) : -1;
+    const char *s = (k >= 0 && k < 128 && st->key_name[k]) ? st->key_name[k] : "";
+    if (tmp) { tmp->n = 0; buf_str(tmp, s); return tmp->d ? (char *)tmp->d : ""; }
+    return s;
+  }
+  if (e->kind == EX_CALL && e->u.call.bi == BI_GET_KEYRANGE_NAME) {
+    int note = e->u.call.nargs > 0 ? to_int(eval_expr(st, e->u.call.args[0])) : -1, i;
+    const char *s = "";
+    for (i = 0; i < st->nkranges; i++) if (note >= st->kranges[i].lo && note <= st->kranges[i].hi) {
+      s = st->kranges[i].name ? st->kranges[i].name : ""; break;
+    }
+    if (tmp) { tmp->n = 0; buf_str(tmp, s); return tmp->d ? (char *)tmp->d : ""; }
+    return s;
+  }
+  if (e->kind == EX_CALL && e->u.call.bi == BI_GET_SAMPLE) {
+    int zone = e->u.call.nargs > 0 ? to_int(eval_expr(st, e->u.call.args[0])) : -1;
+    int which = e->u.call.nargs > 1 ? to_int(eval_expr(st, e->u.call.args[1])) : 0;
+    KspUserZone *uz = ksp_user_zone(st, zone, NULL);
+    const char *s = "";
+    char nb[1024];
+    nb[0] = 0;
+    if (uz) {
+      const char *path = uz->sample_path ? uz->sample_path : "", *base = path, *dot = NULL, *p;
+      for (p = path; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+      for (p = base; *p; p++) if (*p == '.') dot = p;
+      if (which == KSP_FILE_NAME) snprintf(nb, sizeof nb, "%s", base);
+      else if (which == KSP_FILE_EXTENSION) snprintf(nb, sizeof nb, "%s", dot ? dot : "");
+      else if (which == KSP_FILE_FULL_PATH_OS) {
+        for (p = path; *p && (size_t)(p - path) + 1 < sizeof nb; p++) nb[p - path] = (*p == '/') ? '\\' : *p;
+        nb[p - path] = 0;
+      } else snprintf(nb, sizeof nb, "%s", path);
+      s = nb;
+    } else if (st->host.zone_sample) {
+      s = st->host.zone_sample(st->host.ctx, zone, which);
+      if (!s) s = "";
+    }
+    if (tmp) { tmp->n = 0; buf_str(tmp, s); return tmp->d ? (char *)tmp->d : ""; }
+    static char sample_reserve[1024];
+    snprintf(sample_reserve, sizeof sample_reserve, "%s", s);
+    return sample_reserve;
   }
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
                              e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT))
@@ -1999,6 +2153,426 @@ static int async_done(KspState *st, int ok) {
   st->npend++;
   return id;
 }
+/* ---------------- shared MIDI object and user-zone helpers ---------------- */
+static KspShared *ksp_shared(KspState *st) {
+  if (!st->shared) {
+    st->shared = (KspShared *)calloc(1, sizeof *st->shared);
+    if (st->shared) { st->shared_owned = 1; st->shared->midi.cur = -1; }
+  }
+  return st->shared;
+}
+static FILE *ksp_fopen_path(const char *path, const wchar_t *mode) {
+  wchar_t w[2048]; int n;
+  if (!path || !path[0]) return NULL;
+  n = MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 2048);
+  if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, path, -1, w, 2048);
+  if (n <= 0) return NULL;
+  return _wfopen(w, mode);
+}
+static unsigned char *ksp_read_all(const char *path, size_t *outn) {
+  FILE *f; __int64 sz; unsigned char *b;
+  if (outn) *outn = 0;
+  f = ksp_fopen_path(path, L"rb");
+  if (!f) return NULL;
+  if (_fseeki64(f, 0, SEEK_END) || (sz = _ftelli64(f)) < 0 || sz > (64 << 20) || _fseeki64(f, 0, SEEK_SET)) {
+    fclose(f); return NULL;
+  }
+  b = (unsigned char *)malloc((size_t)sz + 1);
+  if (!b) { fclose(f); return NULL; }
+  if (sz > 0 && fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); fclose(f); return NULL; }
+  fclose(f); b[sz] = 0;
+  if (outn) *outn = (size_t)sz;
+  return b;
+}
+static void ksp_path_basename(const char *path, char *out, int cap) {
+  const char *b = path ? path : "", *p;
+  if (cap <= 0) return;
+  for (p = b; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
+  snprintf(out, (size_t)cap, "%s", b);
+}
+
+static KspMidiEv *midi_new_slot(KspMidiObj *m) {
+  KspMidiEv *e;
+  if (!grow((void **)&m->ev, &m->capev, m->nev + 1, sizeof *m->ev)) return NULL;
+  e = &m->ev[m->nev++];
+  memset(e, 0, sizeof *e);
+  return e;
+}
+static int midi_add_event(KspMidiObj *m, int track, int pos, int cmd, int ch, int b1, int b2,
+                          int len, const int *par) {
+  KspMidiEv *e;
+  if (!m) return 0;
+  if (track < 0) track = 0;
+  if (pos < 0) pos = 0;
+  cmd &= 0xF0;
+  if (cmd < 0x80) cmd = KSP_MIDI_NOTE_ON;
+  e = midi_new_slot(m);
+  if (!e) return 0;
+  if (++m->next_id <= 0) m->next_id = 1;
+  e->active = 1; e->id = m->next_id; e->track = track; e->pos = pos;
+  e->cmd = cmd; e->ch = ch & 15; e->b1 = b1 & 127; e->b2 = b2 & 127;
+  e->len = len > 0 ? len : 0;
+  if (par) memcpy(e->par, par, sizeof e->par);
+  if (track + 1 > m->n_tracks) m->n_tracks = track + 1;
+  return e->id;
+}
+static int midi_find_id(const KspMidiObj *m, int id) {
+  int i;
+  for (i = 0; i < m->nev; i++) if (m->ev[i].active && m->ev[i].id == id) return i;
+  return -1;
+}
+static void midi_recount_tracks(KspMidiObj *m) {
+  int i, nt = 0;
+  for (i = 0; i < m->nev; i++) if (m->ev[i].active && m->ev[i].track + 1 > nt) nt = m->ev[i].track + 1;
+  m->n_tracks = nt;
+}
+static int midi_track_match(const KspMidiEv *e, int track) {
+  return track < 0 || e->track == track;
+}
+static int midi_ev_less(const KspMidiEv *a, const KspMidiEv *b) {
+  if (a->pos != b->pos) return a->pos < b->pos;
+  return a->id < b->id;
+}
+static int midi_nav(KspMidiObj *m, int track, int mode, int pos) {
+  int i, best = -1, cur = (m->cur >= 0 && m->cur < m->nev && m->ev[m->cur].active) ? m->cur : -1;
+  int cp = cur >= 0 ? m->ev[cur].pos : 0, cid = cur >= 0 ? m->ev[cur].id : 0;
+  for (i = 0; i < m->nev; i++) {
+    KspMidiEv *e = &m->ev[i];
+    int ok = 0;
+    if (!e->active || !midi_track_match(e, track)) continue;
+    switch (mode) {
+      case 0: ok = 1; break;                                      /* first */
+      case 1: ok = 1; break;                                      /* last */
+      case 2: ok = cur < 0 || e->pos > cp || (e->pos == cp && e->id > cid); break;
+      case 3: ok = cur >= 0 && (e->pos < cp || (e->pos == cp && e->id < cid)); break;
+      case 4: ok = e->pos > pos; break;
+      case 5: ok = e->pos < pos; break;
+    }
+    if (!ok) continue;
+    if (best < 0) { best = i; continue; }
+    if ((mode == 1 || mode == 3 || mode == 5) ? midi_ev_less(&m->ev[best], e) : midi_ev_less(e, &m->ev[best]))
+      best = i;
+  }
+  m->cur = best;
+  return best >= 0 ? m->ev[best].id : -1;
+}
+static int midi_get_par_val(const KspMidiEv *e, int par, int *out) {
+  if (!e) return 0;
+  if (par >= 0 && par <= 3) { *out = e->par[par]; return 1; }
+  switch (par) {
+    case KSP_EVP_MIDI_CHANNEL: *out = e->ch; return 1;
+    case KSP_MFP_COMMAND: *out = e->cmd; return 1;
+    case KSP_MFP_BYTE1: *out = e->b1; return 1;
+    case KSP_MFP_BYTE2: *out = e->b2; return 1;
+    case KSP_MFP_POS: *out = e->pos; return 1;
+    case KSP_MFP_NOTE_LENGTH: *out = e->len; return 1;
+    case KSP_MFP_ID: *out = e->id; return 1;
+    case KSP_MFP_TRACK: *out = e->track; return 1;
+  }
+  return 0;
+}
+static void midi_set_par_val(KspMidiEv *e, int par, int v) {
+  if (!e) return;
+  if (par >= 0 && par <= 3) { e->par[par] = v; return; }
+  switch (par) {
+    case KSP_EVP_MIDI_CHANNEL: e->ch = v & 15; break;
+    case KSP_MFP_COMMAND: e->cmd = v & 0xF0; if (e->cmd < 0x80) e->cmd = KSP_MIDI_NOTE_ON; break;
+    case KSP_MFP_BYTE1: e->b1 = v & 127; break;
+    case KSP_MFP_BYTE2: e->b2 = v & 127; break;
+    case KSP_MFP_POS: e->pos = v > 0 ? v : 0; break;
+    case KSP_MFP_NOTE_LENGTH: e->len = v > 0 ? v : 0; break;
+    case KSP_MFP_TRACK: e->track = v > 0 ? v : 0; break;
+    default: break;
+  }
+}
+static KspMidiArea *midi_area(KspMidiObj *m, int idx, int create) {
+  int i;
+  if (!m || idx < 0 || idx >= 512) return NULL;
+  if (idx >= m->caparea) {
+    int nc = m->caparea ? m->caparea : 4;
+    KspMidiArea *na;
+    while (nc <= idx) nc *= 2;
+    na = (KspMidiArea *)realloc(m->area, sizeof *na * (size_t)nc);
+    if (!na) return NULL;
+    for (i = m->caparea; i < nc; i++) memset(&na[i], 0, sizeof na[i]);
+    m->area = na; m->caparea = nc;
+  }
+  if (idx >= m->narea) m->narea = idx + 1;
+  if (create && !m->area[idx].set) {
+    memset(&m->area[idx], 0, sizeof m->area[idx]);
+    m->area[idx].set = 1; m->area[idx].start = m->area[idx].end = -1;
+    m->area[idx].start_track = m->area[idx].end_track = -1;
+  }
+  return &m->area[idx];
+}
+static void midi_export_bounds(KspMidiObj *m, const KspMidiArea *a, int *sp, int *ep, int *st, int *et) {
+  int i, has = 0, minp = 0, maxp = 0, mint = 0, maxt = 0;
+  for (i = 0; i < m->nev; i++) if (m->ev[i].active) {
+    int endp = m->ev[i].pos + (m->ev[i].cmd == KSP_MIDI_NOTE_ON ? m->ev[i].len : 0);
+    if (!has) { has = 1; minp = m->ev[i].pos; maxp = endp; mint = maxt = m->ev[i].track; }
+    else {
+      if (m->ev[i].pos < minp) minp = m->ev[i].pos;
+      if (endp > maxp) maxp = endp;
+      if (m->ev[i].track < mint) mint = m->ev[i].track;
+      if (m->ev[i].track > maxt) maxt = m->ev[i].track;
+    }
+  }
+  *sp = (a && a->set && a->start >= 0) ? a->start : minp;
+  *ep = (a && a->set && a->end >= 0) ? a->end : maxp;
+  *st = (a && a->set && a->start_track >= 0) ? a->start_track : mint;
+  *et = (a && a->set && a->end_track >= 0) ? a->end_track : maxt;
+  if (*sp > *ep) { int t = *sp; *sp = *ep; *ep = t; }
+  if (*st > *et) { int t = *st; *st = *et; *et = t; }
+  if (!has && (!a || !a->set || a->start < 0)) { *sp = *ep = 0; }
+  if (!has && (!a || !a->set || a->start_track < 0)) { *st = *et = 0; }
+  if (*st < 0) *st = 0; if (*et < 0) *et = 0;
+}
+static int midi_be16(const unsigned char *p) { return ((int)p[0] << 8) | p[1]; }
+static unsigned midi_be32(const unsigned char *p) {
+  return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+}
+static int midi_vlq_read(const unsigned char *d, size_t n, size_t *at, int *out) {
+  int v = 0, i;
+  for (i = 0; i < 4; i++) {
+    unsigned b;
+    if (*at >= n) return 0;
+    b = d[(*at)++]; v = (v << 7) | (int)(b & 0x7F);
+    if (!(b & 0x80)) { *out = v; return 1; }
+  }
+  return 0;
+}
+static void midi_put1(Buf *b, unsigned v) { unsigned char c = (unsigned char)(v & 0xFF); buf_add(b, &c, 1); }
+static void midi_put16(Buf *b, unsigned v) { midi_put1(b, v >> 8); midi_put1(b, v); }
+static void midi_put32(Buf *b, unsigned v) { midi_put1(b, v >> 24); midi_put1(b, v >> 16); midi_put1(b, v >> 8); midi_put1(b, v); }
+static void midi_put_vlq(Buf *b, int v) {
+  unsigned char out[5]; int n = 0;
+  if (v < 0) v = 0;
+  out[n++] = (unsigned char)(v & 0x7F);
+  while ((v >>= 7) > 0) out[n++] = (unsigned char)((v & 0x7F) | 0x80);
+  while (n > 0) midi_put1(b, out[--n]);
+}
+static int midi_parse_file_to(const unsigned char *d, size_t n, int track_off, int pos_off,
+                              KspMidiEv **out, int *nout) {
+  size_t hlen, pos;
+  unsigned fmt, ntrks;
+  KspMidiEv *ev = NULL; int nev = 0, capev = 0;
+  if (!d || n < 14 || memcmp(d, "MThd", 4)) return 0;
+  hlen = midi_be32(d + 4); fmt = (unsigned)midi_be16(d + 8); ntrks = (unsigned)midi_be16(d + 10);
+  (void)fmt;
+  if (hlen < 6 || 8 + hlen > n) return 0;
+  pos = 8 + hlen;
+  {
+    unsigned t;
+    for (t = 0; t < ntrks && pos + 8 <= n; t++) {
+      size_t tlen, end; int abs = 0, running = 0;
+      int pend_pos[16][128], pend_vel[16][128];
+      int c, k;
+      while (pos + 8 <= n && memcmp(d + pos, "MTrk", 4)) pos++;
+      if (pos + 8 > n) break;
+      tlen = midi_be32(d + pos + 4); pos += 8; end = pos + tlen;
+      if (end > n) { free(ev); return 0; }
+      for (c = 0; c < 16; c++) for (k = 0; k < 128; k++) { pend_pos[c][k] = -1; pend_vel[c][k] = 0; }
+      while (pos < end) {
+        int delta, status, hi, ch, d1 = 0, d2 = 0; unsigned b;
+        if (!midi_vlq_read(d, end, &pos, &delta)) { free(ev); return 0; }
+        abs += delta;
+        if (pos >= end) break;
+        b = d[pos++];
+        if (b == 0xFF) {
+          unsigned type; int len = 0;
+          if (pos >= end) break;
+          type = d[pos++];
+          if (!midi_vlq_read(d, end, &pos, &len) || len < 0 || (size_t)len > end - pos) { free(ev); return 0; }
+          if (type == 0x2F) break;
+          pos += (size_t)len; continue;
+        }
+        if (b == 0xF0 || b == 0xF7) {
+          int len = 0;
+          if (!midi_vlq_read(d, end, &pos, &len) || len < 0 || (size_t)len > end - pos) { free(ev); return 0; }
+          pos += (size_t)len; continue;
+        }
+        if (b >= 0xF0) break;
+        if (b >= 0x80) { status = (int)b; running = status; }
+        else {
+          if (!running) { free(ev); return 0; }
+          status = running; pos--;
+        }
+        hi = status & 0xF0; ch = status & 0x0F;
+        if (pos >= end) break;
+        d1 = d[pos++];
+        if (hi != 0xC0 && hi != 0xD0) {
+          if (pos >= end) break;
+          d2 = d[pos++] & 127;
+        }
+        {
+          int epos = abs + pos_off, etrack = (int)t + track_off;
+          if (epos < 0) epos = 0; if (etrack < 0) etrack = 0;
+          if (hi == 0x90 && d2 > 0) {
+            pend_pos[ch][d1 & 127] = epos; pend_vel[ch][d1 & 127] = d2;
+          } else if (hi == 0x80 || (hi == 0x90 && d2 == 0)) {
+            int note = d1 & 127;
+            if (pend_pos[ch][note] >= 0) {
+              if (grow((void **)&ev, &capev, nev + 1, sizeof *ev)) {
+                KspMidiEv *e = &ev[nev++];
+                memset(e, 0, sizeof *e);
+                e->track = etrack; e->pos = pend_pos[ch][note]; e->cmd = 0x90; e->ch = ch;
+                e->b1 = note; e->b2 = pend_vel[ch][note]; e->len = epos - e->pos;
+                pend_pos[ch][note] = -1;
+              }
+            }
+          } else if (hi != 0xF0) {
+            if (grow((void **)&ev, &capev, nev + 1, sizeof *ev)) {
+              KspMidiEv *e = &ev[nev++];
+              memset(e, 0, sizeof *e);
+              e->track = etrack; e->pos = epos; e->cmd = hi; e->ch = ch; e->b1 = d1 & 127; e->b2 = d2;
+            }
+          }
+        }
+      }
+      for (c = 0; c < 16; c++) for (k = 0; k < 128; k++) if (pend_pos[c][k] >= 0) {
+        if (grow((void **)&ev, &capev, nev + 1, sizeof *ev)) {
+          KspMidiEv *e = &ev[nev++];
+          memset(e, 0, sizeof *e);
+          e->track = (int)t + track_off; if (e->track < 0) e->track = 0;
+          e->pos = pend_pos[c][k]; e->cmd = 0x90; e->ch = c; e->b1 = k; e->b2 = pend_vel[c][k]; e->len = 0;
+        }
+      }
+      if (end > pos) pos = end;
+    }
+  }
+  *out = ev; *nout = nev;
+  return 1;
+}
+typedef struct { int track, pos, pri, seq, cmd, b1, b2, len; } MidiOutEv;
+static int midi_out_cmp(const void *pa, const void *pb) {
+  const MidiOutEv *a = (const MidiOutEv *)pa, *b = (const MidiOutEv *)pb;
+  if (a->track != b->track) return a->track - b->track;
+  if (a->pos != b->pos) return a->pos - b->pos;
+  if (a->pri != b->pri) return a->pri - b->pri;
+  return a->seq - b->seq;
+}
+static int midi_save_file(KspState *st, const char *path) {
+  KspShared *sh = ksp_shared(st);
+  KspMidiObj *m = sh ? &sh->midi : NULL;
+  KspMidiArea *area;
+  MidiOutEv *oe = NULL; int noe = 0, cape = 0, i, max_track = 0;
+  int sp, ep, stt, ett, seq = 0;
+  Buf out = {0};
+  FILE *f = NULL;
+  int ok = 0;
+  if (!m || !path || !path[0]) return 0;
+  area = (m->narea > 0 && m->area[0].set) ? &m->area[0] : NULL;
+  midi_export_bounds(m, area, &sp, &ep, &stt, &ett);
+  for (i = 0; i < m->nev; i++) {
+    KspMidiEv *e = &m->ev[i];
+    int endp;
+    if (!e->active) continue;
+    endp = e->pos + (e->cmd == KSP_MIDI_NOTE_ON ? e->len : 0);
+    if (e->track < stt || e->track > ett) continue;
+    if (e->pos < sp || e->pos > ep) continue;
+    if (!grow((void **)&oe, &cape, noe + 1, sizeof *oe)) { free(oe); return 0; }
+    {
+      MidiOutEv *o = &oe[noe++];
+      memset(o, 0, sizeof *o);
+      o->track = e->track; o->pos = e->pos; o->pri = (e->cmd == KSP_MIDI_NOTE_ON) ? 2 : 1;
+      o->seq = seq++;
+      if (e->cmd == KSP_MIDI_NOTE_ON && e->len > 0) {
+        o->cmd = 0x90 | e->ch; o->b1 = e->b1; o->b2 = e->b2;
+        endp = e->pos + e->len;
+        if (grow((void **)&oe, &cape, noe + 1, sizeof *oe)) {
+          MidiOutEv *o2 = &oe[noe++];
+          memset(o2, 0, sizeof *o2);
+          o2->track = e->track; o2->pos = endp; o2->pri = 0; o2->seq = seq++;
+          o2->cmd = 0x80 | e->ch; o2->b1 = e->b1; o2->b2 = 0;
+        }
+      } else if (e->cmd == KSP_MIDI_NOTE_OFF) {
+        o->cmd = 0x80 | e->ch; o->b1 = e->b1; o->b2 = e->b2;
+      } else if (e->cmd == KSP_MIDI_PROGRAM_CHANGE) {
+        o->cmd = 0xC0 | e->ch; o->b1 = e->b1;
+      } else if (e->cmd == KSP_MIDI_MONO_AT) {
+        o->cmd = 0xD0 | e->ch; o->b1 = e->b1;
+      } else {
+        o->cmd = (e->cmd & 0xF0) | e->ch; o->b1 = e->b1; o->b2 = e->b2;
+      }
+    }
+    if (e->track > max_track) max_track = e->track;
+  }
+  if (max_track < ett) max_track = ett;
+  if (max_track < 0) max_track = 0;
+  if (max_track > 255) max_track = 255;
+  qsort(oe, (size_t)noe, sizeof *oe, midi_out_cmp);
+  buf_add(&out, "MThd", 4); midi_put32(&out, 6); midi_put16(&out, 1); midi_put16(&out, (unsigned)(max_track + 1));
+  midi_put16(&out, 480);
+  {
+    int tr;
+    for (tr = 0; tr <= max_track; tr++) {
+      Buf tb = {0}; int last = 0;
+      if (tr == 0) {
+        midi_put_vlq(&tb, 0); midi_put1(&tb, 0xFF); midi_put1(&tb, 0x51); midi_put1(&tb, 3);
+        midi_put1(&tb, 0x07); midi_put1(&tb, 0xA1); midi_put1(&tb, 0x20);
+      }
+      for (i = 0; i < noe; i++) if (oe[i].track == tr) {
+        int d = oe[i].pos - last; if (d < 0) d = 0;
+        midi_put_vlq(&tb, d); last = oe[i].pos;
+        midi_put1(&tb, (unsigned)oe[i].cmd);
+        midi_put1(&tb, (unsigned)oe[i].b1);
+        if ((oe[i].cmd & 0xF0) != 0xC0 && (oe[i].cmd & 0xF0) != 0xD0) midi_put1(&tb, (unsigned)oe[i].b2);
+      }
+      midi_put_vlq(&tb, 0); midi_put1(&tb, 0xFF); midi_put1(&tb, 0x2F); midi_put1(&tb, 0);
+      buf_add(&out, "MTrk", 4); midi_put32(&out, (unsigned)tb.n); buf_add(&out, tb.d, tb.n);
+      free(tb.d);
+    }
+  }
+  f = ksp_fopen_path(path, L"wb");
+  if (f) {
+    if (out.n && fwrite(out.d, 1, out.n, f) == out.n) ok = 1;
+    if (fclose(f) != 0) ok = 0;
+  }
+  free(out.d); free(oe);
+  return ok;
+}
+
+static KspUserZone *ksp_user_zone(KspState *st, int id, int *idx) {
+  KspShared *sh = ksp_shared(st);
+  int i;
+  if (!sh || id < KSP_USER_ZONE_BASE) return NULL;
+  i = id - KSP_USER_ZONE_BASE;
+  if (i < 0 || i >= sh->nuz) return NULL;
+  if (idx) *idx = i;
+  return &sh->uz[i];
+}
+static int ksp_set_user_zones(KspState *st, int count) {
+  KspShared *sh = ksp_shared(st);
+  int i;
+  if (!sh) return 0;
+  if (count < 0) count = 0;
+  if (count > 1024) count = 1024;
+  if (count > sh->nuz) {
+    if (!grow((void **)&sh->uz, &sh->capuz, count, sizeof *sh->uz)) return 0;
+    for (i = sh->nuz; i < count; i++) memset(&sh->uz[i], 0, sizeof sh->uz[i]);
+    sh->nuz = count;
+  } else if (count < sh->nuz) {
+    for (i = count; i < sh->nuz; i++) { free(sh->uz[i].sample_path); memset(&sh->uz[i], 0, sizeof sh->uz[i]); }
+    sh->nuz = count;
+  }
+  return 1;
+}
+static int ksp_zone_load_user_sample(KspUserZone *z, const char *path) {
+  char err[128]; int ch = 0, rate = 0; long frames = 0;
+  float *pcm;
+  if (!z || !path || !path[0]) return 0;
+  pcm = decode_audio(path, &ch, &frames, &rate, err, sizeof err);
+  if (!pcm || ch < 1 || frames < 1) { free(pcm); return 0; }
+  free(pcm);
+  free(z->sample_path);
+  z->sample_path = dupstr(path);
+  if (!z->sample_path) return 0;
+  z->frames = (uint32_t)frames;
+  z->rate = rate;
+  z->status = KSP_ZS_LOADED;
+  return 1;
+}
+
 static double call_builtin(KspState *st, const Expr *e) {
   const Call *c = &e->u.call; int bi = c->bi, n = c->nargs;
   double a0 = n > 0 ? eval_expr(st, c->args[0]) : 0;
@@ -2191,11 +2765,301 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (!h->find_mod) return -1;
       Buf b = {0}; const char *s = expr_str(st, c->args[1], &b); int r = h->find_mod(h->ctx, to_int(a0), s); free(b.d); return r;
     }
-    case BI_GET_SAMPLE_LENGTH: return h->get_sample_length ? h->get_sample_length(h->ctx, to_int(a0)) : 0;
-    case BI_ZONE_SLICE_START: return h->zone_slice_start ? h->zone_slice_start(h->ctx, to_int(a0), to_int(a1)) : 0;
+    case BI_GET_SAMPLE_LENGTH: {
+      KspUserZone *uz = ksp_user_zone(st, to_int(a0), NULL);
+      if (uz) return (uz->frames && uz->rate) ? (double)uz->frames * 1000000.0 / (double)uz->rate : 0.0;
+      return h->get_sample_length ? (double)h->get_sample_length(h->ctx, to_int(a0)) : 0;
+    }
+    case BI_ZONE_SLICE_START:
+      if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
+      return h->zone_slice_start ? h->zone_slice_start(h->ctx, to_int(a0), to_int(a1)) : 0;
     case BI_GET_CC: return h->get_cc ? h->get_cc(h->ctx, to_int(a0)) : (to_int(a0) >= 0 && to_int(a0) < 128 ? st->cc[to_int(a0)] : 0);
     case BI_SET_CONTROLLER: if (h->set_controller) h->set_controller(h->ctx, to_int(a0), to_int(a1)); return 0;
-    case BI_SET_KEY_PRESSED: if (h->set_key_pressed) h->set_key_pressed(h->ctx, to_int(a0), to_int(a1)); return 0;
+    case BI_SET_KEY_PRESSED: {
+      int k = to_int(a0), d = to_int(a1) ? 1 : 0;
+      if (k >= 0 && k < 128) st->keydown[k] = (uint8_t)d;
+      if (h->set_key_pressed) h->set_key_pressed(h->ctx, k, d);
+      return 0;
+    }
+    case BI_GET_KEY_TRIGGERSTATE: { int k = to_int(a0); return (k >= 0 && k < 128) ? (double)st->keydown[k] : 0; }
+    case BI_SET_KEY_NAME: {
+      int k = to_int(a0);
+      if (k >= 0 && k < 128) {
+        Buf b = {0}; const char *s = n > 1 ? expr_str(st, c->args[1], &b) : "";
+        free(st->key_name[k]); st->key_name[k] = dupstr(s); free(b.d);
+      }
+      return 0;
+    }
+    case BI_SET_KEYRANGE: {
+      int lo = to_int(a0), hi = to_int(a1), i, j;
+      Buf b = {0}; char *nm;
+      const char *s = n > 2 ? expr_str(st, c->args[2], &b) : "";
+      if (lo < 0) lo = 0; if (lo > 127) lo = 127;
+      if (hi < 0) hi = 0; if (hi > 127) hi = 127;
+      if (lo > hi) { int t = lo; lo = hi; hi = t; }
+      nm = dupstr(s); free(b.d);
+      if (!nm) return 0;
+      for (i = 0; i < st->nkranges; ) {
+        if (!(st->kranges[i].hi < lo || st->kranges[i].lo > hi)) {
+          free(st->kranges[i].name);
+          for (j = i + 1; j < st->nkranges; j++) st->kranges[j - 1] = st->kranges[j];
+          st->nkranges--;
+        } else i++;
+      }
+      if (grow((void **)&st->kranges, &st->capkranges, st->nkranges + 1, sizeof *st->kranges)) {
+        st->kranges[st->nkranges].lo = lo; st->kranges[st->nkranges].hi = hi;
+        st->kranges[st->nkranges].name = nm; st->nkranges++;
+      } else free(nm);
+      return 0;
+    }
+    case BI_REMOVE_KEYRANGE: {
+      int note = to_int(a0), i;
+      for (i = 0; i < st->nkranges; i++) if (note >= st->kranges[i].lo && note <= st->kranges[i].hi) {
+        free(st->kranges[i].name);
+        for (; i + 1 < st->nkranges; i++) st->kranges[i] = st->kranges[i + 1];
+        st->nkranges--; break;
+      }
+      return 0;
+    }
+    case BI_GET_KEYRANGE_MIN_NOTE: case BI_GET_KEYRANGE_MAX_NOTE: {
+      int note = to_int(a0), i;
+      for (i = 0; i < st->nkranges; i++) if (note >= st->kranges[i].lo && note <= st->kranges[i].hi)
+        return bi == BI_GET_KEYRANGE_MIN_NOTE ? st->kranges[i].lo : st->kranges[i].hi;
+      return -1;
+    }
+    case BI_MF_INSERT_EVENT: {
+      KspMidiObj *m = &ksp_shared(st)->midi;
+      int id = 0;
+      if (m && m->buffer_size > 0) {
+        int b2 = n > 4 ? to_int(eval_expr(st, c->args[4])) : 0;
+        id = midi_add_event(m, to_int(a0), to_int(a1), to_int(a2), 0, to_int(a3), b2, 0, NULL);
+        if (id) m->buffer_size--;
+      }
+      return (double)id;
+    }
+    case BI_MF_GET_BUFFER_SIZE: return (double)ksp_shared(st)->midi.buffer_size;
+    case BI_MF_SET_BUFFER_SIZE: {
+      KspMidiObj *m = &ksp_shared(st)->midi;
+      int v = to_int(a0);
+      if (v < 0) v = 0; if (v > 1000000) v = 1000000;
+      if (m) m->buffer_size = v;
+      return (double)async_done(st, m != NULL);
+    }
+    case BI_MF_RESET: {
+      KspMidiObj *m = &ksp_shared(st)->midi;
+      if (m) {
+        m->nev = 0; m->buffer_size = 0; m->cur = -1; m->n_tracks = 0; m->next_id = 0;
+        m->last_filename[0] = 0;
+      }
+      return (double)async_done(st, m != NULL);
+    }
+    case BI_MF_GET_EVENT_PAR: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int id = to_int(a0), par = to_int(a1), out = 0;
+      int idx = -1;
+      if (!m) return 0;
+      if (id == KSP_MFP_CURRENT_EVENT || id == -1) {
+        idx = (m->cur >= 0 && m->cur < m->nev && m->ev[m->cur].active) ? m->cur : -1;
+        if (idx < 0) for (int k = 0; k < m->nev; k++) if (m->ev[k].active) { idx = k; break; }
+      } else idx = midi_find_id(m, id);
+      if (idx >= 0 && midi_get_par_val(&m->ev[idx], par, &out)) return (double)out;
+      return 0;
+    }
+    case BI_MF_SET_EVENT_PAR: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int id = to_int(a0), par = to_int(a1), val = to_int(a2), i;
+      if (!m) return 0;
+      if (id == -1) { for (i = 0; i < m->nev; i++) if (m->ev[i].active) midi_set_par_val(&m->ev[i], par, val); }
+      else if (id == KSP_MFP_CURRENT_EVENT) {
+        if (m->cur >= 0 && m->cur < m->nev && m->ev[m->cur].active) midi_set_par_val(&m->ev[m->cur], par, val);
+      } else { int idx = midi_find_id(m, id); if (idx >= 0) midi_set_par_val(&m->ev[idx], par, val); }
+      return 0;
+    }
+    case BI_MF_GET_FIRST: return (double)midi_nav(&ksp_shared(st)->midi, to_int(a0), 0, 0);
+    case BI_MF_GET_LAST: return (double)midi_nav(&ksp_shared(st)->midi, to_int(a0), 1, 0);
+    case BI_MF_GET_NEXT: return (double)midi_nav(&ksp_shared(st)->midi, to_int(a0), 2, 0);
+    case BI_MF_GET_PREV: return (double)midi_nav(&ksp_shared(st)->midi, to_int(a0), 3, 0);
+    case BI_MF_GET_NEXT_AT: return (double)midi_nav(&ksp_shared(st)->midi, to_int(a0), 4, to_int(a1));
+    case BI_MF_GET_PREV_AT: return (double)midi_nav(&ksp_shared(st)->midi, to_int(a0), 5, to_int(a1));
+    case BI_MF_GET_ID: {
+      KspMidiObj *m = &ksp_shared(st)->midi;
+      return (m && m->cur >= 0 && m->cur < m->nev && m->ev[m->cur].active) ? (double)m->ev[m->cur].id : -1.0;
+    }
+    case BI_MF_GET_NUM_TRACKS: return (double)ksp_shared(st)->midi.n_tracks;
+    case BI_MF_GET_LAST_FILENAME: return 0;   /* string context handled in expr_str */
+    case BI_MF_GET_MARK: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int id = to_int(a0), mark = to_int(a1), i;
+      if (!m) return 0;
+      if (id == -1) {
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active && (m->ev[i].marks & mark)) return 1;
+        return 0;
+      }
+      i = id == KSP_MFP_CURRENT_EVENT ? m->cur : midi_find_id(m, id);
+      return (i >= 0 && i < m->nev && m->ev[i].active && (m->ev[i].marks & mark)) ? 1.0 : 0.0;
+    }
+    case BI_MF_SET_MARK: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int id = to_int(a0), mark = to_int(a1), on = to_int(a2) != 0, i;
+      if (!m) return 0;
+      if (id == -1) {
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active) { if (on) m->ev[i].marks |= mark; else m->ev[i].marks &= ~mark; }
+      } else {
+        i = id == KSP_MFP_CURRENT_EVENT ? m->cur : midi_find_id(m, id);
+        if (i >= 0 && i < m->nev && m->ev[i].active) { if (on) m->ev[i].marks |= mark; else m->ev[i].marks &= ~mark; }
+      }
+      return 0;
+    }
+    case BI_MF_REMOVE_EVENT: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int i;
+      if (!m) return 0;
+      i = midi_find_id(m, to_int(a0));
+      if (i >= 0) {
+        m->ev[i].active = 0; m->buffer_size++;
+        if (m->cur == i) m->cur = -1;
+        midi_recount_tracks(m);
+      }
+      return 0;
+    }
+    case BI_MF_SET_EXPORT_AREA: {
+      KspMidiObj *m = &ksp_shared(st)->midi; KspMidiArea *ar;
+      Buf b = {0}; const char *nm = n > 0 ? expr_str(st, c->args[0], &b) : "";
+      int sp = to_int(a1), ep = to_int(a2), stt = to_int(a3), ett = n > 4 ? to_int(eval_expr(st, c->args[4])) : -1;
+      int bad = 0, i;
+      ar = midi_area(m, 0, 1);
+      if (ar) {
+        snprintf(ar->name, sizeof ar->name, "%s", nm && nm[0] ? nm : "export");
+        if (sp >= 0 && ep >= 0 && sp > ep) { int t = sp; sp = ep; ep = t; }
+        if (stt >= 0 && ett >= 0 && stt > ett) { int t = stt; stt = ett; ett = t; }
+        ar->start = sp; ar->end = ep; ar->start_track = stt; ar->end_track = ett;
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active) {
+          int c0 = m->ev[i].cmd & 0xF0;
+          if (c0 < 0x80 || c0 > 0xE0) { bad = m->ev[i].id; break; }
+        }
+      }
+      free(b.d);
+      return (double)bad;
+    }
+    case BI_MF_SET_NUM_EXPORT_AREAS: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int na = to_int(a0);
+      if (na < 1) na = 1; if (na > 512) na = 512;
+      if (midi_area(m, na - 1, 1)) m->narea = na;
+      return 0;
+    }
+    case BI_MF_COPY_EXPORT_AREA: {
+      KspMidiObj *m = &ksp_shared(st)->midi; int idx = to_int(a0); KspMidiArea *src, *dst;
+      if (!m || idx < 0 || idx >= m->narea) return 0;
+      src = midi_area(m, 0, 0); dst = midi_area(m, idx, 1);
+      if (src && dst && src->set) { int was = dst->set; *dst = *src; dst->set = was ? 1 : 1; }
+      return 0;
+    }
+    case BI_MF_INSERT_FILE: {
+      Buf b = {0}; const char *path = n > 0 ? expr_str(st, c->args[0], &b) : "";
+      int toff = to_int(a1), poff = to_int(a2), mode = to_int(a3), ok = 0;
+      size_t len = 0; unsigned char *bytes = ksp_read_all(path, &len);
+      KspMidiEv *tmp = NULL; int ntmp = 0, i;
+      if (bytes && midi_parse_file_to(bytes, len, toff, poff, &tmp, &ntmp)) {
+        KspMidiObj *m = &ksp_shared(st)->midi;
+        if (mode == 0) { m->nev = 0; m->cur = -1; m->n_tracks = 0; }
+        else if (mode == 1 && ntmp > 0) {
+          int minp = tmp[0].pos, maxp = tmp[0].pos, mint = tmp[0].track, maxt = tmp[0].track;
+          for (i = 1; i < ntmp; i++) {
+            if (tmp[i].pos < minp) minp = tmp[i].pos;
+            if (tmp[i].pos > maxp) maxp = tmp[i].pos;
+            if (tmp[i].track < mint) mint = tmp[i].track;
+            if (tmp[i].track > maxt) maxt = tmp[i].track;
+          }
+          for (i = 0; i < m->nev; i++) if (m->ev[i].active && m->ev[i].track >= mint && m->ev[i].track <= maxt &&
+              m->ev[i].pos >= minp && m->ev[i].pos <= maxp) m->ev[i].active = 0;
+        }
+        for (i = 0; i < ntmp; i++) midi_add_event(m, tmp[i].track, tmp[i].pos, tmp[i].cmd, tmp[i].ch,
+                                                  tmp[i].b1, tmp[i].b2, tmp[i].len, tmp[i].par);
+        midi_recount_tracks(m);
+        if (m->n_tracks == 0) m->n_tracks = (ntmp ? 1 : 0);
+        ksp_path_basename(path, m->last_filename, sizeof m->last_filename);
+        ok = 1;
+      }
+      free(tmp); free(bytes); free(b.d);
+      return (double)async_done(st, ok);
+    }
+    case BI_SAVE_MIDI_FILE: {
+      Buf b = {0}; const char *path = n > 0 ? expr_str(st, c->args[0], &b) : "";
+      int ok = midi_save_file(st, path);
+      free(b.d);
+      return (double)async_done(st, ok);
+    }
+    case BI_FIND_ZONE: {
+      Buf b = {0}; const char *nm = n > 0 ? expr_str(st, c->args[0], &b) : "";
+      int r = h->find_zone ? h->find_zone(h->ctx, nm) : -1;
+      free(b.d); return (double)r;
+    }
+    case BI_GET_NUM_ZONES: {
+      int nn = h->num_zones ? h->num_zones(h->ctx) : 0;
+      return (double)(nn + ksp_shared(st)->nuz);
+    }
+    case BI_SET_NUM_USER_ZONES: return ksp_set_user_zones(st, to_int(a0)) ? 0.0 : 0.0;
+    case BI_GET_ZONE_ID: {
+      int idx = to_int(a0), nn = h->num_zones ? h->num_zones(h->ctx) : 0, nu = ksp_shared(st)->nuz;
+      if (idx < 0) return -1;
+      if (idx < nn) return (double)idx;
+      if (idx < nn + nu) return (double)(KSP_USER_ZONE_BASE + idx - nn);
+      return -1;
+    }
+    case BI_GET_ZONE_PAR: {
+      int z = to_int(a0), par = to_int(a1); KspUserZone *uz = ksp_user_zone(st, z, NULL);
+      if (uz) return (par >= 0 && par < KSP_ZP_COUNT) ? (double)uz->par[par] : 0.0;
+      return h->zone_get_par ? (double)h->zone_get_par(h->ctx, z, par) : 0;
+    }
+    case BI_SET_ZONE_PAR: {
+      int z = to_int(a0), par = to_int(a1), v = to_int(a2); KspUserZone *uz = ksp_user_zone(st, z, NULL);
+      if (uz) {
+        if (par >= 0 && par < KSP_ZP_COUNT) {
+          if (par == KSP_ZP_LOW_KEY || par == KSP_ZP_HIGH_KEY || par == KSP_ZP_ROOT_KEY)
+            { if (v < 0) v = 0; if (v > 127) v = 127; }
+          uz->par[par] = v;
+        }
+        return (double)async_done(st, 1);
+      }
+      if (h->zone_set_par) h->zone_set_par(h->ctx, z, par, v);
+      return (double)async_done(st, h->zone_set_par != NULL);
+    }
+    case BI_GET_ZONE_STATUS: {
+      KspUserZone *uz = ksp_user_zone(st, to_int(a0), NULL);
+      if (uz) return (double)(uz->sample_path && uz->status == KSP_ZS_LOADED ? KSP_ZS_LOADED : KSP_ZS_EMPTY);
+      { int z = to_int(a0), nn = h->num_zones ? h->num_zones(h->ctx) : 0; return (z >= 0 && z < nn) ? KSP_ZS_LOADED : KSP_ZS_EMPTY; }
+    }
+    case BI_GET_SAMPLE: return 0;   /* string context handled in expr_str */
+    case BI_SET_SAMPLE: {
+      KspUserZone *uz = ksp_user_zone(st, to_int(a0), NULL);
+      Buf b = {0}; const char *path = n > 1 ? expr_str(st, c->args[1], &b) : "";
+      int ok = uz ? ksp_zone_load_user_sample(uz, path) : 0;
+      free(b.d);
+      return (double)async_done(st, ok);
+    }
+    case BI_GET_LOOP_PAR: {
+      int z = to_int(a0), li = to_int(a1), par = to_int(a2); KspUserZone *uz = ksp_user_zone(st, z, NULL);
+      if (uz) return (li >= 0 && li < 8 && par >= 0 && par < KSP_LP_NPARAMS) ? (double)uz->loop[li][par] : 0.0;
+      return h->zone_get_loop ? (double)h->zone_get_loop(h->ctx, z, li, par) : 0;
+    }
+    case BI_SET_LOOP_PAR: {
+      int z = to_int(a0), li = to_int(a1), par = to_int(a2), v = to_int(a3); KspUserZone *uz = ksp_user_zone(st, z, NULL);
+      if (uz) {
+        if (li >= 0 && li < 8 && par >= 0 && par < KSP_LP_NPARAMS) uz->loop[li][par] = v;
+        return (double)async_done(st, 1);
+      }
+      if (h->zone_set_loop) h->zone_set_loop(h->ctx, z, li, par, v);
+      return (double)async_done(st, h->zone_set_loop != NULL);
+    }
+    case BI_ZONE_SLICE_LENGTH: case BI_ZONE_SLICE_IDX_LOOP_START:
+    case BI_ZONE_SLICE_IDX_LOOP_END: case BI_ZONE_SLICE_LOOP_COUNT:
+    case BI_DONT_USE_MACHINE_MODE:
+      return 0;
+    case BI_GET_SEL_ZONES_IDX: {
+      if (n > 0 && c->args[0]->kind == EX_VAR) {
+        Var *v = &st->p->vars[c->args[0]->u.var.sym];
+        if (v->type == V_IARR && v->size > 0) {
+          for (int k = 0; k < v->size; k++) st->iv[v->base + k] = 0;
+          st->iv[v->base] = -1;
+        }
+      }
+      return 0;
+    }
     case BI_GET_CONTROL_PAR: case BI_GET_CONTROL_PAR_ARR: {
       int sym = (int)a0 - 1; if (sym < 0 || sym >= st->p->nvars) return 0;
       int par = (int)a1;
@@ -2519,8 +3383,7 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_SHOW_LIBRARY_TAB:
     case BI_MESSAGE: case BI_SET_UI_HEIGHT_PX: case BI_SET_UI_WIDTH_PX: case BI_SET_UI_HEIGHT:
     case BI_SET_SKIN_OFFSET: case BI_SET_KEY_PRESSED_SUPPORT: case BI_MAKE_PERFVIEW:
-    case BI_MF_INSERT_EVENT: case BI_MF_RESET: case BI_MF_SET_BUFFER_SIZE:
-    case BI_MF_SET_EXPORT_AREA: case BI_SET_CONTROLLER_SEQ: case BI_SET_TEXT_ARRAY: case BI_GET_FONT_ID:
+    case BI_SET_CONTROLLER_SEQ: case BI_SET_TEXT_ARRAY: case BI_GET_FONT_ID:
     case BI_CURVE_GUI: case BI_NUM_SLICES_ZONE: case BI_SET_CONDITION: case BI_ADD_TEXT_LINE:
     case BI_ATTACH_LEVEL_METER: case BI_LOAD_PERFORMANCE_VIEW:
     case BI_SET_SNAPSHOT_TYPE: case BI_RESET_RLS_TRIG: case BI_GET_CONTROL_PAR_STR_ARR:
@@ -2901,11 +3764,25 @@ static void ui_state_clear(KspState *st) {
   st->ui_dirty = 0;
 }
 
-KspState *ksp_state_new(KspProg *p, const KspHost *host) {
+static void ksp_shared_free(KspShared *sh) {
+  int i;
+  if (!sh) return;
+  free(sh->midi.ev); free(sh->midi.area);
+  for (i = 0; i < sh->nuz; i++) free(sh->uz[i].sample_path);
+  free(sh->uz);
+  free(sh);
+}
+
+KspState *ksp_state_new_shared(KspProg *p, const KspHost *host, KspState *share_with) {
   KspState *st = calloc(1, sizeof *st);
   if (!st) return NULL;
   st->p = p;
   if (host) st->host = *host;
+  if (share_with) {
+    if (!share_with->shared) ksp_shared(share_with);
+    st->shared = share_with->shared;
+    st->shared_owned = 0;
+  }
   if (p->nvars) {
     st->ui = calloc((size_t)p->nvars, sizeof *st->ui); if (!st->ui) goto oom;
     st->wf_zone = malloc((size_t)p->nvars * sizeof *st->wf_zone); if (!st->wf_zone) goto oom;
@@ -2933,12 +3810,27 @@ KspState *ksp_state_new(KspProg *p, const KspHost *host) {
 oom:
   ksp_state_free(st); return NULL;
 }
+KspState *ksp_state_new(KspProg *p, const KspHost *host) {
+  return ksp_state_new_shared(p, host, NULL);
+}
 void ksp_state_free(KspState *st) {
+  int i;
   if (!st) return;
   ui_state_clear(st); free(st->ui);
   free(st->wf_zone); free(st->wf_flags);
-  if (st->sv) { for (int i = 0; i < st->p->nstr; i++) free(st->sv[i]); free(st->sv); }
+  if (st->sv) { for (i = 0; i < st->p->nstr; i++) free(st->sv[i]); free(st->sv); }
+  for (i = 0; i < 128; i++) free(st->key_name[i]);
+  for (i = 0; i < st->nkranges; i++) free(st->kranges[i].name);
+  free(st->kranges);
+  if (st->shared_owned) ksp_shared_free(st->shared);
   free(st->iv); free(st->rv); free(st);
+}
+void ksp_state_share_shared(KspState *dst, KspState *src) {
+  if (!dst || !src || dst == src) return;
+  if (!src->shared) ksp_shared(src);
+  if (dst->shared_owned) ksp_shared_free(dst->shared);
+  dst->shared = src->shared;
+  dst->shared_owned = 0;
 }
 
 void ksp_state_clear_state(KspState *st) {
@@ -3254,7 +4146,7 @@ void ksp_font_free(KspFont *kf) {
     free(kf->group_names);
   }
   free(kf->group_ccvol); free(kf->group_nccvol); free(kf->cc_curves);
-  free(kf->regions); free(kf->region_group); free(kf->region_zone); free(kf->zone_frames);
+  free(kf->regions); free(kf->region_group); free(kf->region_zone); free(kf->zone_frames); free(kf->zone_rate);
   free(kf->patch_dir); free(kf->library_dir); free(kf->rc_dir); free(kf->rc_file);
   free(kf);
 }
