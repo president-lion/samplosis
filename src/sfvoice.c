@@ -190,8 +190,11 @@ static void x_targets(SmpSfVoice *v, const SmpSfChan *c) {
     v->x2cents = cents; v->x2reso = val[SMP_XM_RESO2];
     x_filter(x->fil2_type, x->cutoff2 * pow(2.0, cents / 1200.0), val[SMP_XM_RESO2], v->rate, v->xt[n++]);
   }
+  for (i = 0; i < x->nfil && i < 6 && n < SMP_XDSP_BQ; i++)
+    x_filter(x->fil[i].kind, x->fil[i].fc, x->fil[i].q, v->rate, v->xt[n++]);
   for (b = 0; b < 3; b++)
-    if (x->eq_on[b]) x_peak(val[SMP_XM_EQFREQ + b], val[SMP_XM_EQBW + b], val[SMP_XM_EQGAIN + b], v->rate, v->xt[n++]);
+    if (x->eq_on[b] && n < SMP_XDSP_BQ)
+      x_peak(val[SMP_XM_EQFREQ + b], val[SMP_XM_EQBW + b], val[SMP_XM_EQGAIN + b], v->rate, v->xt[n++]);
   v->xn = n;
 }
 

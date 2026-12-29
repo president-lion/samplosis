@@ -207,6 +207,196 @@ int sf_nkx_read_header_w(const wchar_t *path, unsigned char *buf, size_t n, size
   if (ok && got) *got = want;
   return ok;
 }
+/* ---- resource container monolith (.nkr): same table directory as modern monoliths, with type 4 files ---- */
+static uint32_t nkr_u32(const unsigned char *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint64_t nkr_u64(const unsigned char *p) {
+  return (uint64_t)nkr_u32(p) | (uint64_t)nkr_u32(p + 4) << 32;
+}
+static int nkr_read(FILE *fp, uint64_t flen, uint64_t off, void *buf, size_t n) {
+  if (off > flen || flen - off < n) return 0;
+  if (_fseeki64(fp, (long long)off, SEEK_SET)) return 0;
+  return n == 0 || fread(buf, 1, n, fp) == n;
+}
+static int nkr_ci(const char *a, const char *b) {
+  for (;;) {
+    unsigned char ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+    if (ca == '\\') ca = '/';
+    if (cb == '\\') cb = '/';
+    if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+    if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+    if (!ca || ca != cb) return ca == cb;
+  }
+}
+static int nkr_match(const char *full, const char *folder, const char *name) {
+  char target[640], parent[640];
+  const char *base, *f = folder, *q;
+  size_t fn, nn;
+  while (*f == '/') f++;
+  fn = strlen(f);
+  while (fn && f[fn - 1] == '/') fn--;
+  nn = strlen(name);
+  if (fn + 1 + nn >= sizeof target) return 0;
+  memcpy(target, f, fn);
+  target[fn] = '/';
+  memcpy(target + fn + 1, name, nn + 1);
+  if (nkr_ci(full, target)) return 1;
+  /* only the basename matters when the directory matches, with the stored '+' marker and extension optional */
+  base = full;
+  for (q = full; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
+  if (base > full) {
+    size_t pn = (size_t)(base - full - 1);
+    if (pn >= sizeof parent) return 0;
+    memcpy(parent, full, pn); parent[pn] = 0;
+    if (!nkr_ci(parent, f)) return 0;
+  } else if (fn) return 0;
+  if (*base == '+') base++;
+  if (nkr_ci(base, name)) return 1;
+  {
+    const char *dot = strrchr(base, '.');
+    const char *ndot = strrchr(name, '.');
+    if (dot && !ndot) {
+      size_t bn = (size_t)(dot - base);
+      return strlen(name) == bn && !_strnicmp(base, name, bn);
+    }
+    if (ndot) {
+      size_t bn = (size_t)(ndot - name);
+      return strlen(base) == bn && !_strnicmp(base, name, bn);
+    }
+  }
+  return 0;
+}
+
+typedef struct {
+  FILE *fp;
+  uint64_t flen;
+  const wchar_t *path;
+  const char *folder, *name;
+  unsigned char *data;
+  int len, found;
+  uint32_t seen[256];
+  int nseen;
+  char err[160];
+} NkrSearch;
+
+static int nkr_extract(NkrSearch *q, uint32_t off, uint32_t typ) {
+  unsigned char h[0x20];
+  uint64_t size, dataoff;
+  uint32_t xform;
+  unsigned char *buf;
+  if (typ == 2) {
+    if (!nkr_read(q->fp, q->flen, off, h, 0x20) || nkr_u32(h) != 0x16ccf80au) return 0;
+    xform = nkr_u32(h + 0xa);
+    size = (nkr_u32(h + 4) & 0xffff) >= 0x111 ? nkr_u64(h + 0x13) : (uint64_t)nkr_u32(h + 0x13);
+    dataoff = (uint64_t)off + 0x1f;
+  } else {
+    if (!nkr_read(q->fp, q->flen, off, h, 0x16) || nkr_u32(h) != 0x2ae905fau) return 0;
+    xform = nkr_u32(h + 0xa);
+    size = (nkr_u32(h + 4) & 0xffff) >= 0x111 ? nkr_u64(h + 0xe) : (uint64_t)nkr_u32(h + 0xe);
+    dataoff = (uint64_t)off + 0x16;
+  }
+  if (size > (512u << 20) || dataoff > q->flen || q->flen - dataoff < size) return 0;
+  buf = malloc(size ? (size_t)size : 1);
+  if (!buf) return 0;
+  if (!nkr_read(q->fp, q->flen, dataoff, buf, (size_t)size)) { free(buf); return 0; }
+  if (xform != 0xff) {
+    wchar_t d[SFNKX_WP];
+    wcsncpy(d, q->path ? q->path : L"", SFNKX_WP - 1); d[SFNKX_WP - 1] = 0;
+    {
+      wchar_t *sl = wcsrchr(d, L'\\'); if (!sl) sl = wcsrchr(d, L'/');
+      if (sl) *sl = 0;
+    }
+    if (!nkx_decrypt_buf(d, buf, (size_t)size, q->err, sizeof q->err)) { free(buf); return 0; }
+  }
+  q->data = buf; q->len = (int)size; q->found = 1;
+  return 1;
+}
+
+static int nkr_walk(NkrSearch *q, uint64_t off, const char *prefix, int depth) {
+  unsigned char h[0x16];
+  uint32_t ver, cnt, i;
+  uint64_t cur;
+  if (depth > 10 || q->nseen >= (int)(sizeof q->seen / sizeof q->seen[0])) return 0;
+  if (!nkr_read(q->fp, q->flen, off, h, 0x16) || nkr_u32(h) != 0x5e70ac54u) return 0;
+  for (i = 0; i < (uint32_t)q->nseen; i++) if (q->seen[i] == (uint32_t)off) return 0;
+  q->seen[q->nseen++] = (uint32_t)off;
+  ver = nkr_u32(h + 4) & 0xffff;
+  cnt = nkr_u32(h + 0xe);
+  if (cnt > 65536) return 0;
+  cur = off + 0x16;
+  for (i = 0; i < cnt; i++) {
+    char name[512], full[900];
+    uint32_t stored, typ, resolved;
+    size_t pn;
+    if (ver == 0x100) {
+      unsigned char e[0x87];
+      size_t j;
+      if (cur > q->flen || q->flen - cur < sizeof e || !nkr_read(q->fp, q->flen, cur, e, sizeof e)) return 0;
+      for (j = 0; j < 0x81 && e[j]; j++) name[j] = (char)e[j];
+      name[j] = 0;
+      stored = nkr_u32(e + 0x81); typ = (uint32_t)e[0x85] | (uint32_t)e[0x86] << 8;
+      cur += sizeof e;
+    } else {
+      unsigned char eb[4096];
+      uint32_t esz;
+      if (!nkr_read(q->fp, q->flen, cur, eb, 2)) return 0;
+      esz = (uint32_t)eb[0] | (uint32_t)eb[1] << 8;
+      if (esz < 10 || (esz & 1) || esz > sizeof eb) return 0;
+      if (!nkr_read(q->fp, q->flen, cur, eb, esz)) return 0;
+      stored = nkr_u32(eb + 2); typ = (uint32_t)eb[6] | (uint32_t)eb[7] << 8;
+      {
+        uint32_t chars = (esz - 8) / 2, j;
+        for (j = 0; j < chars && j + 1 < sizeof name; j++) {
+          unsigned c = (unsigned)eb[8 + j * 2] | (unsigned)eb[9 + j * 2] << 8;
+          if (!c) break;
+          name[j] = c < 128 ? (char)c : '?';
+        }
+        name[j] = 0;
+      }
+      cur += esz;
+    }
+    resolved = typ == 2 ? stored ^ 0x1f4e0c8du : stored;
+    pn = prefix ? strlen(prefix) : 0;
+    if (pn + 1 + strlen(name) >= sizeof full) continue;
+    if (pn) { memcpy(full, prefix, pn); full[pn] = '/'; }
+    strcpy(full + pn + (pn ? 1 : 0), name);
+    if (typ == 1) {
+      if (nkr_walk(q, resolved, full, depth + 1)) return 1;
+    } else if ((typ == 2 || typ == 4) && nkr_match(full, q->folder, q->name)) {
+      if (nkr_extract(q, resolved, typ)) return 1;
+    }
+  }
+  return 0;
+}
+
+unsigned char *sf_nkr_read_file(const char *nkr_path, const char *folder, const char *name,
+                                int *outlen, char *err, int ecap) {
+  wchar_t wpath[SFNKX_WP];
+  FILE *fp;
+  __int64 fsz;
+  NkrSearch q;
+  if (outlen) *outlen = 0;
+  if (err && ecap) err[0] = 0;
+  if (!nkr_path || !folder || !name || !widen_path(nkr_path, wpath, SFNKX_WP)) {
+    if (err && ecap) snprintf(err, (size_t)ecap, "bad resource container path");
+    return NULL;
+  }
+  fp = _wfopen(wpath, L"rb");
+  if (!fp) { if (err && ecap) snprintf(err, (size_t)ecap, "its resource container can't be read"); return NULL; }
+  fsz = _ftelli64(fp); _fseeki64(fp, 0, SEEK_END); fsz = _ftelli64(fp); _fseeki64(fp, 0, SEEK_SET);
+  if (fsz <= 0) { fclose(fp); if (err && ecap) snprintf(err, (size_t)ecap, "its resource container is empty"); return NULL; }
+  memset(&q, 0, sizeof q);
+  q.fp = fp; q.flen = (uint64_t)fsz; q.path = wpath; q.folder = folder; q.name = name;
+  nkr_walk(&q, 0, NULL, 0);
+  fclose(fp);
+  if (!q.found) {
+    if (err && ecap) snprintf(err, (size_t)ecap, "%s", q.err[0] ? q.err : "its file wasn't found in the resource container");
+    return NULL;
+  }
+  if (outlen) *outlen = q.len;
+  return q.data;
+}
 unsigned char *sf_nkx_read_entry_utf8(const char *path, size_t *len, char *err, int ecap) {
   wchar_t w[SFNKX_WP], arch[SFNKX_WP], d[SFNKX_WP];
   uint32_t x, y; unsigned char *b; FILE *fp; char e2[160];

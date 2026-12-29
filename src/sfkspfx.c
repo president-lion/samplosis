@@ -24,6 +24,12 @@
 #define KFX_DELAY_MAX 2.0
 #define KFX_PRE_MAX 0.25
 #define KFX_PI 3.14159265358979323846
+#define KFX_IR_BLK 512
+#define KFX_IR_N (2 * KFX_IR_BLK)
+#define KFX_IR_DIRECT_MAX 256
+#define KFX_IR_MAX_SEC 10.0
+
+typedef struct { float re, im; } KfxC;
 
 static const int kfx_comb_tun[KFX_NCOMB] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
 static const int kfx_ap_tun[KFX_NAP] = {556, 441, 341, 225};
@@ -80,6 +86,13 @@ typedef struct {
   float *pre[2]; int prelen, prei;
   float rev_lp[2], rev_hp[2];
   float rev_fb, rev_damp;
+  /* convolution IR (IRC with a loaded sample): direct for short IRs, partitioned FFT for long ones */
+  int ir_len, ir_direct;
+  int ir_blk, ir_n, ir_parts, ir_blocks;
+  int ir_in_pos, ir_out_pos, ir_rpos;
+  float *ir_taps[2], *ir_ring[2];
+  KfxC *ir_spec[2], *ir_hist[2], *ir_work, *ir_acc;
+  float *ir_in[2], *ir_out[2], *ir_over[2];
 } KFxSlot;
 
 struct KspFx {
@@ -135,8 +148,37 @@ static void slot_defaults(KFxSlot *s) {
   s->p[P_LIM_IN] = 500000.0; s->p[P_LIM_REL] = 300000.0;
 }
 
+static void slot_ir_free(KFxSlot *s) {
+  int ch;
+  for (ch = 0; ch < 2; ch++) {
+    free(s->ir_taps[ch]); s->ir_taps[ch] = NULL;
+    free(s->ir_ring[ch]); s->ir_ring[ch] = NULL;
+    free(s->ir_spec[ch]); s->ir_spec[ch] = NULL;
+    free(s->ir_hist[ch]); s->ir_hist[ch] = NULL;
+    free(s->ir_in[ch]); s->ir_in[ch] = NULL;
+    free(s->ir_out[ch]); s->ir_out[ch] = NULL;
+    free(s->ir_over[ch]); s->ir_over[ch] = NULL;
+  }
+  free(s->ir_work); s->ir_work = NULL;
+  free(s->ir_acc); s->ir_acc = NULL;
+  s->ir_len = 0; s->ir_direct = 0; s->ir_blk = 0; s->ir_n = 0; s->ir_parts = 0;
+  s->ir_blocks = 0; s->ir_in_pos = 0; s->ir_out_pos = 0; s->ir_rpos = 0;
+}
+static void slot_ir_clear(KFxSlot *s) {
+  int ch;
+  for (ch = 0; ch < 2; ch++) {
+    if (s->ir_ring[ch] && s->ir_len > 0) memset(s->ir_ring[ch], 0, sizeof(float) * (size_t)s->ir_len);
+    if (s->ir_hist[ch] && s->ir_parts > 0) memset(s->ir_hist[ch], 0, sizeof(KfxC) * (size_t)s->ir_parts * (size_t)s->ir_n);
+    if (s->ir_in[ch] && s->ir_blk > 0) memset(s->ir_in[ch], 0, sizeof(float) * (size_t)s->ir_blk);
+    if (s->ir_out[ch] && s->ir_blk > 0) memset(s->ir_out[ch], 0, sizeof(float) * (size_t)s->ir_blk);
+    if (s->ir_over[ch] && s->ir_blk > 0) memset(s->ir_over[ch], 0, sizeof(float) * (size_t)s->ir_blk);
+  }
+  s->ir_blocks = 0; s->ir_in_pos = 0; s->ir_rpos = 0;
+  s->ir_out_pos = s->ir_blk > 0 ? s->ir_blk : 0;   /* no FFT output ready yet (B samples latency) */
+}
 static void slot_free_bufs(KFxSlot *s) {
   int ch, k;
+  slot_ir_free(s);
   for (ch = 0; ch < 2; ch++) {
     free(s->dl[ch]); s->dl[ch] = NULL;
     free(s->pre[ch]); s->pre[ch] = NULL;
@@ -194,6 +236,7 @@ static void slot_clear_state(KFxSlot *s) {
   { int j; for (j = 0; j < 2; j++) { int k; s->ph_fb[j] = 0; for (k = 0; k < 4; k++) s->ph_z[j][k] = 0; } }
   s->rev_lp[0] = s->rev_lp[1] = s->rev_hp[0] = s->rev_hp[1] = 0;
   s->lfo_phase = 0; s->running = 0; s->dw = 0; s->prei = 0;
+  slot_ir_clear(s);
   for (ch = 0; ch < 2; ch++) {
     if (s->dl[ch]) memset(s->dl[ch], 0, sizeof(float) * (size_t)s->dlen);
     if (s->pre[ch]) memset(s->pre[ch], 0, sizeof(float) * (size_t)s->prelen);
@@ -349,6 +392,169 @@ void kspfx_set_param(KspFx *fx, int slot, int par, double value) {
     case KSP_EP_IRC_AUTO_GAIN: s->p[P_IRC_AUTOGAIN] = value; break;
     case KSP_EP_IRC_REVERSE: s->p[P_IRC_REVERSE] = value; break;
     default: break;
+  }
+}
+
+/* ---- convolution impulse responses (IRC slots loaded with load_ir_sample) ---- */
+
+static void ir_fft(KfxC *a, int n, int inv) {
+  int i, j, len;
+  for (i = 1, j = 0; i < n; i++) {
+    int bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { KfxC t = a[i]; a[i] = a[j]; a[j] = t; }
+  }
+  for (len = 2; len <= n; len <<= 1) {
+    double ang = 2.0 * KFX_PI / (double)len * (inv ? 1.0 : -1.0);
+    double wr = cos(ang), wi = sin(ang);
+    for (i = 0; i < n; i += len) {
+      double cr = 1.0, ci = 0.0;
+      for (j = 0; j < len / 2; j++) {
+        KfxC u = a[i + j], v = a[i + j + len / 2];
+        float vr = (float)(v.re * cr - v.im * ci), vi = (float)(v.re * ci + v.im * cr);
+        double nr;
+        a[i + j].re = u.re + vr; a[i + j].im = u.im + vi;
+        a[i + j + len / 2].re = u.re - vr; a[i + j + len / 2].im = u.im - vi;
+        nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+  if (inv) for (i = 0; i < n; i++) { a[i].re /= (float)n; a[i].im /= (float)n; }
+}
+int kspfx_set_ir(KspFx *fx, int slot, const float *data, int chans, long frames, int src_rate) {
+  KFxSlot *s;
+  long outn, i;
+  float *buf[2];
+  int ch, p, blk, n, parts;
+  if (!fx || slot < 0 || slot >= 8 || !data || chans < 1 || frames < 1 || src_rate < 1) return 0;
+  s = &fx->s[slot];
+  outn = (long)floor((double)frames * fx->rate / (double)src_rate + 0.5);
+  if (outn < 1) outn = 1;
+  if ((double)outn > KFX_IR_MAX_SEC * fx->rate) outn = (long)(KFX_IR_MAX_SEC * fx->rate);
+  buf[0] = buf[1] = NULL;
+  for (ch = 0; ch < 2; ch++) {
+    long base = (ch == 1 && chans >= 2) ? frames : 0;
+    buf[ch] = (float *)malloc((size_t)outn * sizeof(float));
+    if (!buf[ch]) { free(buf[0]); free(buf[1]); return 0; }
+    for (i = 0; i < outn; i++) {
+      double t = (double)i * (double)src_rate / fx->rate;
+      long i0 = (long)floor(t);
+      double f = t - (double)i0;
+      float a, b;
+      if (i0 >= frames - 1) { i0 = frames - 1; f = 0.0; }
+      a = data[base + i0];
+      b = data[base + (i0 + 1 < frames ? i0 + 1 : i0)];
+      buf[ch][i] = (float)(a + (b - a) * f);
+    }
+  }
+  slot_ir_free(s);
+  s->ir_len = (int)outn;
+  if (outn <= KFX_IR_DIRECT_MAX) {
+    s->ir_direct = 1;
+    for (ch = 0; ch < 2; ch++) {
+      s->ir_taps[ch] = buf[ch]; buf[ch] = NULL;
+      s->ir_ring[ch] = (float *)calloc((size_t)outn, sizeof(float));
+      if (!s->ir_ring[ch]) { free(buf[0]); free(buf[1]); slot_ir_free(s); return 0; }
+    }
+    s->ir_rpos = 0;
+    return 1;
+  }
+  blk = KFX_IR_BLK; n = KFX_IR_N; parts = (int)((outn + blk - 1) / blk);
+  s->ir_direct = 0; s->ir_blk = blk; s->ir_n = n; s->ir_parts = parts;
+  s->ir_work = (KfxC *)calloc((size_t)n, sizeof(KfxC));
+  s->ir_acc = (KfxC *)calloc((size_t)n, sizeof(KfxC));
+  if (!s->ir_work || !s->ir_acc) { free(buf[0]); free(buf[1]); slot_ir_free(s); return 0; }
+  for (ch = 0; ch < 2; ch++) {
+    s->ir_spec[ch] = (KfxC *)calloc((size_t)parts * (size_t)n, sizeof(KfxC));
+    s->ir_hist[ch] = (KfxC *)calloc((size_t)parts * (size_t)n, sizeof(KfxC));
+    s->ir_in[ch] = (float *)calloc((size_t)blk, sizeof(float));
+    s->ir_out[ch] = (float *)calloc((size_t)blk, sizeof(float));
+    s->ir_over[ch] = (float *)calloc((size_t)blk, sizeof(float));
+    if (!s->ir_spec[ch] || !s->ir_hist[ch] || !s->ir_in[ch] || !s->ir_out[ch] || !s->ir_over[ch]) {
+      free(buf[0]); free(buf[1]); slot_ir_free(s); return 0;
+    }
+  }
+  for (ch = 0; ch < 2; ch++) for (p = 0; p < parts; p++) {
+    int k;
+    memset(s->ir_work, 0, sizeof(KfxC) * (size_t)n);
+    for (k = 0; k < blk; k++) {
+      long idx = (long)p * blk + k;
+      if (idx < outn) s->ir_work[k].re = buf[ch][idx];
+    }
+    ir_fft(s->ir_work, n, 0);
+    memcpy(&s->ir_spec[ch][(size_t)p * (size_t)n], s->ir_work, sizeof(KfxC) * (size_t)n);
+  }
+  free(buf[0]); free(buf[1]);
+  slot_ir_clear(s);
+  return 1;
+}
+static void ir_block_conv(KFxSlot *s) {
+  int ch, p, i, cur = s->ir_blocks, B = s->ir_blk, N = s->ir_n, P = s->ir_parts;
+  int lim = cur + 1 < P ? cur + 1 : P;
+  for (ch = 0; ch < 2; ch++) {
+    KfxC *h, *x;
+    memset(s->ir_work, 0, sizeof(KfxC) * (size_t)N);
+    for (i = 0; i < B; i++) s->ir_work[i].re = s->ir_in[ch][i];
+    ir_fft(s->ir_work, N, 0);
+    memcpy(&s->ir_hist[ch][(size_t)(cur % P) * (size_t)N], s->ir_work, sizeof(KfxC) * (size_t)N);
+    memset(s->ir_acc, 0, sizeof(KfxC) * (size_t)N);
+    for (p = 0; p < lim; p++) {
+      x = &s->ir_hist[ch][(size_t)((cur - p + P) % P) * (size_t)N];
+      h = &s->ir_spec[ch][(size_t)p * (size_t)N];
+      for (i = 0; i < N; i++) {
+        s->ir_acc[i].re += x[i].re * h[i].re - x[i].im * h[i].im;
+        s->ir_acc[i].im += x[i].re * h[i].im + x[i].im * h[i].re;
+      }
+    }
+    ir_fft(s->ir_acc, N, 1);
+    for (i = 0; i < B; i++) {
+      s->ir_out[ch][i] = s->ir_acc[i].re + s->ir_over[ch][i];
+      s->ir_over[ch][i] = s->ir_acc[B + i].re;
+    }
+  }
+  s->ir_blocks = cur + 1;
+}
+static void ir_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
+  int preframes, i;
+  if (!s->pre[0]) { if (!slot_alloc_reverb(s, rate)) return; }
+  preframes = (int)(kclamp(s->p[P_IRC_PREDELAY] / 1000000.0, 0, 1) * KFX_PRE_MAX * rate + 0.5);
+  if (preframes >= s->prelen) preframes = s->prelen - 1;
+  if (preframes < 0) preframes = 0;
+  for (i = 0; i < n; i++) {
+    float inl = l[i], inr = r[i], dl = inl, dr = inr, wl = 0, wr = 0;
+    if (preframes > 0) {
+      int ri;
+      s->pre[0][s->prei] = inl; s->pre[1][s->prei] = inr;
+      ri = s->prei - preframes; if (ri < 0) ri += s->prelen;
+      dl = s->pre[0][ri]; dr = s->pre[1][ri];
+      if (++s->prei >= s->prelen) s->prei = 0;
+    }
+    if (s->ir_direct) {
+      int pos = s->ir_rpos, len = s->ir_len, k;
+      s->ir_ring[0][pos] = dl; s->ir_ring[1][pos] = dr;
+      for (k = 0; k < len; k++) {
+        int idx = pos - k; if (idx < 0) idx += len;
+        wl += s->ir_ring[0][idx] * s->ir_taps[0][k];
+        wr += s->ir_ring[1][idx] * s->ir_taps[1][k];
+      }
+      if (++s->ir_rpos >= len) s->ir_rpos = 0;
+    } else {
+      int B = s->ir_blk;
+      if (s->ir_out_pos < B) {
+        wl = s->ir_out[0][s->ir_out_pos]; wr = s->ir_out[1][s->ir_out_pos];
+        s->ir_out_pos++;
+      }
+      s->ir_in[0][s->ir_in_pos] = dl; s->ir_in[1][s->ir_in_pos] = dr;
+      if (++s->ir_in_pos >= B) {
+        s->ir_in_pos = 0;
+        ir_block_conv(s);
+        s->ir_out_pos = 0;
+      }
+    }
+    l[i] = (float)(inl * dry + wl * wet);
+    r[i] = (float)(inr * dry + wr * wet);
   }
 }
 
@@ -571,6 +777,7 @@ static void reverb_run(KFxSlot *s, float *l, float *r, int n, double rate, int i
   double room, damp, predelay_s, lp_hz, hp_hz, dry, wet;
   float lpk, hpk;
   int i, preframes;
+  if (is_irc && s->ir_len > 0) { ir_run(s, l, r, n, rate); return; }
   if (!s->comb[0][0].b) { if (!slot_alloc_reverb(s, rate)) return; }
   if (is_irc) {
     double ler = kclamp(s->p[P_IRC_LEN_ER] / 1000000.0, 0, 1);

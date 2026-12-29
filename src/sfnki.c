@@ -4475,6 +4475,86 @@ static void nki_free(Nki *x) {
   }
 }
 
+/* UTF-8 path with forward slashes and a trailing slash */
+static char *nki_slash_dir_w(const wchar_t *w) {
+  char *s = nki_narrow(w), *p;
+  if (!s) return NULL;
+  for (p = s; *p; p++) if (*p == '\\') *p = '/';
+  {
+    size_t n = strlen(s);
+    if (n && s[n - 1] != '/') {
+      char *t = realloc(s, n + 2);
+      if (!t) { free(s); return NULL; }
+      s = t; s[n] = '/'; s[n + 1] = 0;
+    }
+  }
+  return s;
+}
+/* library root: the folder above an "Instruments" component of the NKI's path, else the NKI's folder */
+static void nki_library_root_w(const wchar_t *dir, wchar_t *out, int cap) {
+  wchar_t d[NKI_WP], *p;
+  size_t n;
+  wcsncpy(d, dir, NKI_WP - 1); d[NKI_WP - 1] = 0;
+  n = wcslen(d); while (n > 1 && (d[n - 1] == L'\\' || d[n - 1] == L'/')) d[--n] = 0;
+  wcsncpy(out, d, (size_t)cap - 1); out[cap - 1] = 0;
+  p = d;
+  while (*p) {
+    wchar_t *st = p;
+    while (*p && *p != L'\\' && *p != L'/') p++;
+    if ((p - st) == 11 && !_wcsnicmp(st, L"Instruments", 11)) {
+      if (st == d) { wcsncpy(out, d, (size_t)cap - 1); out[cap - 1] = 0; }
+      else {
+        size_t rn = (size_t)(st - d);
+        if (rn >= (size_t)cap) rn = (size_t)cap - 1;
+        wcsncpy(out, d, rn); out[rn] = 0;
+      }
+      return;
+    }
+    if (*p) p++;
+  }
+}
+static int nki_find_nkr_in(const wchar_t *dir, wchar_t *out, int cap) {
+  wchar_t pat[NKI_WP], d[NKI_WP]; WIN32_FIND_DATAW fd; HANDLE h; int ok = 0;
+  size_t n;
+  if (!dir || !dir[0]) return 0;
+  wcsncpy(d, dir, NKI_WP - 1); d[NKI_WP - 1] = 0;
+  n = wcslen(d); while (n > 1 && (d[n - 1] == L'\\' || d[n - 1] == L'/')) d[--n] = 0;
+  if (swprintf(pat, NKI_WP, L"%ls\\*.nkr", d) < 0) return 0;
+  h = FindFirstFileW(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    if (swprintf(out, (size_t)cap, L"%ls\\%ls", dir, fd.cFileName) > 0) { ok = 1; break; }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return ok;
+}
+static int nki_find_nkr(const wchar_t *dir, const wchar_t *root, wchar_t *out, int cap) {
+  wchar_t d[NKI_WP], p[NKI_WP], cand[NKI_WP], rt[NKI_WP];
+  size_t n;
+  if (nki_find_nkr_in(dir, out, cap)) return 1;
+  wcsncpy(rt, root ? root : L"", NKI_WP - 1); rt[NKI_WP - 1] = 0;
+  n = wcslen(rt); while (n > 1 && (rt[n - 1] == L'\\' || rt[n - 1] == L'/')) rt[--n] = 0;
+  if (rt[0] && nki_find_nkr_in(rt, out, cap)) return 1;
+  if (rt[0]) {
+    if (swprintf(cand, NKI_WP, L"%ls\\Samples", rt) > 0 && nki_find_nkr_in(cand, out, cap)) return 1;
+    if (swprintf(cand, NKI_WP, L"%ls\\Resources", rt) > 0 && nki_find_nkr_in(cand, out, cap)) return 1;
+  }
+  wcsncpy(p, dir, NKI_WP - 1); p[NKI_WP - 1] = 0;
+  n = wcslen(p); while (n > 1 && (p[n - 1] == L'\\' || p[n - 1] == L'/')) p[--n] = 0;
+  {
+    wchar_t *sl = wcsrchr(p, L'\\');
+    if (!sl) sl = wcsrchr(p, L'/');
+    if (sl && sl != p) {
+      *sl = 0;
+      if (nki_find_nkr_in(p, out, cap)) return 1;
+      if (swprintf(cand, NKI_WP, L"%ls\\Samples", p) > 0 && nki_find_nkr_in(cand, out, cap)) return 1;
+    }
+  }
+  (void)d;
+  return 0;
+}
+
 /* make the KspFont metadata for a script-driven NKI once the SFZ builder has made the font: the template
    regions live in the first emitted preset (all presets share them), and each snapshot's records are its state. */
 static int nki_make_ksp_font(SmpFont *f, Nki *x) {
@@ -4561,6 +4641,25 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
   }
   kf->cc_curves = x->curves; kf->ncc_curves = x->ncurves;
   x->curves = NULL; x->ncurves = x->capcurves = 0;
+  {
+    wchar_t root[NKI_WP], nkr[NKI_WP];
+    nki_library_root_w(x->dir, root, NKI_WP);
+    kf->patch_dir = nki_slash_dir_w(x->dir);
+    kf->library_dir = nki_slash_dir_w(root);
+    if (nki_find_nkr(x->dir, root, nkr, NKI_WP)) {
+      wchar_t nd[NKI_WP]; wchar_t *sl;
+      kf->rc_file = nki_slash_dir_w(nkr);
+      if (kf->rc_file) {
+        char *s = kf->rc_file; size_t ln = strlen(s);
+        if (ln && s[ln - 1] == '/') s[--ln] = 0;
+        sl = wcsrchr(nkr, L'\\'); if (!sl) sl = wcsrchr(nkr, L'/');
+        if (sl) { wcsncpy(nd, nkr, (size_t)(sl - nkr)); nd[sl - nkr] = 0; }
+        else nd[0] = 0;
+        kf->rc_dir = nki_slash_dir_w(nd);
+      }
+    }
+    if (!kf->patch_dir || !kf->library_dir) { ksp_font_free(kf); return 0; }
+  }
   f->ksp = kf;
   return 1;
 }

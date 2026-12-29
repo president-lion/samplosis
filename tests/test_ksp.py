@@ -1,5 +1,6 @@
 """KSP script runtime: compiling and running KSP, snapshot state, and script-driven NKI presets."""
 import ctypes
+import struct
 
 import numpy as np
 import soundfile as sf
@@ -268,7 +269,7 @@ class _Host(ctypes.Structure):
             "load_array", "find_group", "pgs_create", "pgs_get", "pgs_set", "pgs_get_str", "pgs_set_str",
             "persist_get", "change_velo", "get_event_ids", "event_status", "get_event_par_arr",
             "set_event_mark", "delete_event_mark", "get_event_mark", "get_purge_state", "group_name",
-            "pgs_exists")]
+            "pgs_exists", "get_folder", "resolve_array", "set_note_controller", "load_ir")]
 
 
 def _callback(host, name, res, args, fn, keep):
@@ -1618,6 +1619,393 @@ def test_scripted_send_delay_and_reverb_return(lib, tmp_path):
     mr = xr.mean(axis=1)
     assert float(np.sqrt(np.mean(np.square(mr[int(0.02 * OUT):int(0.15 * OUT)])))) > 0.02
     assert float(np.max(np.abs(mr[int(0.6 * OUT):int(0.8 * OUT)]))) > 0.002    # reverb tail
+
+
+def _nkr_utf16z(s):
+    return s.encode("utf-16le") + b"\0\0"
+
+
+def _nkr_table_size(names):
+    return 0x16 + sum(8 + 2 * (len(n) + 1) for n in names)
+
+
+def _nkr_header(count):
+    return struct.pack("<IHIIII", 0x5e70ac54, 0x111, 0, 0xff, count, 1)
+
+
+def _nkr_entry(name, off, typ):
+    return struct.pack("<HIH", 8 + 2 * (len(name) + 1), off, typ) + _nkr_utf16z(name)
+
+
+def write_nkr(path, nka=None, irs=None):
+    """Build a small .nkr resource container: generic Resources/data/*.nka files and raw IR samples."""
+    nka = nka or {}
+    irs = irs or {}
+    names_data = list(nka)
+    names_ir = list(irs)
+    root_size = _nkr_table_size(["Resources"])
+    res_off = root_size
+    res_size = _nkr_table_size(["data", "ir_samples"])
+    data_off = res_off + res_size
+    data_size = _nkr_table_size(names_data) if names_data else 0x16
+    ir_off = data_off + data_size
+    ir_size = _nkr_table_size(names_ir) if names_ir else 0x16
+    payload_off = ir_off + ir_size
+    data_pay, ir_pay = {}, {}
+    cur = payload_off
+    for nm, content in nka.items():
+        data_pay[nm] = cur
+        cur += 0x16 + len(content)
+    for nm, content in irs.items():
+        ir_pay[nm] = cur
+        cur += 0x1f + len(content)
+    out = bytearray()
+    out += _nkr_header(1) + _nkr_entry("Resources", res_off, 1)
+    out += _nkr_header(2) + _nkr_entry("data", data_off, 1) + _nkr_entry("ir_samples", ir_off, 1)
+    out += _nkr_header(len(names_data)) + b"".join(_nkr_entry(n, data_pay[n], 4) for n in names_data)
+    out += _nkr_header(len(names_ir)) + b"".join(_nkr_entry(n, ir_pay[n] ^ 0x1f4e0c8d, 2) for n in names_ir)
+    assert len(out) == payload_off
+    for nm, content in nka.items():
+        out += struct.pack("<IHIIQ", 0x2ae905fa, 0x111, 0, 0xff, len(content)) + content
+    for nm, content in irs.items():
+        hdr = struct.pack("<IHIIIB", 0x16ccf80a, 0x110, 0, 0xff, 1, 0) + struct.pack("<I", len(content))
+        hdr += b"\0" * (0x1f - len(hdr))
+        out += hdr + content
+    path.write_bytes(bytes(out))
+    return path
+
+
+def _lib_zone(path_rel="a.wav", n=None):
+    n = n or RATE // 2
+    return ([(group_pub("G0"), b"")],
+            [(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                          num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+            [path_rel])
+
+
+def test_ksp_get_folder_and_array_file_modes(lib, tmp_path):
+    """get_folder returns library/patch folders; save_array/load_array modes 0 and 1 use the Data folder."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare %v[3] := (5, 6, 7)
+  declare %z[2] := (11, 12)
+  declare $ok := 0
+  save_array(%v, 1)
+  %v[0] := 9
+  %v[1] := 9
+  %v[2] := 9
+  load_array(%v, 1)
+  if (%v[0] = 5 and %v[1] = 6 and %v[2] = 7)
+    $ok := 1
+  end if
+  %v[0] := 9
+  load_array_str(%v, get_folder($GET_FOLDER_LIBRARY_DIR) & "Data/v.nka")
+  if (%v[0] = 5 and $ok = 1)
+    $ok := 2
+  end if
+  save_array(%z, 0)
+  %z[0] := 0
+  load_array(%z, 0)
+  if (%z[0] = 11 and %z[1] = 12 and $ok = 2)
+    $ok := 3
+  end if
+  save_array_str(%v, get_folder($GET_FOLDER_PATCH_DIR) & "patched.nka")
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 3)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "Arrays.nki", name="Arrays", groups=groups, zones=zones, files=files, script=script)
+    x = _render(lib, nki, 0, tmp_path, "arrays", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+    assert (libdir / "Data" / "v.nka").read_text().splitlines() == ["%v", "5", "6", "7"]
+    assert (libdir / "Data" / "z.nka").read_text().splitlines() == ["%z", "11", "12"]
+    assert (inst / "patched.nka").read_text().splitlines() == ["%v", "5", "6", "7"]
+
+
+def test_ksp_load_array_resource_container_mode(lib, tmp_path):
+    """load_array(..., 2) reads .nka files from the resource container's Resources/data folder; wait_async
+    continues with the loaded array."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    write_nkr(libdir / "Lib.nkr", nka={"curve.nka": b"%curve\n42\n43\n44\n"})
+    script = """{ Compiled on test }
+on init
+  declare %curve[3]
+  declare $ok := 0
+  declare $id
+  $id := load_array(%curve, 2)
+  wait_async($id)
+  if (%curve[0] = 42 and %curve[1] = 43 and %curve[2] = 44)
+    $ok := 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 1)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "Container.nki", name="Container", groups=groups, zones=zones, files=files, script=script)
+    x = _render(lib, nki, 0, tmp_path, "container_arr", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_load_ir_sample_convolution_from_nkr(lib, tmp_path):
+    """load_ir_sample pulls an IR out of the resource container, feeds the IRC send return, and reports async
+    success/failure; the loaded short IR convolves the dry signal."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    ir = np.zeros(8, dtype=np.float32)
+    ir[2] = 0.6
+    ir[3] = 0.25
+    ir_path = tmp_path / "short.wav"
+    write_wav(ir_path, ir, RATE)
+    # store under a name with the '+'-prefixed stored form used by some libraries; the script omits the '+'
+    write_nkr(libdir / "Lib.nkr", irs={"+short.wav": ir_path.read_bytes()})
+    script = """{ Compiled on test }
+on init
+  declare $okc := 0
+  declare $missc := 0
+  load_ir_sample("short.wav", 0, $NI_SEND_BUS)
+  load_ir_sample("absent_ir.wav", 1, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, 396851, -1, 0, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_DRY_LEVEL, 0, -1, 0, $NI_SEND_BUS)
+end on
+on async_complete
+  if ($NI_ASYNC_EXIT_STATUS = 1)
+    inc($okc)
+  else
+    inc($missc)
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($okc = 1 and $missc = 1)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 80000)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "IRVerb.nki", name="IRVerb", groups=groups, zones=zones, files=files, script=script)
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "IRDry", PLAIN_PLAY_SCRIPT),
+                  0, tmp_path, "ir_dry", secs=0.15, events="midi 144 60 100 0\n")
+    wet = _render(lib, nki, 0, tmp_path, "ir_wet", secs=0.15, events="midi 144 60 100 0\n")
+    assert _rms(dry) > 0.01
+    assert _rms(wet) > _rms(dry) * 1.25
+    # the difference is the delayed, scaled copy: correlate it with the dry signal shifted by the IR delay
+    d = wet[:, 0] - dry[:, 0]
+    assert float(np.sqrt(np.mean(np.square(d)))) > 0.01
+    corr = float(np.dot(d[1000:5000], dry[1000 - 2:5000 - 2, 0])) / (
+        float(np.linalg.norm(d[1000:5000]) * np.linalg.norm(dry[1000 - 2:5000 - 2, 0])) + 1e-12)
+    assert corr > 0.9, corr
+
+
+def test_ksp_load_ir_long_fft_convolution(lib, tmp_path):
+    """A long IR uses the partitioned FFT path; its output is delayed by the block latency plus the IR's delay."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    ir = np.zeros(1024, dtype=np.float32)
+    ir[100] = 0.5
+    ir_path = tmp_path / "long.wav"
+    write_wav(ir_path, ir, OUT)
+    write_nkr(libdir / "Lib.nkr", irs={"long.wav": ir_path.read_bytes()})
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  load_ir_sample("long.wav", 0, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, 396851, -1, 0, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_DRY_LEVEL, 0, -1, 0, $NI_SEND_BUS)
+end on
+on async_complete
+  if ($NI_ASYNC_EXIT_STATUS = 1)
+    $ok := 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 1)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 80000)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "LongIR.nki", name="LongIR", groups=groups, zones=zones, files=files, script=script)
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "LongDry", PLAIN_PLAY_SCRIPT),
+                  0, tmp_path, "long_dry", secs=0.2, events="midi 144 60 100 0\n")
+    wet = _render(lib, nki, 0, tmp_path, "long_wet", secs=0.2, events="midi 144 60 100 0\n")
+    d = wet[:, 0] - dry[:, 0]
+    assert float(np.sqrt(np.mean(np.square(d)))) > 0.01
+    # block latency 512 + IR delay 100 = 612 samples
+    a = d[3000:6000]
+    b = dry[3000 - 612:6000 - 612, 0]
+    corr = float(np.dot(a, b)) / (float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-12)
+    assert corr > 0.9, corr
+
+
+def test_ksp_async_completes_after_callback_and_wait_async(lib, tmp_path):
+    """Outside on init an async array command returns its ID first, then on async_complete sees it at the next
+    tick (or inside wait_async), and wait_async resumes with the loaded data."""
+    pfile = (tmp_path / "asyncvals.nka").as_posix()
+    source = """on init
+  declare %%a[2] := (1, 2)
+  declare $id := -1
+  declare $done := 0
+  declare $matched := 0
+  declare $waited := 0
+end on
+on controller
+  if ($CC_NUM = 1)
+    $id := save_array_str(%%a, "%s")
+    %%a[0] := 9
+  end if
+  if ($CC_NUM = 2)
+    $id := load_array_str(%%a, "%s")
+    wait_async($id)
+    if ($matched = 1 and %%a[0] = 1)
+      $waited := 1
+    end if
+  end if
+end on
+on async_complete
+  if ($NI_ASYNC_ID = $id)
+    $matched := 1
+    inc($done)
+  end if
+end on
+""" % (pfile, pfile)
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        gi = lambda name: lib.smp_ksp_get_int(st, name.encode(), 0)
+        assert gi("$done") == 0
+        lib.smp_ksp_controller(st, 1, 127)
+        assert gi("$done") == 0 and gi("$matched") == 0
+        lib.smp_ksp_tick(st, 1.0)
+        assert gi("$done") == 1 and gi("$matched") == 1
+        lib.smp_ksp_controller(st, 2, 127)
+        assert gi("$waited") == 1 and gi("$done") == 2
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_waveform_keyboard_state_and_wait_async(lib):
+    """Waveform zone attachments/properties, keyboard color/type state and wait_async on invalid IDs."""
+    source = """{ Compiled on test }
+on init
+  declare ui_waveform $wf
+  declare ui_waveform $wf2
+  declare $ok := 0
+  attach_zone($wf, 7, $UI_WAVEFORM_USE_SLICES .or. $UI_WAVEFORM_USE_TABLE)
+  set_ui_wf_property($wf, $UI_WF_PROP_PLAY_CURSOR, 0, 1234)
+  set_ui_wf_property($wf, $UI_WF_PROP_FLAGS, 0, 42)
+  if (get_ui_wf_property($wf, $UI_WF_PROP_PLAY_CURSOR, 0) = 1234)
+    $ok := $ok + 1
+  end if
+  if (get_ui_wf_property($wf, $UI_WF_PROP_FLAGS, 0) = 42)
+    $ok := $ok + 1
+  end if
+  attach_zone($wf2, 9, $UI_WAVEFORM_USE_TABLE)
+  if (get_ui_wf_property($wf2, $UI_WF_PROP_FLAGS, 0) = $UI_WAVEFORM_USE_TABLE)
+    $ok := $ok + 1
+  end if
+  set_key_color(60, $KEY_COLOR_GREEN)
+  set_key_color(61, $KEY_COLOR_RED)
+  if (get_key_color(60) = $KEY_COLOR_GREEN and get_key_color(61) = $KEY_COLOR_RED)
+    $ok := $ok + 1
+  end if
+  set_key_type(60, $NI_KEY_TYPE_CONTROL)
+  if (get_key_type(60) = $NI_KEY_TYPE_CONTROL and get_key_type(61) = $NI_KEY_TYPE_DEFAULT)
+    $ok := $ok + 1
+  end if
+  wait_async(-1)
+  wait_async(123456)
+  $ok := $ok + 1
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 6
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_note_controller_cross_slot(lib, tmp_path):
+    """set_note_controller in one script slot delivers a MIDI 2.0 per-note controller to on note_controller in
+    another slot with $NC_NUM/$NC_NOTE/$NC_VALUE."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    slot0 = """on note
+  set_note_controller($VNC_PITCH_BEND, $EVENT_NOTE, 4096)
+end on
+"""
+    slot1 = """on init
+  pgs_create_key(NC_GOT, 3)
+end on
+on note_controller
+  pgs_set_key_val(NC_GOT, 0, $NC_NUM)
+  pgs_set_key_val(NC_GOT, 1, $NC_NOTE)
+  pgs_set_key_val(NC_GOT, 2, $NC_VALUE)
+end on
+on note
+  ignore_event($EVENT_ID)
+  if (pgs_get_key_val(NC_GOT, 0) = $VNC_PITCH_BEND and pgs_get_key_val(NC_GOT, 1) = $EVENT_NOTE and pgs_get_key_val(NC_GOT, 2) = 4096)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "NoteCtrl.nki", name="NoteCtrl", groups=groups, zones=zones, files=files,
+                       raw_scripts=[(slot0, []), (slot1, [])])
+    x = _render(lib, nki, 0, tmp_path, "notectrl", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_scripted_third_group_filter_slot_audible(lib, tmp_path):
+    """All eight group filter slots can run in series; the third slot is applied after the first two."""
+    script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,0,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP2,0,0,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,1000000,0,0,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,1,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP2,0,1,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,1000000,0,1,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,2,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP2,0,2,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,100000,0,2,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,80000)
+end on
+"""
+    dry = _rms(_render(lib, _simple_scripted_nki(tmp_path, "F3Dry", PLAIN_PLAY_SCRIPT),
+                       0, tmp_path, "f3_dry", secs=0.1, events="midi 144 60 100 0\n"))
+    x = _render(lib, _simple_scripted_nki(tmp_path, "F3", script),
+                0, tmp_path, "f3", secs=0.1, events="midi 144 60 100 0\n")
+    assert _rms(x) < dry * 0.5
 
 
 def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):

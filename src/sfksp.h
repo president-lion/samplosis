@@ -143,6 +143,13 @@ typedef struct KspHost {
   int (*get_purge_state)(void *ctx, int group);
   const char *(*group_name)(void *ctx, int group);
   int (*pgs_exists)(void *ctx, const char *name);
+  /* folders for get_folder(); resolve_array fills a path (return 1) or extracts container bytes (return 2); load_ir
+     loads an impulse response into an effect slot; set_note_controller sends a MIDI 2.0 per-note controller */
+  const char *(*get_folder)(void *ctx, int which);
+  int (*resolve_array)(void *ctx, int mode, int is_save, const char *name, char *path, int cap,
+                       unsigned char **bytes, int *len);
+  void (*set_note_controller)(void *ctx, int controller, int note, int value);
+  int (*load_ir)(void *ctx, const char *name, int slot, int bus);
 } KspHost;
 
 /* compiler ---------------------------------------------------------------- */
@@ -160,6 +167,7 @@ void ksp_state_pgs_changed(KspState *st);
 void ksp_state_note(KspState *st, int on, int note, int vel, int event_id);
 void ksp_state_controller(KspState *st, int cc, int value);
 void ksp_state_poly_at(KspState *st, int note, int value);
+void ksp_state_note_controller(KspState *st, int controller, int note, int value);
 void ksp_state_rpn(KspState *st, int is_nrpn, int address, int value);
 void ksp_state_listener(KspState *st, int signal, int value);
 void ksp_state_async(KspState *st, int id, int status);
@@ -218,6 +226,10 @@ typedef struct KspFont {
   int *region_zone;                     /* NKI zone of each template region */
   int nzones;
   uint32_t *zone_frames;                /* sample frames of each NKI zone */
+  char *patch_dir;                      /* folder of the patch (.nki), slash separated, trailing slash */
+  char *library_dir;                    /* library root (above Instruments), slash separated, trailing slash */
+  char *rc_dir;                         /* folder containing the resource container, or NULL */
+  char *rc_file;                        /* resource container monolith path, or NULL */
 } KspFont;
 SMP_API void ksp_font_free(KspFont *kf);
 int ksp_font_apply_preset(KspFont *kf, int preset, int slot, KspState *st);

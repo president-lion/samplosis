@@ -66,7 +66,8 @@ typedef struct SmpSfVoice {
   /* SFZ's second filter and EQ bands (cond.xdsp): xn biquads after the first filter, in order. Their targets (xt)
      are worked out at every derive (the start and each controller change); the coefficients (xc) step toward them
      sample by sample (xdc) as the first filter's do; xs is each one's state (x1, x2, y1, y2). */
-  int xn; double xt[4][5], xc[4][5], xdc[4][5], xs[4][4];
+#define SMP_XDSP_BQ 10
+  int xn; double xt[SMP_XDSP_BQ][5], xc[SMP_XDSP_BQ][5], xdc[SMP_XDSP_BQ][5], xs[SMP_XDSP_BQ][4];
   /* SFZ's flex envelopes (cond.flex, nfx of them): each one's point it is heading for (pt; npts once past the last),
      held at its sustain point (held), samples into the segment (t), the value it set out from and its value now,
      each point's length in samples (its time and the controllers on it at note-on), and its depths now */

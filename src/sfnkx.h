@@ -17,3 +17,8 @@ int sf_nkx_read_header_w(const wchar_t *path, unsigned char *buf, size_t n, size
 unsigned char *sf_nkx_read_entry_utf8(const char *path, size_t *len, char *err, int ecap);
 /* Read a protected NKI preset subtree stream; returns 0 when protected resources aren't supported. */
 int sf_ni_decrypt_subtree(const wchar_t *nki_dir, unsigned char *buf, size_t len, char *err, int ecap);
+/* Read a file from a Kontakt resource container monolith (.nkr). folder is a slash-separated path like
+   "Resources/data" or "Resources/ir_samples"; name is matched case-insensitively (IR lookups also try without
+   an extension and ignore a stored leading '+'). Returns malloc'd bytes, or NULL. */
+unsigned char *sf_nkr_read_file(const char *nkr_path, const char *folder, const char *name,
+                                int *outlen, char *err, int ecap);

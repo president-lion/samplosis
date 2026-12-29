@@ -105,7 +105,8 @@ enum {
   BI_GET_MOD_IDX, BI_GET_TARGET_IDX, BI_SET_MENU_ITEM_VALUE, BI_GET_MENU_ITEM_STR,
   BI_GET_ENGINE_PAR_DISP_EXT, BI_SET_UI_HEIGHT, BI_SET_CONDITION, BI_ADD_TEXT_LINE,
   BI_SET_KEY_TYPE, BI_ATTACH_LEVEL_METER, BI_LOAD_PERFORMANCE_VIEW, BI_SET_SNAPSHOT_TYPE,
-  BI_RESET_RLS_TRIG, BI_GET_CONTROL_PAR_STR_ARR
+  BI_RESET_RLS_TRIG, BI_GET_CONTROL_PAR_STR_ARR,
+  BI_GET_UI_WF_PROPERTY, BI_GET_KEY_COLOR, BI_GET_KEY_TYPE, BI_SET_NOTE_CONTROLLER
 };
 
 typedef struct Expr Expr;
@@ -151,7 +152,7 @@ typedef struct KspProg {
   int *def_int; double *def_real; char **def_str;
   Func *funcs; int nfuncs, capfuncs;
   int cb_init, cb_note, cb_release, cb_ctrl, cb_listener, cb_persist, cb_async, cb_timer, cb_pgs;
-  int cb_poly, cb_rpn, cb_nrpn;
+  int cb_poly, cb_rpn, cb_nrpn, cb_note_ctrl;
   int *cb_ui;                     /* per variable: code entry of on ui_control($var), or -1 */
   Ins *code; int ncode, ccode;
   int timer_ms_us, timer_beat_ticks;
@@ -181,6 +182,7 @@ typedef struct Task {
   int is_timer;
   int cc_num;
   int poly_note, rpn_kind, rpn_addr, rpn_val;
+  int nc_num, nc_note, nc_val;
   int callback_id, control_idx;
 } Task;
 
@@ -191,6 +193,9 @@ typedef struct {
   char **item_label; double *item_value; uint8_t *item_vis;
   int nitems, capitems;
 } KspUiCtl;
+
+typedef struct { int sym, prop, idx; double val; } KspWfProp;
+#define KSP_MAX_WF_PROPS 64
 
 struct KspState {
   KspProg *p;
@@ -214,12 +219,18 @@ struct KspState {
   int event_note, event_vel, event_id;
   int ev_signal, ev_cc_num, ev_async_id, ev_async_status;
   int ev_poly_num, ev_rpn_addr, ev_rpn_value, ev_nrpn_addr, ev_nrpn_value;
+  int ev_nc_num, ev_nc_note, ev_nc_val;
   int timer_ms_us, timer_beat_ticks;
   Task *cur_task;
   int next_callback_id;
   int cur_control_idx;
   int pending_control_idx;
   int async_seq;
+  int key_color[128], key_type[128];
+  int *wf_zone, *wf_flags;            /* per variable: attached zone and waveform flags */
+  KspWfProp wf[KSP_MAX_WF_PROPS]; int nwf;
+  int sync_async;                      /* on init: load/save results are available synchronously */
+  int pend_id[32], pend_status[32], npend;   /* async completions waiting for the next tick / wait_async */
 };
 
 /* ---------------- utility ---------------- */
@@ -341,7 +352,20 @@ static const NamedConst g_consts[] = {
   {"$KNOB_UNIT_ST", 6}, {"$KNOB_UNIT_OCT", 7}, {"$KNOB_UNIT_TUNE", 8},
   {"$KNOB_UNIT_BPM", 9}, {"$KNOB_UNIT_DEG", 10}, {"$KNOB_UNIT_CC", 11},
   {"$NI_KEY_TYPE_DEFAULT", 0}, {"$NI_KEY_TYPE_CONTROL", 1}, {"$NI_KEY_TYPE_NONE", 2},
-  {"$GET_FOLDER_LIBRARY_DIR", 0},
+  {"$GET_FOLDER_LIBRARY_DIR", 1}, {"$GET_FOLDER_FACTORY_DIR", 2},
+  {"$GET_FOLDER_PATCH_DIR", 3}, {"$GET_FOLDER_RC_DIR", 4},
+  {"$VNC_PITCH_BEND", 512},
+  {"$KEY_COLOR_NONE", 0}, {"$KEY_COLOR_DEFAULT", 1}, {"$KEY_COLOR_INACTIVE", 2},
+  {"$KEY_COLOR_WHITE", 3}, {"$KEY_COLOR_RED", 4}, {"$KEY_COLOR_ORANGE", 5},
+  {"$KEY_COLOR_LIGHT_ORANGE", 6}, {"$KEY_COLOR_WARM_YELLOW", 7}, {"$KEY_COLOR_YELLOW", 8},
+  {"$KEY_COLOR_LIME", 9}, {"$KEY_COLOR_GREEN", 10}, {"$KEY_COLOR_MINT", 11},
+  {"$KEY_COLOR_CYAN", 12}, {"$KEY_COLOR_TURQUOISE", 13}, {"$KEY_COLOR_BLUE", 14},
+  {"$KEY_COLOR_PLUM", 15}, {"$KEY_COLOR_VIOLET", 16}, {"$KEY_COLOR_PURPLE", 17},
+  {"$KEY_COLOR_MAGENTA", 18}, {"$KEY_COLOR_FUCHSIA", 19},
+  {"$UI_WF_PROP_PLAY_CURSOR", 1}, {"$UI_WF_PROP_FLAGS", 2}, {"$UI_WF_PROP_TABLE_VAL", 3},
+  {"$UI_WF_PROP_TABLE_IDX_HIGHLIGHT", 4}, {"$UI_WF_PROP_MIDI_DRAG_START_NOTE", 5},
+  {"$UI_WAVEFORM_USE_SLICES", 1}, {"$UI_WAVEFORM_USE_TABLE", 2},
+  {"$UI_WAVEFORM_TABLE_IS_BIPOLAR", 4}, {"$UI_WAVEFORM_USE_MIDI_DRAG", 8},
   {"$EFFECT_TYPE_NONE", KSP_EFX_NONE}, {"$EFFECT_TYPE_FILTER", KSP_EFX_FILTER},
   {"$EFFECT_TYPE_STEREO", KSP_EFX_STEREO}, {"$EFFECT_TYPE_REPLIKA", KSP_EFX_REPLIKA},
   {"$EFFECT_TYPE_DELAY", KSP_EFX_DELAY}, {"$EFFECT_TYPE_IRC", KSP_EFX_IRC},
@@ -434,6 +458,9 @@ static int ext_var_kind(const char *name) {
   if (!strcmp(name, "$RPN_VALUE")) return 18;
   if (!strcmp(name, "$NRPN_ADDRESS")) return 19;
   if (!strcmp(name, "$NRPN_VALUE")) return 20;
+  if (!strcmp(name, "$NC_NUM")) return 21;
+  if (!strcmp(name, "$NC_NOTE")) return 22;
+  if (!strcmp(name, "$NC_VALUE")) return 23;
   return 0;
 }
 
@@ -477,10 +504,12 @@ static int builtin_id(const char *name) {
     {"find_mod", BI_FIND_MOD}, {"get_sample_length", BI_GET_SAMPLE_LENGTH},
     {"zone_slice_start", BI_ZONE_SLICE_START}, {"num_slices_zone", BI_NUM_SLICES_ZONE},
     {"get_cc", BI_GET_CC}, {"set_controller", BI_SET_CONTROLLER}, {"set_key_pressed", BI_SET_KEY_PRESSED},
-    {"set_key_color", BI_SET_KEY_COLOR}, {"get_control_par", BI_GET_CONTROL_PAR},
+    {"set_key_color", BI_SET_KEY_COLOR}, {"get_key_color", BI_GET_KEY_COLOR},
+    {"get_key_type", BI_GET_KEY_TYPE}, {"get_control_par", BI_GET_CONTROL_PAR},
     {"get_control_par_arr", BI_GET_CONTROL_PAR_ARR}, {"set_control_par", BI_SET_CONTROL_PAR},
     {"set_control_par_arr", BI_SET_CONTROL_PAR_ARR}, {"set_control_par_str", BI_SET_CONTROL_PAR_STR},
     {"set_control_par_str_arr", BI_SET_CONTROL_PAR_STR_ARR}, {"set_ui_wf_property", BI_SET_UI_WF_PROPERTY},
+    {"get_ui_wf_property", BI_GET_UI_WF_PROPERTY},
     {"set_table_steps_shown", BI_SET_TABLE_STEPS_SHOWN}, {"set_text", BI_SET_TEXT},
     {"add_menu_item", BI_ADD_MENU_ITEM}, {"set_menu_item_visibility", BI_SET_MENU_ITEM_VISIBILITY},
     {"set_menu_item_str", BI_SET_MENU_ITEM_STR}, {"move_control_px", BI_MOVE_CONTROL_PX},
@@ -488,6 +517,7 @@ static int builtin_id(const char *name) {
     {"set_knob_label", BI_SET_KNOB_LABEL}, {"set_knob_defval", BI_SET_KNOB_DEFVAL},
     {"set_knob_unit", BI_SET_KNOB_UNIT}, {"show_library_tab", BI_SHOW_LIBRARY_TAB},
     {"set_listener", BI_SET_LISTENER}, {"change_listener_par", BI_CHANGE_LISTENER_PAR},
+    {"set_note_controller", BI_SET_NOTE_CONTROLLER},
     {"make_persistent", BI_MAKE_PERSISTENT}, {"read_persistent_var", BI_READ_PERSISTENT_VAR},
     {"message", BI_MESSAGE}, {"set_script_title", BI_SET_SCRIPT_TITLE},
     {"set_ui_height_px", BI_SET_UI_HEIGHT_PX}, {"set_ui_width_px", BI_SET_UI_WIDTH_PX},
@@ -1416,6 +1446,9 @@ static int ext_value(KspState *st, const char *name, const Expr *idx, double *ou
     case 18: *outi = st->ev_rpn_value; return 1;
     case 19: *outi = st->ev_nrpn_addr; return 1;
     case 20: *outi = st->ev_nrpn_value; return 1;
+    case 21: *outi = st->ev_nc_num; return 1;
+    case 22: *outi = st->ev_nc_note; return 1;
+    case 23: *outi = st->ev_nc_val; return 1;
   }
   if (!strcmp(name, "%POLY_AT")) {
     int k = idx ? (int)eval_expr(st, idx) : 0;
@@ -1485,7 +1518,7 @@ static int expr_is_str(const KspState *st, const Expr *e) {
     int t = st->p->vars[e->u.var.sym].type;
     return t == V_STR || t == V_SARR;
   }
-  if (e->kind == EX_EXT) return !strcmp(e->u.ext.name, "$GET_FOLDER_LIBRARY_DIR") || !strcmp(e->u.ext.name, "@input");
+  if (e->kind == EX_EXT) return !strncmp(e->u.ext.name, "$GET_FOLDER_", 12) || !strcmp(e->u.ext.name, "@input");
   if (e->kind == EX_BIN && e->op == OP_CONCAT) return 1;
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_FOLDER || e->u.call.bi == BI_PGS_GET_STR_KEY_VAL ||
                              e->u.call.bi == BI_GET_MENU_ITEM_STR || e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
@@ -1577,8 +1610,24 @@ static const char *expr_str(KspState *st, const Expr *e, Buf *tmp) {
     }
     free(a.d); free(b.d); return "";
   }
-  if (e->kind == EX_CALL && e->u.call.bi == BI_GET_FOLDER) return "";
-  if (e->kind == EX_EXT && !strcmp(e->u.ext.name, "$GET_FOLDER_LIBRARY_DIR")) return "";
+  if (e->kind == EX_CALL && e->u.call.bi == BI_GET_FOLDER) {
+    int which = e->u.call.nargs > 0 ? to_int(eval_expr(st, e->u.call.args[0])) : 0;
+    const char *s = st->host.get_folder ? st->host.get_folder(st->host.ctx, which) : "";
+    if (!s) s = "";
+    if (tmp) { tmp->n = 0; buf_str(tmp, s); return tmp->d ? (char *)tmp->d : ""; }
+    static char folder_reserve[1024];
+    snprintf(folder_reserve, sizeof folder_reserve, "%s", s);
+    return folder_reserve;
+  }
+  if (e->kind == EX_EXT && !strncmp(e->u.ext.name, "$GET_FOLDER_", 12)) {
+    int which = const_lookup(e->u.ext.name);
+    const char *s = st->host.get_folder ? st->host.get_folder(st->host.ctx, which) : "";
+    if (!s) s = "";
+    if (tmp) { tmp->n = 0; buf_str(tmp, s); return tmp->d ? (char *)tmp->d : ""; }
+    static char folder_reserve2[1024];
+    snprintf(folder_reserve2, sizeof folder_reserve2, "%s", s);
+    return folder_reserve2;
+  }
   /* numeric in string context */
   if (tmp) {
     char nb[64]; double v = eval_expr(st, e);
@@ -1677,26 +1726,18 @@ static double eval_expr(KspState *st, const Expr *e) {
 }
 
 /* ---- .nka array files: the array's name on the first line, then one value per line ---- */
-static int nka_read_array(KspState *st, Var *v, const char *path) {
-  FILE *f; long sz; char *buf, *p, *nl, *name;
+static int nka_parse_array(KspState *st, Var *v, char *buf, long sz) {
+  char *p, *nl, *name;
   int ok = 0;
-  if (!st || !v || !path || !path[0]) return 0;
+  if (!st || !v || !buf || sz < 0) return 0;
   if (v->type != V_IARR && v->type != V_RARR && v->type != V_SARR) return 0;
-  f = fopen(path, "rb");
-  if (!f) return 0;
-  if (fseek(f, 0, SEEK_END) || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return 0; }
-  if (sz > 64 * 1024 * 1024) { fclose(f); return 0; }
-  buf = (char *)malloc((size_t)sz + 1);
-  if (!buf) { fclose(f); return 0; }
-  if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return 0; }
-  fclose(f);
   buf[sz] = 0;
   nl = strpbrk(buf, "\r\n");
-  if (!nl) { free(buf); return 0; }
+  if (!nl) return 0;
   *nl = 0;
   name = buf;
   if (nl > buf && nl[-1] == '\r') nl[-1] = 0;
-  if (strcmp(name, v->name)) { free(buf); return 0; }
+  if (strcmp(name, v->name)) return 0;
   p = nl + 1;
   if (v->type == V_SARR) {
     int at = 0;
@@ -1707,7 +1748,7 @@ static int nka_read_array(KspState *st, Var *v, const char *path) {
         break;
       }
       if (e > p && e[-1] == '\r') e[-1] = 0;
-      { char save = *e; char *t = dupn(p, (size_t)(e - p)); (void)save; if (!t) break;
+      { char *t = dupn(p, (size_t)(e - p)); if (!t) break;
         free(st->sv[v->base + at]); st->sv[v->base + at] = t; at++; }
       if (*e == '\r' && e[1] == '\n') p = e + 2; else p = e + 1;
       if (!*p && at <= v->size) break;
@@ -1737,7 +1778,35 @@ static int nka_read_array(KspState *st, Var *v, const char *path) {
     }
     ok = 1;
   }
+  return ok;
+}
+static int nka_read_array(KspState *st, Var *v, const char *path) {
+  FILE *f; long sz; char *buf; int ok = 0;
+  if (!st || !v || !path || !path[0]) return 0;
+  if (v->type != V_IARR && v->type != V_RARR && v->type != V_SARR) return 0;
+  f = fopen(path, "rb");
+  if (!f) return 0;
+  if (fseek(f, 0, SEEK_END) || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return 0; }
+  if (sz > 64 * 1024 * 1024) { fclose(f); return 0; }
+  buf = (char *)malloc((size_t)sz + 1);
+  if (!buf) { fclose(f); return 0; }
+  if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return 0; }
+  fclose(f);
+  ok = nka_parse_array(st, v, buf, sz);
   free(buf);
+  return ok;
+}
+static int nka_read_array_bytes(KspState *st, Var *v, unsigned char *data, int len) {
+  int ok = 0;
+  if (!st || !v || !data || len < 0) return 0;
+  if (v->type != V_IARR && v->type != V_RARR && v->type != V_SARR) return 0;
+  {
+    char *copy = (char *)malloc((size_t)len + 1);
+    if (!copy) return 0;
+    if (len) memcpy(copy, data, (size_t)len);
+    ok = nka_parse_array(st, v, copy, len);
+    free(copy);
+  }
   return ok;
 }
 static int nka_write_array(KspState *st, Var *v, const char *path) {
@@ -1861,6 +1930,16 @@ static void ui_item_add(KspState *st, int sym, const char *label, double value, 
   ui_mark_dirty(st, sym);
 }
 
+static int async_done(KspState *st, int ok) {
+  int id = ++st->async_seq;
+  if (st->p->cb_async < 0) return id;
+  if (st->sync_async || st->npend >= 32) { ksp_state_async(st, id, ok ? 1 : 0); return id; }
+  /* outside on init an async command returns its ID first; on async_complete runs at the next tick or wait_async */
+  st->pend_id[st->npend] = id;
+  st->pend_status[st->npend] = ok ? 1 : 0;
+  st->npend++;
+  return id;
+}
 static double call_builtin(KspState *st, const Expr *e) {
   const Call *c = &e->u.call; int bi = c->bi, n = c->nargs;
   double a0 = n > 0 ? eval_expr(st, c->args[0]) : 0;
@@ -2192,8 +2271,20 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (sig == 1) { st->timer_ms_set = val > 0; if (st->timer_ms_set) { st->timer_ms_us = val; st->next_ms_timer = st->now_us + val; } }
       return 0;
     }
-    case BI_WAIT_ASYNC:
+    case BI_WAIT_ASYNC: {
+      int id = to_int(a0), i;
+      for (i = 0; i < st->npend; i++) {
+        if (st->pend_id[i] != id) continue;
+        int status = st->pend_status[i];
+        memmove(&st->pend_id[i], &st->pend_id[i + 1], sizeof st->pend_id[0] * (size_t)(st->npend - i - 1));
+        memmove(&st->pend_status[i], &st->pend_status[i + 1], sizeof st->pend_status[0] * (size_t)(st->npend - i - 1));
+        st->npend--;
+        ksp_state_async(st, id, status);
+        break;
+      }
+      /* an invalid or already finished ID continues at once */
       return 0;
+    }
     case BI_LOAD_ARRAY_STR: case BI_SAVE_ARRAY_STR: {
       int sym = -1; int ok = 0;
       if (n > 0 && c->args[0]->kind == EX_VAR) sym = c->args[0]->u.var.sym;
@@ -2205,13 +2296,92 @@ static double call_builtin(KspState *st, const Expr *e) {
         if (ok && v->is_ui) ui_mark_dirty(st, sym);
         free(b.d);
       }
-      {
-        int id = ++st->async_seq;
-        if (st->p->cb_async >= 0) ksp_state_async(st, id, ok ? 1 : 0);
-        return (double)id;
-      }
+      return (double)async_done(st, ok);
     }
-    case BI_LOAD_ARRAY: case BI_SAVE_ARRAY:
+    case BI_LOAD_ARRAY: case BI_SAVE_ARRAY: {
+      int sym = -1, ok = 0, is_save = bi == BI_SAVE_ARRAY;
+      int mode = n > 1 ? to_int(a1) : 0;
+      if (n > 0 && c->args[0]->kind == EX_VAR) sym = c->args[0]->u.var.sym;
+      if (sym >= 0 && sym < st->p->nvars && mode >= 0 && mode <= 2) {
+        Var *v = &st->p->vars[sym];
+        const char *vn = v->name;
+        const char *base = (vn[0] == '$' || vn[0] == '%' || vn[0] == '~' || vn[0] == '?' ||
+                            vn[0] == '@' || vn[0] == '!') ? vn + 1 : vn;
+        char fname[192];
+        snprintf(fname, sizeof fname, "%s.nka", base);
+        if (h->resolve_array) {
+          char path[1024]; unsigned char *bytes = NULL; int blen = 0;
+          int r = h->resolve_array(h->ctx, mode, is_save, fname, path, (int)sizeof path, &bytes, &blen);
+          if (r == 1 && path[0]) ok = is_save ? nka_write_array(st, v, path) : nka_read_array(st, v, path);
+          else if (r == 2 && bytes && !is_save) { ok = nka_read_array_bytes(st, v, bytes, blen); free(bytes); }
+        }
+        if (ok && v->is_ui) ui_mark_dirty(st, sym);
+      }
+      return (double)async_done(st, ok);
+    }
+    case BI_LOAD_IR_SAMPLE: {
+      Buf b = {0};
+      const char *name = n > 0 ? expr_str(st, c->args[0], &b) : "";
+      int slot = n > 1 ? to_int(a1) : 0, bus = n > 2 ? to_int(a2) : 0;
+      int ok = h->load_ir ? h->load_ir(h->ctx, name, slot, bus) : 0;
+      free(b.d);
+      return (double)async_done(st, ok);
+    }
+    case BI_ATTACH_ZONE: {
+      int sym = ui_sym_from_expr(st, n > 0 ? c->args[0] : NULL);
+      if (sym >= 0 && n > 1 && st->wf_zone) {
+        st->wf_zone[sym] = to_int(a1);
+        st->wf_flags[sym] = n > 2 ? to_int(a2) : 0;
+      }
+      return 0;
+    }
+    case BI_SET_UI_WF_PROPERTY: {
+      int sym = ui_sym_from_expr(st, n > 0 ? c->args[0] : NULL);
+      if (sym >= 0 && n > 3) {
+        int prop = to_int(a1), idx = to_int(a2), i;
+        for (i = 0; i < st->nwf; i++)
+          if (st->wf[i].sym == sym && st->wf[i].prop == prop && st->wf[i].idx == idx) {
+            st->wf[i].val = a3; return 0;
+          }
+        if (st->nwf < KSP_MAX_WF_PROPS) {
+          st->wf[st->nwf].sym = sym; st->wf[st->nwf].prop = prop;
+          st->wf[st->nwf].idx = idx; st->wf[st->nwf].val = a3; st->nwf++;
+        }
+        if (prop == const_lookup("$UI_WF_PROP_FLAGS") && st->wf_flags) st->wf_flags[sym] = to_int(a3);
+      }
+      return 0;
+    }
+    case BI_GET_UI_WF_PROPERTY: {
+      int sym = ui_sym_from_expr(st, n > 0 ? c->args[0] : NULL);
+      if (sym >= 0 && n > 2) {
+        int prop = to_int(a1), idx = to_int(a2), i;
+        for (i = 0; i < st->nwf; i++)
+          if (st->wf[i].sym == sym && st->wf[i].prop == prop && st->wf[i].idx == idx)
+            return st->wf[i].val;
+        if (prop == const_lookup("$UI_WF_PROP_FLAGS") && st->wf_flags) return (double)st->wf_flags[sym];
+      }
+      return 0;
+    }
+    case BI_SET_KEY_COLOR: {
+      int key = to_int(a0);
+      if (key >= 0 && key < 128) st->key_color[key] = to_int(a1);
+      return 0;
+    }
+    case BI_GET_KEY_COLOR: {
+      int key = to_int(a0);
+      return key >= 0 && key < 128 ? (double)st->key_color[key] : 0;
+    }
+    case BI_SET_KEY_TYPE: {
+      int key = to_int(a0);
+      if (key >= 0 && key < 128) st->key_type[key] = to_int(a1);
+      return 0;
+    }
+    case BI_GET_KEY_TYPE: {
+      int key = to_int(a0);
+      return key >= 0 && key < 128 ? (double)st->key_type[key] : 0;
+    }
+    case BI_SET_NOTE_CONTROLLER:
+      if (h->set_note_controller) h->set_note_controller(h->ctx, to_int(a0), to_int(a1), to_int(a2));
       return 0;
     case BI_READ_PERSISTENT_VAR:
       if (n > 0 && c->args[0]->kind == EX_VAR && h->persist_get) {
@@ -2284,15 +2454,15 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_MS_TO_TICKS: return a0 * 0.00192; /* 960 ticks per quarter at 120 bpm, and the input is microseconds */
     case BI_TICKS_TO_MS: return a0 / 0.00192;
     case BI_GET_ENGINE_PAR_DISP: case BI_GET_ENGINE_PAR_DISP_EXT: return 0;
-    case BI_SET_UI_WF_PROPERTY: case BI_SET_TABLE_STEPS_SHOWN: case BI_MOVE_CONTROL_PX:
+    case BI_SET_TABLE_STEPS_SHOWN: case BI_MOVE_CONTROL_PX:
     case BI_MAKE_PERSISTENT: case BI_SET_KNOB_LABEL: case BI_SET_KNOB_UNIT: case BI_MOVE_CONTROL:
     case BI_SHOW_LIBRARY_TAB:
     case BI_MESSAGE: case BI_SET_UI_HEIGHT_PX: case BI_SET_UI_WIDTH_PX: case BI_SET_UI_HEIGHT:
-    case BI_SET_SKIN_OFFSET: case BI_SET_KEY_PRESSED_SUPPORT: case BI_MAKE_PERFVIEW: case BI_ATTACH_ZONE:
-    case BI_LOAD_IR_SAMPLE: case BI_MF_INSERT_EVENT: case BI_MF_RESET: case BI_MF_SET_BUFFER_SIZE:
+    case BI_SET_SKIN_OFFSET: case BI_SET_KEY_PRESSED_SUPPORT: case BI_MAKE_PERFVIEW:
+    case BI_MF_INSERT_EVENT: case BI_MF_RESET: case BI_MF_SET_BUFFER_SIZE:
     case BI_MF_SET_EXPORT_AREA: case BI_SET_CONTROLLER_SEQ: case BI_SET_TEXT_ARRAY: case BI_GET_FONT_ID:
     case BI_CURVE_GUI: case BI_NUM_SLICES_ZONE: case BI_SET_CONDITION: case BI_ADD_TEXT_LINE:
-    case BI_SET_KEY_TYPE: case BI_ATTACH_LEVEL_METER: case BI_LOAD_PERFORMANCE_VIEW:
+    case BI_ATTACH_LEVEL_METER: case BI_LOAD_PERFORMANCE_VIEW:
     case BI_SET_SNAPSHOT_TYPE: case BI_RESET_RLS_TRIG: case BI_GET_CONTROL_PAR_STR_ARR:
       return 0;
   }
@@ -2345,6 +2515,7 @@ static int task_run(KspState *st, Task *t, double now_us) {
     if (t->poly_note >= 0) st->ev_poly_num = t->poly_note;
     if (t->rpn_kind == 1) { st->ev_rpn_addr = t->rpn_addr; st->ev_rpn_value = t->rpn_val; }
     else if (t->rpn_kind == 2) { st->ev_nrpn_addr = t->rpn_addr; st->ev_nrpn_value = t->rpn_val; }
+    if (t->nc_num >= 0) { st->ev_nc_num = t->nc_num; st->ev_nc_note = t->nc_note; st->ev_nc_val = t->nc_val; }
     if (t->signal) st->ev_signal = t->signal;
     if (t->async_id) { st->ev_async_id = t->async_id; st->ev_async_status = t->async_status; }
     if (++guard > 20000000) { t->active = 0; st->cur_task = prev_task; return 0; }
@@ -2390,7 +2561,7 @@ static Task *task_new(KspState *st) {
   for (int i = 0; i < KSP_MAX_TASKS; i++) if (!st->tasks[i].active) {
     memset(&st->tasks[i], 0, sizeof st->tasks[i]); st->tasks[i].active = 1; st->tasks[i].pc = -1;
     st->tasks[i].cc_num = -1; st->tasks[i].async_id = 0;
-    st->tasks[i].poly_note = -1; st->tasks[i].rpn_kind = 0;
+    st->tasks[i].poly_note = -1; st->tasks[i].rpn_kind = 0; st->tasks[i].nc_num = -1;
     st->tasks[i].callback_id = ++st->next_callback_id;
     return &st->tasks[i];
   }
@@ -2513,7 +2684,7 @@ KspProg *ksp_compile(const char *source, char *err, int errcap) {
   if (!p) { if (err && errcap) snprintf(err, errcap, "out of memory"); return NULL; }
   p->rng = 0x12345678;
   p->cb_init = p->cb_note = p->cb_release = p->cb_ctrl = p->cb_listener = p->cb_persist = p->cb_async = p->cb_timer = p->cb_pgs = -1;
-  p->cb_poly = p->cb_rpn = p->cb_nrpn = -1;
+  p->cb_poly = p->cb_rpn = p->cb_nrpn = p->cb_note_ctrl = -1;
   p->cb_ui_all = p->cb_ui_update = -1;
   if (!preprocess(p, source ? source : "", err, errcap)) { free_prog(p); return NULL; }
   if (!parse_declarations(p)) { free_prog(p); return NULL; }
@@ -2561,6 +2732,7 @@ KspProg *ksp_compile(const char *source, char *err, int errcap) {
                        !_stricmp(cb, "persistence_changed") || !_stricmp(cb, "pgs_changed") ||
                        !_stricmp(cb, "async_complete") || !_stricmp(cb, "timer") ||
                        !_stricmp(cb, "poly_at") || !_stricmp(cb, "rpn") || !_stricmp(cb, "nrpn") ||
+                       !_stricmp(cb, "note_controller") ||
                        !_stricmp(cb, "ui_control") || !_stricmp(cb, "ui_controls") ||
                        !_stricmp(cb, "ui_update");
       if (compile_it) {
@@ -2579,6 +2751,7 @@ KspProg *ksp_compile(const char *source, char *err, int errcap) {
         else if (!_stricmp(cb, "poly_at")) p->cb_poly = entry;
         else if (!_stricmp(cb, "rpn")) p->cb_rpn = entry;
         else if (!_stricmp(cb, "nrpn")) p->cb_nrpn = entry;
+        else if (!_stricmp(cb, "note_controller")) p->cb_note_ctrl = entry;
         else if (!_stricmp(cb, "persistence_changed")) p->cb_persist = entry;
         else if (!_stricmp(cb, "pgs_changed")) p->cb_pgs = entry;
         else if (!_stricmp(cb, "async_complete")) p->cb_async = entry;
@@ -2643,6 +2816,7 @@ int ksp_prog_has_callback(const KspProg *p, const char *name) {
   if (!_stricmp(name, "poly_at")) return p->cb_poly >= 0;
   if (!_stricmp(name, "rpn")) return p->cb_rpn >= 0;
   if (!_stricmp(name, "nrpn")) return p->cb_nrpn >= 0;
+  if (!_stricmp(name, "note_controller")) return p->cb_note_ctrl >= 0;
   if (!_stricmp(name, "init")) return p->cb_init >= 0;
   if (!_stricmp(name, "persistence_changed")) return p->cb_persist >= 0;
   if (!_stricmp(name, "pgs_changed")) return p->cb_pgs >= 0;
@@ -2672,7 +2846,12 @@ KspState *ksp_state_new(KspProg *p, const KspHost *host) {
   if (!st) return NULL;
   st->p = p;
   if (host) st->host = *host;
-  if (p->nvars) { st->ui = calloc((size_t)p->nvars, sizeof *st->ui); if (!st->ui) goto oom; }
+  if (p->nvars) {
+    st->ui = calloc((size_t)p->nvars, sizeof *st->ui); if (!st->ui) goto oom;
+    st->wf_zone = malloc((size_t)p->nvars * sizeof *st->wf_zone); if (!st->wf_zone) goto oom;
+    st->wf_flags = calloc((size_t)p->nvars, sizeof *st->wf_flags); if (!st->wf_flags) goto oom;
+    for (int wi = 0; wi < p->nvars; wi++) st->wf_zone[wi] = -1;
+  }
   if (p->nint) { st->iv = malloc((size_t)p->nint * sizeof *st->iv); if (!st->iv) goto oom; memcpy(st->iv, p->def_int, (size_t)p->nint * sizeof *st->iv); }
   if (p->nreal) { st->rv = malloc((size_t)p->nreal * sizeof *st->rv); if (!st->rv) goto oom; memcpy(st->rv, p->def_real, (size_t)p->nreal * sizeof *st->rv); }
   if (p->nstr) {
@@ -2681,7 +2860,10 @@ KspState *ksp_state_new(KspProg *p, const KspHost *host) {
   }
   /* on init runs with the defaults before a snapshot's persistent values are applied */
   if (p->cb_init >= 0) {
-    Task *t = task_new(st); if (t) { t->pc = p->cb_init; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
+    Task *t = task_new(st);
+    st->sync_async = 1;
+    if (t) { t->pc = p->cb_init; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
+    st->sync_async = 0;
   }
   if (p->cb_ui_update >= 0) {
     Task *t = task_new(st); if (t) { t->pc = p->cb_ui_update; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
@@ -2694,6 +2876,7 @@ oom:
 void ksp_state_free(KspState *st) {
   if (!st) return;
   ui_state_clear(st); free(st->ui);
+  free(st->wf_zone); free(st->wf_flags);
   if (st->sv) { for (int i = 0; i < st->p->nstr; i++) free(st->sv[i]); free(st->sv); }
   free(st->iv); free(st->rv); free(st);
 }
@@ -2835,6 +3018,20 @@ void ksp_state_rpn(KspState *st, int is_nrpn, int address, int value) {
     st->in_callback = 0;
   }
 }
+void ksp_state_note_controller(KspState *st, int controller, int note, int value) {
+  Task *t;
+  if (!st || note < 0 || note > 127) return;
+  st->ev_nc_num = controller; st->ev_nc_note = note; st->ev_nc_val = value;
+  if (st->p->cb_note_ctrl < 0) return;
+  t = task_new(st);
+  if (!t) return;
+  t->pc = st->p->cb_note_ctrl; t->nc_num = controller; t->nc_note = note; t->nc_val = value;
+  if (!st->in_callback) {
+    st->in_callback = 1;
+    task_run(st, t, st->now_us);
+    st->in_callback = 0;
+  }
+}
 void ksp_state_listener(KspState *st, int signal, int value) {
   if (!st) return;
   if (st->p->cb_listener >= 0) spawn_callback(st, st->p->cb_listener, 0, 0, 0, 0, value, signal);
@@ -2852,6 +3049,13 @@ void ksp_state_async(KspState *st, int id, int status) {
 void ksp_state_tick(KspState *st, double now_us) {
   if (!st) return;
   st->now_us = now_us;
+  if (st->npend > 0) {
+    int ids[32], stats[32], n = st->npend, i;
+    memcpy(ids, st->pend_id, sizeof(int) * (size_t)n);
+    memcpy(stats, st->pend_status, sizeof(int) * (size_t)n);
+    st->npend = 0;
+    for (i = 0; i < n; i++) ksp_state_async(st, ids[i], stats[i]);
+  }
   for (int i = 0; i < KSP_MAX_TASKS; i++) {
     Task *t = &st->tasks[i];
     if (!t->active) continue;
@@ -2991,6 +3195,7 @@ void ksp_font_free(KspFont *kf) {
   }
   free(kf->group_ccvol); free(kf->group_nccvol); free(kf->cc_curves);
   free(kf->regions); free(kf->region_group); free(kf->region_zone); free(kf->zone_frames);
+  free(kf->patch_dir); free(kf->library_dir); free(kf->rc_dir); free(kf->rc_file);
   free(kf);
 }
 int ksp_font_apply_preset(KspFont *kf, int preset, int slot, KspState *st) {

@@ -78,6 +78,8 @@
 #include "sfdsfx.h"
 #include "sfksp.h"
 #include "sfkspfx.h"
+#include "sfnkx.h"
+#include "decode.h"
 
 #define NCH 16
 #define NOUT 16
@@ -270,6 +272,7 @@ struct ScriptCtx {
   int note_key, note_vel;         /* possibly changed by change_note/change_velo in that callback */
   double note_vol_gain, note_tune_semi, note_pan_sf2;
   int slots[MAXV]; int nslots;
+  char folder_buf[1024];          /* get_folder() result */
 };
 
 /* published KSP UI snapshots, read on the main thread: all controls of the chosen scripted channel, including hidden
@@ -1298,12 +1301,19 @@ static void script_slot_apply_eq(ScriptCtx *sc, Slot *t) {
   }
   if (t->script_eq_base) memcpy(&t->script_eq, t->script_eq_base, sizeof t->script_eq);
   else memset(&t->script_eq, 0, sizeof t->script_eq);
+  t->script_eq.nfil = 0;
   if (nf >= 2) {
     t->script_eq.fil2_on = 1;
     t->script_eq.fil2_type = (uint8_t)fl[1].kind;
     t->script_eq.cutoff2 = (float)synth_eq_freq_hz(fl[1].fc);
     t->script_eq.resonance2 = (float)(fl[1].q / 1000000.0 * 24.0);
     t->script_eq.fil2_keytrack = t->script_eq.fil2_veltrack = 0;
+    for (b = 2; b < nf && b < 8; b++) {
+      struct SmpSfExtraFilter *ex = &t->script_eq.fil[t->script_eq.nfil++];
+      ex->kind = (uint8_t)fl[b].kind;
+      ex->fc = (float)synth_eq_freq_hz(fl[b].fc);
+      ex->q = (float)(fl[b].q / 1000000.0 * 24.0);
+    }
   }
   if (use_eq) {
     for (b = 0; b < 3; b++) {
@@ -1962,6 +1972,167 @@ static long host_song_position(void *ctx) { (void)ctx; return 0; }
 static int host_load_array(void *ctx, const char *path, int is_str, void *var, int sz) {
   (void)ctx; (void)path; (void)is_str; (void)var; (void)sz; return 1;
 }
+static int ssf_wpath(const char *path, wchar_t *out, int cap) {
+  int n;
+  if (!path || !path[0]) return 0;
+  n = MultiByteToWideChar(CP_UTF8, 0, path, -1, out, cap);
+  if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, path, -1, out, cap);
+  if (n <= 0) return 0;
+  for (n = 0; out[n]; n++) if (out[n] == L'/') out[n] = L'\\';
+  return 1;
+}
+static int ssf_exists(const char *path) {
+  wchar_t w[1024]; DWORD a;
+  if (!ssf_wpath(path, w, 1024)) return 0;
+  a = GetFileAttributesW(w);
+  return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static int ssf_dir_exists(const char *path) {
+  wchar_t w[1024]; DWORD a;
+  if (!ssf_wpath(path, w, 1024)) return 0;
+  a = GetFileAttributesW(w);
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static int ssf_mkdir_one(const char *path) {
+  wchar_t w[1024];
+  if (ssf_dir_exists(path)) return 1;
+  if (!ssf_wpath(path, w, 1024)) return 0;
+  return CreateDirectoryW(w, NULL) != 0 || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+static unsigned char *ssf_read_file(const char *path, int *outlen) {
+  wchar_t w[1024]; FILE *f; long sz; unsigned char *b;
+  if (outlen) *outlen = 0;
+  if (!ssf_wpath(path, w, 1024) || !(f = _wfopen(w, L"rb"))) return NULL;
+  if (_fseeki64(f, 0, SEEK_END) || (sz = (long)_ftelli64(f)) < 0 || sz > 64 * 1024 * 1024 ||
+      _fseeki64(f, 0, SEEK_SET)) { fclose(f); return NULL; }
+  b = (unsigned char *)malloc((size_t)sz + 1);
+  if (!b) { fclose(f); return NULL; }
+  if (sz > 0 && fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); fclose(f); return NULL; }
+  fclose(f);
+  if (outlen) *outlen = (int)sz;
+  return b;
+}
+static const char *host_get_folder(void *ctx, int which) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  const char *s = "";
+  if (kf) {
+    if (which == 1 && kf->library_dir) s = kf->library_dir;
+    else if (which == 3 && kf->patch_dir) s = kf->patch_dir;
+    else if (which == 4 && kf->rc_dir) s = kf->rc_dir;
+  }
+  snprintf(sc->folder_buf, sizeof sc->folder_buf, "%s", s ? s : "");
+  return sc->folder_buf;
+}
+static int ssf_array_data_path(ScriptCtx *sc, const char *name, int is_save, char *out, int cap) {
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  const char *dirs[3]; int nd = 0, i; char cand[1200];
+  if (!kf || !out || cap <= 0) return 0;
+  if (kf->rc_dir && kf->rc_dir[0]) dirs[nd++] = kf->rc_dir;
+  if (kf->library_dir && kf->library_dir[0]) dirs[nd++] = kf->library_dir;
+  if (kf->patch_dir && kf->patch_dir[0]) dirs[nd++] = kf->patch_dir;
+  if (!is_save) {
+    for (i = 0; i < nd; i++) {
+      snprintf(cand, sizeof cand, "%sData/%s", dirs[i], name);
+      if (ssf_exists(cand)) { snprintf(out, (size_t)cap, "%s", cand); return 1; }
+    }
+    for (i = 0; i < nd; i++) {
+      snprintf(cand, sizeof cand, "%sdata/%s", dirs[i], name);
+      if (ssf_exists(cand)) { snprintf(out, (size_t)cap, "%s", cand); return 1; }
+    }
+  }
+  for (i = 0; i < nd; i++) {
+    char dd[1100];
+    snprintf(dd, sizeof dd, "%sData", dirs[i]);
+    if (ssf_dir_exists(dd)) { snprintf(out, (size_t)cap, "%s/%s", dd, name); return 1; }
+  }
+  if (is_save && nd > 0) {
+    char dd[1100];
+    snprintf(dd, sizeof dd, "%sData", dirs[0]);
+    if (ssf_mkdir_one(dd)) { snprintf(out, (size_t)cap, "%s/%s", dd, name); return 1; }
+  }
+  if (nd > 0) { snprintf(out, (size_t)cap, "%sData/%s", dirs[0], name); return 1; }
+  return 0;
+}
+static int host_resolve_array(void *ctx, int mode, int is_save, const char *name, char *path, int cap,
+                              unsigned char **bytes, int *len) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  if (bytes) *bytes = NULL;
+  if (len) *len = 0;
+  if (!name || !name[0]) return 0;
+  if (mode == 2) {
+    const char *dirs[3]; int nd = 0, i; char cand[1200];
+    if (is_save) return 0;
+    if (kf) {
+      if (kf->rc_dir && kf->rc_dir[0]) dirs[nd++] = kf->rc_dir;
+      if (kf->library_dir && kf->library_dir[0]) dirs[nd++] = kf->library_dir;
+      if (kf->patch_dir && kf->patch_dir[0]) dirs[nd++] = kf->patch_dir;
+    }
+    for (i = 0; i < nd; i++) {
+      int L = 0; unsigned char *b;
+      snprintf(cand, sizeof cand, "%sResources/data/%s", dirs[i], name);
+      if (!ssf_exists(cand)) continue;
+      b = ssf_read_file(cand, &L);
+      if (b) { if (bytes) *bytes = b; else free(b); if (len) *len = L; return 2; }
+    }
+    if (kf && kf->rc_file && kf->rc_file[0]) {
+      int L = 0;
+      unsigned char *b = sf_nkr_read_file(kf->rc_file, "Resources/data", name, &L, NULL, 0);
+      if (b) { if (bytes) *bytes = b; else free(b); if (len) *len = L; return 2; }
+    }
+    return 0;
+  }
+  if (mode == 0 || mode == 1) return ssf_array_data_path(sc, name, is_save, path, cap) ? 1 : 0;
+  return 0;
+}
+static void host_set_note_controller(void *ctx, int controller, int note, int value) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int j;
+  for (j = 0; j < sc->nst; j++)
+    if (j != sc->cur_slot) ksp_state_note_controller(sc->sts[j], controller, note, value);
+}
+static int host_load_ir(void *ctx, const char *name, int slot, int bus) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  KspFx *fx = bus == KSP_NI_INSERT_BUS ? sc->kfx : bus == KSP_NI_MAIN_BUS ? sc->mfx : sc->sfx;
+  float *data = NULL; int chans = 0, rate = 0; long frames = 0;
+  char err[160]; int ok = 0;
+  if (!kf || !fx || !name || !name[0] || slot < 0 || slot >= 8) return 0;
+  err[0] = 0;
+  if (strchr(name, '/') || strchr(name, '\\') || strchr(name, ':')) {
+    if (ssf_exists(name)) data = decode_audio(name, &chans, &frames, &rate, err, sizeof err);
+  } else {
+    static const char *const exts[] = { "", ".wav", ".aif", ".aiff", ".ncw" };
+    const char *dirs[3]; int nd = 0, i, e; char cand[1300];
+    int has_dot = strrchr(name, '.') != NULL;
+    if (kf->rc_dir && kf->rc_dir[0]) dirs[nd++] = kf->rc_dir;
+    if (kf->library_dir && kf->library_dir[0]) dirs[nd++] = kf->library_dir;
+    if (kf->patch_dir && kf->patch_dir[0]) dirs[nd++] = kf->patch_dir;
+    for (e = 0; e < 5 && !data; e++) {
+      if (e > 0 && has_dot) break;   /* only add an extension when the name has none */
+      for (i = 0; i < nd && !data; i++) {
+        static const char *const pref[2] = { "Resources/ir_samples/", "ir_samples/" };
+        int p;
+        for (p = 0; p < 2 && !data; p++) {
+          snprintf(cand, sizeof cand, "%s%s%s%s", dirs[i], pref[p], name, exts[e]);
+          if (ssf_exists(cand)) data = decode_audio(cand, &chans, &frames, &rate, err, sizeof err);
+        }
+      }
+    }
+    if (!data && kf->rc_file && kf->rc_file[0]) {
+      int L = 0;
+      unsigned char *bytes = sf_nkr_read_file(kf->rc_file, "Resources/ir_samples", name, &L, err, sizeof err);
+      if (bytes && L > 0) data = decode_memory(bytes, (size_t)L, &chans, &frames, &rate, err, sizeof err);
+      free(bytes);
+    }
+  }
+  if (data && frames > 0 && chans > 0) {
+    kspfx_set_type(fx, slot, KSP_EFX_IRC);
+    ok = kspfx_set_ir(fx, slot, data, chans, (long)frames, rate);
+  }
+  free(data);
+  return ok;
+}
 static PgsKey *pgs_find(ScriptCtx *sc, const char *name, int create, int size, int is_str) {
   int i;
   PgsKey *k = NULL;
@@ -2080,6 +2251,8 @@ static void script_host_init(ScriptCtx *sc) {
   h->set_event_mark = host_set_event_mark; h->delete_event_mark = host_delete_event_mark;
   h->get_event_mark = host_get_event_mark; h->get_purge_state = host_get_purge_state;
   h->group_name = host_group_name; h->pgs_exists = host_pgs_exists;
+  h->get_folder = host_get_folder; h->resolve_array = host_resolve_array;
+  h->set_note_controller = host_set_note_controller; h->load_ir = host_load_ir;
 }
 static void script_ctx_dispose(ScriptCtx *sc) {
   int i;
@@ -2258,6 +2431,7 @@ static void script_note(SmpSynth *s, int c, int on, int key, int vel) {
   sc->note_key = key; sc->note_vel = vel;
   sc->note_vol_gain = 1; sc->note_tune_semi = 0; sc->note_pan_sf2 = 0;
   for (i = 0; i < sc->nst; i++) {
+    sc->cur_slot = i;
     ksp_state_tick(sc->sts[i], script_now_us(sc));
     ksp_state_note(sc->sts[i], on, key, vel, eid);
   }
@@ -2287,6 +2461,7 @@ static void script_control(SmpSynth *s, int c, int cc, int val) {
   ScriptCtx *sc = s->ch[c].scr; int i;
   if (!sc || !sc->nst) return;
   for (i = 0; i < sc->nst; i++) {
+    sc->cur_slot = i;
     ksp_state_tick(sc->sts[i], script_now_us(sc));
     ksp_state_controller(sc->sts[i], cc, val);
   }
@@ -2296,6 +2471,7 @@ static void script_poly_at(SmpSynth *s, int c, int note, int val) {
   ScriptCtx *sc = s->ch[c].scr; int i;
   if (!sc || !sc->nst) return;
   for (i = 0; i < sc->nst; i++) {
+    sc->cur_slot = i;
     ksp_state_tick(sc->sts[i], script_now_us(sc));
     ksp_state_poly_at(sc->sts[i], note, val);
   }
@@ -2305,6 +2481,7 @@ static void script_rpn(SmpSynth *s, int c, int is_nrpn, int addr, int val) {
   ScriptCtx *sc = s->ch[c].scr; int i;
   if (!sc || !sc->nst) return;
   for (i = 0; i < sc->nst; i++) {
+    sc->cur_slot = i;
     ksp_state_tick(sc->sts[i], script_now_us(sc));
     ksp_state_rpn(sc->sts[i], is_nrpn, addr, val);
   }
@@ -2316,7 +2493,7 @@ static void script_block_tick(SmpSynth *s) {
   for (c = 0; c < NCH; c++) {
     ScriptCtx *sc = s->ch[c].scr;
     if (!sc || !sc->nst) continue;
-    for (j = 0; j < sc->nst; j++) ksp_state_tick(sc->sts[j], script_now_us(sc));
+    for (j = 0; j < sc->nst; j++) { sc->cur_slot = j; ksp_state_tick(sc->sts[j], script_now_us(sc)); }
     for (i = 0; i < sc->nslots; i++) {
       int at = sc->slots[i]; Slot *t = &s->sl[at];
       if (t->script_group < 0 || t->script_group >= sc->ngroups) continue;
@@ -3235,8 +3412,10 @@ static void ksp_ui_apply_cfg_overrides(SmpSynth *s, ScriptCtx *sc) {
       continue;
     KspState *st = sc->sts[e->slot];
     if (!st) continue;
-    if (ksp_state_ui_value(st, sym) != e->value)
+    if (ksp_state_ui_value(st, sym) != e->value) {
+      sc->cur_slot = e->slot;
       ksp_state_ui_set_value(st, sym, e->value, 1);
+    }
   }
 }
 
@@ -3283,6 +3462,7 @@ static int ksp_ui_apply_requests(SmpSynth *s) {
     KspState *st = sc->sts[r.slot];
     if (!st) continue;
     if (ksp_state_ui_value(st, sym) != r.value) {
+      sc->cur_slot = r.slot;
       ksp_state_ui_set_value(st, sym, r.value, 1);
       any = 1; s->kui_dirty = 1;
     }

@@ -389,6 +389,8 @@ typedef struct SmpSfxDsp {
   uint8_t nmod;
   struct { uint8_t cc, target; int8_t curve; float amount; } mod[SMP_XDSP_MODS];   /* curve: a slot below, -1 linear */
   float curves[SMP_XDSP_CURVES][128];
+  uint8_t nfil;                 /* extra group insert filter slots after the second filter (KSP group filters 3..8) */
+  struct SmpSfExtraFilter { uint8_t kind; float fc, q; } fil[6];   /* kind: SMP_FIL_*, fc Hz, q dB */
 } SmpSfxDsp;
 enum { SMP_FIL_LP = 0, SMP_FIL_HP = 1, SMP_FIL_BP = 2, SMP_FIL_BR = 3,      /* 2-pole lowpass, highpass, bandpass, notch */
        SMP_FIL_LP1 = 4, SMP_FIL_HP1 = 5 };                                  /* 1-pole lowpass and highpass (6 dB an octave) */
