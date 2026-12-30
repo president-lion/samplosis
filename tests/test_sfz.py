@@ -949,6 +949,35 @@ def test_sfz_long_decode_doesnt_hold_up_other_fonts(lib, tmp_path):
     assert secs < 1, secs
 
 
+def test_sfz_pcm_wav_longer_than_decoder_frame_limit(lib, tmp_path):
+    """Plain PCM WAVs longer than 2^26 frames stream from their file: they are not sent to the full-file
+    decoder, which refuses that length, and a region starting far into the file still gets its own head."""
+    rate = 8000
+    frames = (1 << 26) + 128
+    pcm8 = np.clip(128 + np.round(80 * np.sin(2 * np.pi * 220.0 * np.arange(16000) / rate)), 0, 255).astype(np.uint8).tobytes()
+    wav = tmp_path / "long.wav"
+    hdr = b"RIFF" + struct.pack("<I", 36 + frames) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate, 1, 8) \
+        + b"data" + struct.pack("<I", frames)
+    with open(wav, "wb") as f:
+        f.write(hdr)
+        f.write(pcm8)
+        f.truncate(len(hdr) + frames)
+    path = write_sfz(tmp_path / "long.sfz",
+                     "<region> sample=long.wav key=60 pitch_keycenter=60\n"
+                     "<region> sample=long.wav key=62 pitch_keycenter=60 offset=8000\n")
+    f = opened(lib, path)
+    try:
+        assert len(regions(lib, f, 0)) == 2
+        before = lib.smp_sf_test_decodes()
+        x, nv = note(lib, f, 60)
+        assert nv == 1 and rms(x[2000:20000, 0]) > 0.05
+        y, nv = note(lib, f, 62)
+        assert nv == 1 and rms(y[2000:20000, 0]) > 0.05
+        assert lib.smp_sf_test_decodes() == before
+    finally:
+        lib.smp_sf_close(f)
+
+
 def test_sfz_global_reaches_regions_without_group(lib, tmp_path):
     """Opcodes under <global> or <master> reach a <region> that follows with no <group> between (they used to stop
     at the level they were set on)."""

@@ -1323,7 +1323,7 @@ static void prefill(P *p, File *fl, HANDLE h) {
   }
   x = decode_memory_ex(bytes, (size_t)fl->size, &ch, &frames, &r, pf_cancel, p, err, sizeof err);
   free(bytes);
-  if (x && ch >= 1 && frames > 0 && frames < (long)SF_UNKNOWN_FRAMES && r > 0) {
+  if (x && ch >= 1 && frames > 0 && frames <= (long)(1u << 26) && r > 0) {
     for (c = 0; c < ch && c < 2; c++)
       if (smp_cache_write_mono(pf_key(u, fl, c), x + (size_t)c * (size_t)frames, (uint64_t)frames, r) == 0)
         InterlockedExchangeAdd64(&p->pf_wrote, (LONG64)frames * 4);
@@ -1469,7 +1469,7 @@ static void probe_all(P *p) {
    offset): PCACHE_ENTRY bytes after the path. */
 
 #define PCACHE_MAX_ENTRIES (1 << 20)
-#define PCACHE_VERSION 2
+#define PCACHE_VERSION 3
 #define PCACHE_ENTRY (16 + 24 + 16 + 8)
 #define PCACHE_MIN (2 + 2 + PCACHE_ENTRY)          /* the smallest entry: a one-character path */
 

@@ -213,6 +213,14 @@ typedef struct {
   uint8_t *mask;                  /* per-group allow bits (see ScriptCtx.mask_bytes) */
 } ScriptEvent;
 
+/* an incoming MIDI note event's parameters, kept from note-on through release (same $EVENT_ID) */
+typedef struct {
+  int used, active;
+  int id, key, vel, rel_vel;
+  double custom[4];
+  uint32_t marks;
+} ExtEvent;
+
 /* last value written to an engine parameter, so get_engine_par returns what set_engine_par was given:
    scripts poll get_engine_par in while(...) wait(...) loops after setting a parameter */
 typedef struct { int par, group, slot, bus; double val; } EpEntry;
@@ -283,6 +291,8 @@ struct ScriptCtx {
   uint32_t next_id;
   int live_events;
   int auto_ev[128];               /* event id of the default note-on per held key (scripts that don't ignore it) */
+  ExtEvent xev[KSP_MAX_EV];       /* incoming MIDI note events by id (same id on note and release) */
+  int note_ev_id[128];            /* active incoming note id per key */
   int note_eid, note_ignored;     /* the MIDI event being delivered to the script, and whether it was ignored */
   int note_key, note_vel;         /* possibly changed by change_note/change_velo in that callback */
   double note_vol_gain, note_tune_semi, note_pan_sf2;
@@ -966,6 +976,24 @@ static int event_id_matches(const ScriptEvent *ev, int id) {
   }
   return ev->id == id;
 }
+static ExtEvent *xev_find(ScriptCtx *sc, int id) {
+  int i;
+  if (!id) return NULL;
+  for (i = 0; i < KSP_MAX_EV; i++) if (sc->xev[i].used && sc->xev[i].id == id) return &sc->xev[i];
+  return NULL;
+}
+static ExtEvent *xev_new(ScriptCtx *sc, int id, int key, int vel) {
+  int i, pick = -1;
+  for (i = 0; i < KSP_MAX_EV; i++) {
+    if (!sc->xev[i].used) { pick = i; break; }
+    if (!sc->xev[i].active && pick < 0) pick = i;
+  }
+  if (pick < 0) pick = 0;
+  memset(&sc->xev[pick], 0, sizeof sc->xev[pick]);
+  sc->xev[pick].used = 1; sc->xev[pick].active = 1;
+  sc->xev[pick].id = id; sc->xev[pick].key = key; sc->xev[pick].vel = vel;
+  return &sc->xev[pick];
+}
 static void host_ignore_event(void *ctx, int id) {
   ScriptCtx *sc = (ScriptCtx *)ctx;
   if (id && id == sc->note_eid) sc->note_ignored = 1;
@@ -996,18 +1024,17 @@ static void event_apply_tune(ScriptCtx *sc, int ei, double amount, int relative)
 }
 static void host_change_tune(void *ctx, int id, double amount, int relative) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
-  if (id == sc->note_eid) {
-    double semis = amount / 100000.0;
-    if (relative == 1) sc->note_tune_semi += semis; else sc->note_tune_semi = semis;
-    return;
-  }
   if (id == -1 || id <= -2) {
     for (i = 0; i < KSP_MAX_EV; i++)
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_tune(sc, i, amount, relative);
     return;
   }
   ei = script_ev_find(sc, id);
-  if (ei >= 0) event_apply_tune(sc, ei, amount, relative);
+  if (ei >= 0) { event_apply_tune(sc, ei, amount, relative); return; }
+  if (id == sc->note_eid) {
+    double semis = amount / 100000.0;
+    if (relative == 1) sc->note_tune_semi += semis; else sc->note_tune_semi = semis;
+  }
 }
 static void event_apply_note(ScriptCtx *sc, int ei, int note) {
   if (note < 0) note = 0; if (note > 127) note = 127;
@@ -1016,25 +1043,24 @@ static void event_apply_note(ScriptCtx *sc, int ei, int note) {
 static void host_change_note(void *ctx, int id, double semis, int relative) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int ei, note = (int)floor(semis + 0.5), i;
   (void)relative;
-  if (id == sc->note_eid) {
-    if (note < 0) note = 0; if (note > 127) note = 127;
-    sc->note_key = note;
-    return;
-  }
   if (id == -1 || id <= -2) {
     for (i = 0; i < KSP_MAX_EV; i++)
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_note(sc, i, note);
     return;
   }
   ei = script_ev_find(sc, id);
-  if (ei >= 0) event_apply_note(sc, ei, note);
+  if (ei >= 0) { event_apply_note(sc, ei, note); return; }
+  if (id == sc->note_eid) {
+    if (note < 0) note = 0; if (note > 127) note = 127;
+    sc->note_key = note;
+  }
 }
 static void host_change_velo(void *ctx, int id, int vel) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i;
   if (vel < 1) vel = 1; if (vel > 127) vel = 127;
-  if (id == sc->note_eid) { sc->note_vel = vel; return; }
   for (i = 0; i < KSP_MAX_EV; i++)
     if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) sc->ev[i].vel = vel;
+  if (id == sc->note_eid) sc->note_vel = vel;
 }
 static void event_apply_vol(ScriptCtx *sc, int ei, double amount, int relative) {
   int i; double mul = pow(10.0, (amount / 1000.0) / 20.0);
@@ -1046,18 +1072,17 @@ static void event_apply_vol(ScriptCtx *sc, int ei, double amount, int relative) 
 }
 static void host_change_vol(void *ctx, int id, double amount, int relative) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
-  if (id == sc->note_eid) {
-    double mul = pow(10.0, (amount / 1000.0) / 20.0);
-    if (relative == 1) sc->note_vol_gain *= mul; else sc->note_vol_gain = mul;
-    return;
-  }
   if (id == -1 || id <= -2) {
     for (i = 0; i < KSP_MAX_EV; i++)
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_vol(sc, i, amount, relative);
     return;
   }
   ei = script_ev_find(sc, id);
-  if (ei >= 0) event_apply_vol(sc, ei, amount, relative);
+  if (ei >= 0) { event_apply_vol(sc, ei, amount, relative); return; }
+  if (id == sc->note_eid) {
+    double mul = pow(10.0, (amount / 1000.0) / 20.0);
+    if (relative == 1) sc->note_vol_gain *= mul; else sc->note_vol_gain = mul;
+  }
 }
 static void event_apply_pan(ScriptCtx *sc, int ei, double amount, int relative) {
   double v = amount * 0.5;                  /* -1000..1000 -> SF2 -500..500 */
@@ -1068,20 +1093,19 @@ static void event_apply_pan(ScriptCtx *sc, int ei, double amount, int relative) 
 }
 static void host_change_pan(void *ctx, int id, double amount, int relative) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
-  if (id == sc->note_eid) {
-    double v = amount * 0.5;
-    if (relative == 1) sc->note_pan_sf2 += v; else sc->note_pan_sf2 = v;
-    if (sc->note_pan_sf2 < -500) sc->note_pan_sf2 = -500;
-    if (sc->note_pan_sf2 > 500) sc->note_pan_sf2 = 500;
-    return;
-  }
   if (id == -1 || id <= -2) {
     for (i = 0; i < KSP_MAX_EV; i++)
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) event_apply_pan(sc, i, amount, relative);
     return;
   }
   ei = script_ev_find(sc, id);
-  if (ei >= 0) event_apply_pan(sc, ei, amount, relative);
+  if (ei >= 0) { event_apply_pan(sc, ei, amount, relative); return; }
+  if (id == sc->note_eid) {
+    double v = amount * 0.5;
+    if (relative == 1) sc->note_pan_sf2 += v; else sc->note_pan_sf2 = v;
+    if (sc->note_pan_sf2 < -500) sc->note_pan_sf2 = -500;
+    if (sc->note_pan_sf2 > 500) sc->note_pan_sf2 = 500;
+  }
 }
 static void host_fade_in(void *ctx, int id, double us) { (void)ctx; (void)id; (void)us; }
 static void event_fade_out(ScriptCtx *sc, int ei, double us) {
@@ -1144,14 +1168,12 @@ static void event_set_par(ScriptCtx *sc, int ei, int par, double value, int last
 }
 static void host_set_event_par(void *ctx, int id, int par, double value, int last) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
-  if (id == sc->note_eid) {
-    if (par == KSP_EVP_ALLOW_GROUP) {
-      /* The incoming MIDI event's group selection is the same allow mask its default auto-play uses. */
-      int g = last;
-      if (g == -1) { for (i = 0; i < sc->ngroups; i++) sc->group_allow[i] = value != 0; }
-      else if (g >= 0 && g < sc->ngroups) sc->group_allow[g] = value != 0;
-    }
-    return;
+  if (par >= 0 && par <= 3) {
+    ExtEvent *xe = xev_find(sc, id);
+    if (xe) xe->custom[par] = value;
+  } else if (par == KSP_EVP_CUSTOM) {
+    ExtEvent *xe = xev_find(sc, id);
+    if (xe && last >= 0 && last < 4) xe->custom[last] = value;
   }
   if (id == -1 || id <= -2) {
     for (i = 0; i < KSP_MAX_EV; i++)
@@ -1159,7 +1181,15 @@ static void host_set_event_par(void *ctx, int id, int par, double value, int las
     return;
   }
   ei = script_ev_find(sc, id);
-  if (ei >= 0) event_set_par(sc, ei, par, value, last);
+  if (ei >= 0) { event_set_par(sc, ei, par, value, last); return; }
+  if (id == sc->note_eid) {
+    if (par == KSP_EVP_ALLOW_GROUP) {
+      /* The incoming MIDI event's group selection is the same allow mask its default auto-play uses. */
+      int g = last;
+      if (g == -1) { for (i = 0; i < sc->ngroups; i++) sc->group_allow[i] = value != 0; }
+      else if (g >= 0 && g < sc->ngroups) sc->group_allow[g] = value != 0;
+    }
+  }
 }
 static double event_get_par(ScriptCtx *sc, int ei, int par) {
   ScriptEvent *ev = &sc->ev[ei];
@@ -1179,6 +1209,12 @@ static double event_get_par(ScriptCtx *sc, int ei, int par) {
 }
 static double host_get_event_par(void *ctx, int id, int par) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int ei, i;
+  if (par >= 0 && par <= 3) {
+    ei = script_ev_find(sc, id);
+    if (ei >= 0) return sc->ev[ei].custom[par];
+    { ExtEvent *xe = xev_find(sc, id); if (xe) return xe->custom[par]; }
+    return 0.0;
+  }
   if (id == sc->note_eid) {
     if (par == KSP_EVP_SOURCE) return -1.0;
     if (par == KSP_EVP_NOTE) return sc->note_key;
@@ -1196,6 +1232,17 @@ static double host_get_event_par(void *ctx, int id, int par) {
   }
   ei = script_ev_find(sc, id);
   if (ei >= 0) return event_get_par(sc, ei, par);
+  {
+    ExtEvent *xe = xev_find(sc, id);
+    if (xe) {
+      if (par == KSP_EVP_SOURCE) return -1.0;
+      if (par == KSP_EVP_NOTE) return xe->key;
+      if (par == KSP_EVP_VELOCITY) return xe->vel;
+      if (par == KSP_EVP_REL_VELOCITY) return xe->rel_vel;
+      if (par == KSP_EVP_MIDI_CHANNEL) return sc->chan;
+      return 0.0;
+    }
+  }
   if (par == KSP_EVP_SOURCE) return -1.0;
   return 0.0;
 }
@@ -2101,15 +2148,20 @@ static int host_event_status(void *ctx, int id) {
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) return 1;
     return 0;
   }
+  { ExtEvent *xe = xev_find(sc, id); if (xe && xe->active) return 1; }
   return script_ev_find(sc, id) >= 0 ? 1 : 0;
 }
 static void host_set_event_mark(void *ctx, int id, int mask) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i;
-  if (id == sc->note_eid || mask == 0) return;
+  if (mask == 0) return;
   if (id == -1 || id <= -2) {
     for (i = 0; i < KSP_MAX_EV; i++)
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) sc->ev[i].marks |= (uint32_t)mask;
     return;
+  }
+  {
+    ExtEvent *xe = xev_find(sc, id);
+    if (xe) xe->marks |= (uint32_t)mask;
   }
   i = script_ev_find(sc, id);
   if (i >= 0) sc->ev[i].marks |= (uint32_t)mask;
@@ -2121,13 +2173,21 @@ static void host_delete_event_mark(void *ctx, int id, int mask) {
       if (sc->ev[i].active && event_id_matches(&sc->ev[i], id)) sc->ev[i].marks &= ~(uint32_t)mask;
     return;
   }
+  {
+    ExtEvent *xe = xev_find(sc, id);
+    if (xe) xe->marks &= ~(uint32_t)mask;
+  }
   i = script_ev_find(sc, id);
   if (i >= 0) sc->ev[i].marks &= ~(uint32_t)mask;
 }
 static int host_get_event_mark(void *ctx, int id, int mask) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i = script_ev_find(sc, id);
-  if (i < 0) return 0;
-  return (sc->ev[i].marks & (uint32_t)mask) ? 1 : 0;
+  if (i >= 0) return (sc->ev[i].marks & (uint32_t)mask) ? 1 : 0;
+  {
+    ExtEvent *xe = xev_find(sc, id);
+    if (xe) return (xe->marks & (uint32_t)mask) ? 1 : 0;
+  }
+  return 0;
 }
 static void host_set_key_pressed(void *ctx, int key, int down) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i;
@@ -2643,6 +2703,8 @@ static void script_channel_flush(SmpSynth *s, int c) {
   }
   sc->nslots = 0;
   memset(sc->auto_ev, 0, sizeof sc->auto_ev);
+  memset(sc->xev, 0, sizeof sc->xev);
+  memset(sc->note_ev_id, 0, sizeof sc->note_ev_id);
   if (sc->kfx) kspfx_clear(sc->kfx);
   if (sc->mfx) kspfx_clear(sc->mfx);
   if (sc->sfx) kspfx_clear(sc->sfx);
@@ -2655,9 +2717,25 @@ static void script_note(SmpSynth *s, int c, int on, int key, int vel) {
   int prev_key = sc ? sc->note_key : 0, prev_vel = sc ? sc->note_vel : 0;
   double prev_vol = sc ? sc->note_vol_gain : 1, prev_tune = sc ? sc->note_tune_semi : 0;
   double prev_pan = sc ? sc->note_pan_sf2 : 0;
+  ExtEvent *xe = NULL;
   if (!sc || !sc->nst) return;
   if (key < 0 || key > 127) return;
-  eid = (int)(++s->ext_event + 1000000);
+  if (on) {
+    eid = (int)(++s->ext_event + 1000000);
+    xe = xev_new(sc, eid, key, vel);
+    sc->note_ev_id[key] = eid;
+  } else {
+    eid = sc->note_ev_id[key];
+    if (eid) {
+      sc->note_ev_id[key] = 0;
+      xe = xev_find(sc, eid);
+      if (xe) { xe->active = 1; xe->rel_vel = vel; }
+    } else {
+      eid = (int)(++s->ext_event + 1000000);
+      xe = xev_new(sc, eid, key, vel);
+      if (xe) xe->rel_vel = vel;
+    }
+  }
   prev_eid = sc->note_eid; prev_ign = sc->note_ignored;
   sc->note_eid = eid; sc->note_ignored = 0;
   sc->note_key = key; sc->note_vel = vel;
@@ -2672,11 +2750,14 @@ static void script_note(SmpSynth *s, int c, int on, int key, int vel) {
       int aid = host_play_note(sc, sc->note_key, sc->note_vel, 0, -1);
       if (aid) {
         int ei = script_ev_find(sc, aid);
-        sc->auto_ev[key] = aid;
         if (ei >= 0) {
+          /* the default auto-play event has the same id the script saw for the incoming note */
+          sc->ev[ei].id = eid;
           sc->ev[ei].tune_semi = sc->note_tune_semi;
           sc->ev[ei].vol_gain = sc->note_vol_gain;
           sc->ev[ei].pan_sf2 = sc->note_pan_sf2;
+          if (xe) { memcpy(sc->ev[ei].custom, xe->custom, sizeof xe->custom); sc->ev[ei].marks = xe->marks; }
+          sc->auto_ev[key] = eid;
         }
       }
     }
@@ -2685,6 +2766,7 @@ static void script_note(SmpSynth *s, int c, int on, int key, int vel) {
     if (aid) { sc->auto_ev[key] = 0; host_note_off(sc, aid); }
   }
   script_finalize_events(s, c);
+  if (!on && xe) xe->active = 0;
   sc->note_eid = prev_eid; sc->note_ignored = prev_ign;
   sc->note_key = prev_key; sc->note_vel = prev_vel;
   sc->note_vol_gain = prev_vol; sc->note_tune_semi = prev_tune; sc->note_pan_sf2 = prev_pan;

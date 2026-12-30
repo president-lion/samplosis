@@ -9,6 +9,7 @@ import struct
 import zlib
 
 import numpy as np
+import soundfile as sf
 
 from test_sf2 import regions, sf_open, presets
 from test_sfz import OUT, RATE, ignored, note, opened, peak_hz, sine, walk, write_wav
@@ -44,8 +45,15 @@ def k2_xml(name="Grand", program_version="0.80", prog=None, groups=(), zones=(),
     if scripts:
         x += '<Scripts>'
         for i, s in enumerate(scripts):
+            records = ()
+            if isinstance(s, tuple):
+                s, records = s
             esc = html.escape(s, quote=True).replace("\n", "&#010;").replace("\r", "&#013;").replace("\t", "&#009;")
-            x += '<Script index="%d" version="0.50"><V name="sourceText" value="%s"/></Script>' % (i, esc)
+            x += '<Script index="%d" version="0.50"><V name="sourceText" value="%s"/>' % (i, esc)
+            for rn, rv in records:
+                vesc = html.escape(str(rv), quote=True).replace("\n", "&#010;").replace("\r", "&#013;").replace("\t", "&#009;")
+                x += '<V name="persistent_var_%s" value="%s"/>' % (html.escape(rn, quote=True), vesc)
+            x += '</Script>'
         x += '</Scripts>'
     x += '</K2_Program></Programs></K2_Container>\n'
     return x.encode("utf-8")
@@ -425,6 +433,32 @@ def k42_monolith(inner, samples, patch_name="Packed.nki", patch_type=1):
     return outer + root + children + patch_payload + b"".join(sample_payloads)
 
 
+def k42_script_slot(source=None, desc="", records=()):
+    """One script slot from a compact program's private block: version 0x60, source length, source,
+    7 flag bytes, two length-prefixed description strings, saved persistent records, trailing flag."""
+    if source is None:
+        return u16(0x60) + u32(0xFFFFFFFF) + bytes(7) + u32(0xFFFFFFFF) + u32(0xFFFFFFFF) + u32(0) + b"\x00"
+    sb = source.encode("utf-8") if isinstance(source, str) else source
+    db = desc.encode("utf-8") if isinstance(desc, str) else desc
+    out = u16(0x60) + u32(len(sb)) + sb + b"\x01" + bytes(6)
+    out += u32(len(db)) + db + u32(len(db)) + db
+    out += u32(len(records))
+    for rec in records:
+        rb = rec.encode("utf-8") if isinstance(rec, str) else rec
+        out += u32(len(rb)) + rb
+    return out + b"\x00"
+
+
+def k42_scripted_stream(name="Scripted", groups=(), zones=(), files=(), source=None, desc="", records=()):
+    gchunks = [structured(0x90, gp, b"", gc) for gp, gc in groups]
+    zchunks = [(gi, structured(0x93, zp, b"", zc)) for gi, zp, zc in zones]
+    children = pchunk(0x33, array(gchunks)) + pchunk(0x34, array(zchunks, ref=True))
+    slots = k42_script_slot(source, desc, records) + k42_script_slot() * 4
+    priv = bytes(66) + slots + bytes(15)
+    prog = pchunk(0x28, structured(0x80, program_pub(name), priv, children))
+    return prog + pchunk(0x3D, filelist_k42(list(files)))
+
+
 def k42_program_struct(name, prog_vol=1.0, transpose=0, groups=(), zones=()):
     gchunks = [structured(0x90, gp, b"", gc) for gp, gc in groups]
     zchunks = [(gi, structured(0x93, zp, b"", zc)) for gi, zp, zc in zones]
@@ -561,6 +595,50 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
     child_chunks = [(116, b"\x01\x00\x00\x00" + bytes([enc])), (115, sub), (1, b"\x01\x00\x00\x00")]
     child = hsin_item(b"", child_chunks, [])
     top = hsin_item(b"", [(118, b"\x00" * 8 + b"\x01\x00\x00\x00\x01\x00\x00\x00"), (106, b"\x01\x00\x00\x00\x01\x00\x00\x00"), (1, b"\x01\x00\x00\x00")],
+                    [(0, 3, child)])
+    path.write_bytes(block64(top))
+    return path
+
+
+def _k5_program_chunk(name, groups=(), zones=(), raw_script=None, raw_records=()):
+    g_chunks = [structured(0x96, gp, b"", gc) for gp, gc in groups]
+    z_chunks = [(gi, structured(0x9C, zp, b"", zc)) for gi, zp, zc in zones]
+    prog_children = pchunk(0x33, array(g_chunks)) + pchunk(0x34, array(z_chunks, ref=True))
+    if raw_script is not None:
+        rb = raw_script.encode("utf-8") if isinstance(raw_script, str) else raw_script
+        extra = b""
+        for rec in raw_records:
+            r = rec.encode("utf-8") if isinstance(rec, str) else rec
+            extra += u32(len(r)) + r
+        pub = b"\x60\x00" + u32(len(rb)) + rb + extra
+        prog_children += pchunk(0x06, b"\x00" + pub)
+    return structured(0x95, program_pub(name), b"", prog_children)
+
+
+def write_k5_nkm(path, programs, files=()):
+    """A modern multi (.nkm): BANK -> SLOT_LIST (an 8-byte slot bit mask and one PROGRAM_CONTAINER per set
+    bit) around one or more programs sharing one FILENAME_LIST."""
+    containers = []
+    for pr in programs:
+        prog = _k5_program_chunk(pr["name"], pr.get("groups", ()), pr.get("zones", ()),
+                                 pr.get("raw_script"), pr.get("raw_records", ()))
+        plist = u32(1) + prog
+        containers.append(pchunk(0x29, structured(0x50, b"\x00" * 12, b"",
+                                                  pchunk(0x2B, b"") + pchunk(0x36, plist))))
+    mask = (1 << len(containers)) - 1
+    slots = pchunk(0x37, struct.pack("<Q", mask) + b"".join(containers))
+    bank = pchunk(0x03, structured(0x71, b"\x00" * 42, b"",
+                                   pchunk(0x3E, bytes(16)) + slots))
+    preset = bank + pchunk(0x4B, filelist_v2(list(files)))
+    preset_data = u32(1) + u32(1) + u32(1) + u32(len(preset)) + u32(0) + preset + u32(0) + u32(0x8565620D)
+    inner_item_payload = hsin_item(b"", [(109, preset_data), (1, b"\x01\x00\x00\x00")], [])
+    inner = block64(inner_item_payload)
+    c = fastlz_literals(inner)
+    sub = u32(1) + b"\x01" + u32(len(inner)) + u32(len(c)) + c
+    child_chunks = [(116, b"\x01\x00\x00\x00\x00"), (115, sub), (1, b"\x01\x00\x00\x00")]
+    child = hsin_item(b"", child_chunks, [])
+    top = hsin_item(b"", [(118, b"\x00" * 8 + b"\x01\x00\x00\x00\x01\x00\x00\x00"),
+                          (106, b"\x01\x00\x00\x00\x01\x00\x00\x00"), (1, b"\x01\x00\x00\x00")],
                     [(0, 3, child)])
     path.write_bytes(block64(top))
     return path
@@ -1085,6 +1163,54 @@ def test_nki_k42_compact_nkm_multi_external_samples(lib, tmp_path):
         lib.smp_sf_close(f)
 
 
+def test_nki_k42_compact_script_and_persistent_record(lib, tmp_path):
+    """A compact Kontakt 4.2 program keeps its script slots in the private block; the source is compiled
+    and its saved persistent records are restored."""
+    (tmp_path / "Samples").mkdir()
+    n = RATE // 2
+    write_wav(tmp_path / "Samples" / "one.wav", sine(n, 440.0))
+    source = """{ Compiled on test }
+declare $off
+on init
+  read_persistent_var($off)
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE + $off, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    stream = k42_scripted_stream(
+        "Scripted K42",
+        groups=[(group_pub("g"), b"")],
+        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=0, version=0x93),
+                pchunk(0x39, loop_array(0)))],
+        files=["Samples/one.wav"], source=source, desc="Transpose", records=["$off 12"])
+    comp = fastlz_literals(stream)
+    p = tmp_path / "Scripted.nki"
+    p.write_bytes(k42_header(len(comp), len(stream)) + comp)
+    f = opened(lib, str(p))
+    try:
+        assert presets(lib, f) == [(0, 0, "Scripted K42")]
+        walk(lib, f)
+        assert lib.smp_sf_problem(f) in (None, b"")
+    finally:
+        lib.smp_sf_close(f)
+    s = lib.smp_synth_new(float(OUT), 256)
+    assert s
+    try:
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\nsf_used 0:0\n' % p).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        wav = tmp_path / "scripted_k42.wav"
+        events = "midi 144 60 100 0\nmidi 128 60 0 4800\n"
+        assert lib.smp_synth_render_test(s, events.encode(), 12000, 256, str(wav).encode(), 0) == 0
+        x, rate = sf.read(str(wav), dtype="float32", always_2d=True)
+        assert rate == OUT
+        assert abs(peak_hz(x[2000:12000, 0], OUT) - 880.0) < 15.0
+    finally:
+        lib.smp_synth_free(s)
+
+
 def test_nki_fc_mtd_container_embedded_ncw_and_latest_revision(lib, tmp_path):
     """An NI FC MTD single-file container embeds an hsin instrument and NCW samples across FC TOCs; the
     newest instrument revision wins and its missing samples resolve to the embedded entries."""
@@ -1246,6 +1372,36 @@ def test_nki_modern_mapping_ncw_and_compression(lib, tmp_path):
         assert abs(peak_hz(x2v[4000:20000, 0], OUT) - 660 * 2 ** (2 / 12)) < 8
     finally:
         lib.smp_sf_close(fp)
+
+
+def test_nki_modern_nkm_multi(lib, tmp_path):
+    """A modern multi (.nkm): its slot list is an 8-byte bit mask over PROGRAM_CONTAINERs, each program
+    becomes a preset, and all programs share the multi's FILENAME_LIST samples."""
+    (tmp_path / "Samples").mkdir()
+    n = RATE // 4
+    write_wav(tmp_path / "Samples" / "one.wav", sine(n, 440.0))
+    write_wav(tmp_path / "Samples" / "two.wav", sine(n, 660.0))
+    p = write_k5_nkm(tmp_path / "Stack.nkm", [
+        dict(name="Part A", groups=[(group_pub("A"), b"")],
+             zones=[(0, zone_pub(root_key=60, low_key=60, high_key=60, num_frames=n, filename_id=0),
+                     pchunk(0x39, loop_array(0)))]),
+        dict(name="Part B", groups=[(group_pub("B"), b"")],
+             zones=[(0, zone_pub(root_key=72, low_key=72, high_key=72, num_frames=n, filename_id=1),
+                     pchunk(0x39, loop_array(0)))]),
+    ], files=["Samples/one.wav", "Samples/two.wav"])
+    f, err = sf_open(lib, p)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Part A"), (0, 1, "Part B")]
+        assert len(regions(lib, f, 0)) == 1 and len(regions(lib, f, 1)) == 1
+        walk(lib, f)
+        assert lib.smp_sf_problem(f) in (None, b"")
+        x, nv = preset_note(lib, f, 0, 60)
+        assert nv >= 1 and abs(peak_hz(x[2000:12000, 0], OUT) - 440) < 10
+        y, nv = preset_note(lib, f, 1, 72)
+        assert nv >= 1 and abs(peak_hz(y[2000:12000, 0], OUT) - 660) < 10
+    finally:
+        lib.smp_sf_close(f)
 
 
 def test_nki_library_root_relative_sample_path(lib, tmp_path):

@@ -545,40 +545,40 @@ static const NamedConst g_consts[] = {
 };
 static int const_lookup(const char *name) {
   int i;
-  for (i = 0; g_consts[i].name; i++) if (!strcmp(g_consts[i].name, name)) return g_consts[i].val;
+  for (i = 0; g_consts[i].name; i++) if (!_stricmp(g_consts[i].name, name)) return g_consts[i].val;
   /* stable arbitrary id for the many engine/UI enum constants that are only handed back to stubs */
-  if (!strncmp(name, "$ENGINE_PAR_", 12)) return 40000 + (int)(strlen(name) * 37 + (unsigned char)name[12] * 3);
-  if (!strncmp(name, "$CONTROL_PAR_", 13)) return 30000 + (int)(strlen(name) * 31 + (unsigned char)name[13] * 5);
-  if (!strncmp(name, "$EVENT_PAR_", 11)) return 35000 + (int)(strlen(name) * 29 + (unsigned char)name[11] * 7);
-  if (!strncmp(name, "$NI_", 4)) return 20000 + (int)(strlen(name) * 41 + (unsigned char)name[4] * 11);
-  if (!strncmp(name, "$EFFECT_TYPE_", 13)) return 50000 + (int)(strlen(name) * 17 + (unsigned char)name[13] * 2);
-  if (!strncmp(name, "$DURATION_", 10)) return 60000 + (int)(strlen(name) * 19 + (unsigned char)name[10]);
+  if (!_strnicmp(name, "$ENGINE_PAR_", 12)) return 40000 + (int)(strlen(name) * 37 + (unsigned char)name[12] * 3);
+  if (!_strnicmp(name, "$CONTROL_PAR_", 13)) return 30000 + (int)(strlen(name) * 31 + (unsigned char)name[13] * 5);
+  if (!_strnicmp(name, "$EVENT_PAR_", 11)) return 35000 + (int)(strlen(name) * 29 + (unsigned char)name[11] * 7);
+  if (!_strnicmp(name, "$NI_", 4)) return 20000 + (int)(strlen(name) * 41 + (unsigned char)name[4] * 11);
+  if (!_strnicmp(name, "$EFFECT_TYPE_", 13)) return 50000 + (int)(strlen(name) * 17 + (unsigned char)name[13] * 2);
+  if (!_strnicmp(name, "$DURATION_", 10)) return 60000 + (int)(strlen(name) * 19 + (unsigned char)name[10]);
   return 70000 + (int)(strlen(name) * 53 + (unsigned char)name[1] * 13 + (unsigned char)name[2] * 7);
 }
 static int ext_var_kind(const char *name) {
-  if (!strcmp(name, "$ENGINE_UPTIME")) return 1;
-  if (!strcmp(name, "$EVENT_ID")) return 2;
-  if (!strcmp(name, "$EVENT_NOTE")) return 3;
-  if (!strcmp(name, "$EVENT_VELOCITY")) return 4;
-  if (!strcmp(name, "$CC_NUM")) return 5;
-  if (!strcmp(name, "$NOTE_HELD")) return 6;
-  if (!strcmp(name, "$NUM_GROUPS")) return 7;
-  if (!strcmp(name, "$PLAYED_VOICES_INST")) return 8;
-  if (!strcmp(name, "$NI_ASYNC_ID")) return 9;
-  if (!strcmp(name, "$NI_ASYNC_EXIT_STATUS")) return 10;
-  if (!strcmp(name, "$NI_TRANSPORT_RUNNING")) return 11;
-  if (!strcmp(name, "$NI_SONG_POSITION")) return 12;
-  if (!strcmp(name, "$NI_SIGNAL_TYPE")) return 13;
-  if (!strcmp(name, "$NI_CALLBACK_ID")) return 14;
-  if (!strcmp(name, "$NI_CONTROL_PAR_IDX")) return 15;
-  if (!strcmp(name, "$POLY_AT_NUM")) return 16;
-  if (!strcmp(name, "$RPN_ADDRESS")) return 17;
-  if (!strcmp(name, "$RPN_VALUE")) return 18;
-  if (!strcmp(name, "$NRPN_ADDRESS")) return 19;
-  if (!strcmp(name, "$NRPN_VALUE")) return 20;
-  if (!strcmp(name, "$NC_NUM")) return 21;
-  if (!strcmp(name, "$NC_NOTE")) return 22;
-  if (!strcmp(name, "$NC_VALUE")) return 23;
+  if (!_stricmp(name, "$ENGINE_UPTIME")) return 1;
+  if (!_stricmp(name, "$EVENT_ID")) return 2;
+  if (!_stricmp(name, "$EVENT_NOTE")) return 3;
+  if (!_stricmp(name, "$EVENT_VELOCITY")) return 4;
+  if (!_stricmp(name, "$CC_NUM")) return 5;
+  if (!_stricmp(name, "$NOTE_HELD")) return 6;
+  if (!_stricmp(name, "$NUM_GROUPS")) return 7;
+  if (!_stricmp(name, "$PLAYED_VOICES_INST")) return 8;
+  if (!_stricmp(name, "$NI_ASYNC_ID")) return 9;
+  if (!_stricmp(name, "$NI_ASYNC_EXIT_STATUS")) return 10;
+  if (!_stricmp(name, "$NI_TRANSPORT_RUNNING")) return 11;
+  if (!_stricmp(name, "$NI_SONG_POSITION")) return 12;
+  if (!_stricmp(name, "$NI_SIGNAL_TYPE")) return 13;
+  if (!_stricmp(name, "$NI_CALLBACK_ID")) return 14;
+  if (!_stricmp(name, "$NI_CONTROL_PAR_IDX")) return 15;
+  if (!_stricmp(name, "$POLY_AT_NUM")) return 16;
+  if (!_stricmp(name, "$RPN_ADDRESS")) return 17;
+  if (!_stricmp(name, "$RPN_VALUE")) return 18;
+  if (!_stricmp(name, "$NRPN_ADDRESS")) return 19;
+  if (!_stricmp(name, "$NRPN_VALUE")) return 20;
+  if (!_stricmp(name, "$NC_NUM")) return 21;
+  if (!_stricmp(name, "$NC_NOTE")) return 22;
+  if (!_stricmp(name, "$NC_VALUE")) return 23;
   return 0;
 }
 
@@ -703,7 +703,7 @@ static int builtin_id(const char *name) {
     {NULL, 0}
   };
   int i;
-  for (i = 0; T[i].n; i++) if (!strcmp(T[i].n, name)) return T[i].id;
+  for (i = 0; T[i].n; i++) if (!_stricmp(T[i].n, name)) return T[i].id;
   return BI_UNKNOWN;
 }
 
@@ -876,7 +876,7 @@ static Expr *parse_primary(Lex *l) {
     }
     (void)st;
     int si = -1, i;
-    for (i = 0; i < l->p->nvars; i++) if (!strcmp(l->p->vars[i].name, full)) { si = i; break; }
+    for (i = 0; i < l->p->nvars; i++) if (!_stricmp(l->p->vars[i].name, full)) { si = i; break; }
     if (si >= 0) {
       e = new_expr(l->p, EX_VAR);
       if (e) { e->u.var.sym = si; e->u.var.idx = idx; e->is_real = (l->p->vars[si].type == V_REAL || l->p->vars[si].type == V_RARR); }
@@ -1075,7 +1075,7 @@ static Stmt *parse_one(KspProg *p, int *ip, int end) {
     char *nm = trim(line + 4);
     Stmt *s = new_stmt(p, ST_CALL);
     s->fn = -1;
-    for (int i = 0; i < p->nfuncs; i++) if (!strcmp(p->funcs[i].name, nm)) { s->fn = i; break; }
+    for (int i = 0; i < p->nfuncs; i++) if (!_stricmp(p->funcs[i].name, nm)) { s->fn = i; break; }
     if (s->fn < 0) { s->kind = ST_EXPR; s->e = NULL; }
     return s;
   }
@@ -1300,7 +1300,7 @@ static double cprimary(KspProg *p, Clex *l) {
     while (identc((unsigned char)l->s[l->i]) || l->s[l->i] == '%' || l->s[l->i] == '$') l->i++;
     char nm[140]; size_t n = l->i - st; if (n >= sizeof nm) n = sizeof nm - 1;
     memcpy(nm, l->s + st, n); nm[n] = 0;
-    for (int k = 0; k < p->nvars; k++) if (!strcmp(p->vars[k].name, nm)) {
+    for (int k = 0; k < p->nvars; k++) if (!_stricmp(p->vars[k].name, nm)) {
       if (p->vars[k].has_const) return p->vars[k].const_val;
       if ((p->vars[k].type == V_INT || p->vars[k].type == V_REAL) && p->vars[k].base >= 0 && p->def_int)
         return p->vars[k].type == V_INT ? (double)p->def_int[p->vars[k].base] : p->def_real[p->vars[k].base];
@@ -1343,7 +1343,7 @@ static int ceval(KspProg *p, const char *s, double *out) {
 }
 
 static Var *find_var(KspProg *p, const char *name) {
-  for (int i = 0; i < p->nvars; i++) if (!strcmp(p->vars[i].name, name)) return &p->vars[i];
+  for (int i = 0; i < p->nvars; i++) if (!_stricmp(p->vars[i].name, name)) return &p->vars[i];
   return NULL;
 }
 static int add_var(KspProg *p, const char *name, char sig, int is_ui, int is_const) {
@@ -1594,22 +1594,27 @@ static int ext_value(KspState *st, const char *name, const Expr *idx, double *ou
     case 22: *outi = st->ev_nc_note; return 1;
     case 23: *outi = st->ev_nc_val; return 1;
   }
-  if (!strcmp(name, "%POLY_AT")) {
+  if (!_stricmp(name, "%EVENT_PAR")) {
+    int k = idx ? (int)eval_expr(st, idx) : 0;
+    *outi = st->host.get_event_par ? (int)st->host.get_event_par(st->host.ctx, st->event_id, k) : 0;
+    return 1;
+  }
+  if (!_stricmp(name, "%POLY_AT")) {
     int k = idx ? (int)eval_expr(st, idx) : 0;
     if (k < 0) k = 0; if (k > 127) k = 127;
     *outi = st->poly[k]; return 1;
   }
-  if (!strcmp(name, "%CC") || !strcmp(name, "$CC")) {
+  if (!_stricmp(name, "%CC") || !_stricmp(name, "$CC")) {
     int cc = idx ? (int)eval_expr(st, idx) : 0;
     if (cc < 0) cc = 0; if (cc > 127) cc = 127;
     *outi = st->cc[cc]; return 1;
   }
-  if (!strcmp(name, "%KEY_DOWN")) {
+  if (!_stricmp(name, "%KEY_DOWN")) {
     int k = idx ? (int)eval_expr(st, idx) : 0;
     if (k < 0) k = 0; if (k > 127) k = 127;
     *outi = st->keydown[k] ? 1 : 0; return 1;
   }
-  if (!strcmp(name, "%NI_USER_ZONE_IDS")) {
+  if (!_stricmp(name, "%NI_USER_ZONE_IDS")) {
     KspShared *sh = ksp_shared(st);
     int k = idx ? (int)eval_expr(st, idx) : 0;
     *outi = (k >= 0 && k < sh->nuz) ? KSP_USER_ZONE_BASE + k : 0; return 1;
@@ -1667,7 +1672,7 @@ static int expr_is_str(const KspState *st, const Expr *e) {
     int t = st->p->vars[e->u.var.sym].type;
     return t == V_STR || t == V_SARR;
   }
-  if (e->kind == EX_EXT) return !strncmp(e->u.ext.name, "$GET_FOLDER_", 12) || !strcmp(e->u.ext.name, "@input");
+  if (e->kind == EX_EXT) return !_strnicmp(e->u.ext.name, "$GET_FOLDER_", 12) || !_stricmp(e->u.ext.name, "@input");
   if (e->kind == EX_BIN && e->op == OP_CONCAT) return 1;
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_FOLDER || e->u.call.bi == BI_PGS_GET_STR_KEY_VAL ||
                              e->u.call.bi == BI_GET_MENU_ITEM_STR || e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
@@ -1832,7 +1837,7 @@ static const char *expr_str(KspState *st, const Expr *e, Buf *tmp) {
     snprintf(folder_reserve, sizeof folder_reserve, "%s", s);
     return folder_reserve;
   }
-  if (e->kind == EX_EXT && !strncmp(e->u.ext.name, "$GET_FOLDER_", 12)) {
+  if (e->kind == EX_EXT && !_strnicmp(e->u.ext.name, "$GET_FOLDER_", 12)) {
     int which = const_lookup(e->u.ext.name);
     const char *s = st->host.get_folder ? st->host.get_folder(st->host.ctx, which) : "";
     if (!s) s = "";
@@ -1950,7 +1955,7 @@ static int nka_parse_array(KspState *st, Var *v, char *buf, long sz) {
   *nl = 0;
   name = buf;
   if (nl > buf && nl[-1] == '\r') nl[-1] = 0;
-  if (strcmp(name, v->name)) return 0;
+  if (_stricmp(name, v->name)) return 0;
   p = nl + 1;
   if (v->type == V_SARR) {
     int at = 0;
@@ -2116,13 +2121,8 @@ static void ui_mark_dirty(KspState *st, int sym) {
   if (sym >= 0 && sym < st->p->nvars && ui_supported_kind(st->p->vars[sym].ui_kind)) st->ui_dirty = 1;
 }
 static void ui_item_add(KspState *st, int sym, const char *label, double value, int vis) {
-  KspUiCtl *c = &st->ui[sym]; int i;
+  KspUiCtl *c = &st->ui[sym];
   if (!label) label = "";
-  for (i = 0; i < c->nitems; i++)
-    if (c->item_value[i] == value && !strcmp(c->item_label[i] ? c->item_label[i] : "", label)) {
-      if (c->item_vis[i] != (uint8_t)(vis != 0)) { c->item_vis[i] = (uint8_t)(vis != 0); ui_mark_dirty(st, sym); }
-      return;
-    }
   if (c->nitems >= c->capitems) {
     int nc = c->capitems ? c->capitems * 2 : 8;
     char **nl = realloc(c->item_label, sizeof *nl * (size_t)nc);
@@ -2672,23 +2672,33 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_NUM_ELEMENTS: return (double)arr_size_of(st, c->args[0]);
     case BI_SORT: {
       if (n < 2 || var_type(st, c->args[0]) < 0) return 0;
-      Var *v = &st->p->vars[c->args[0]->u.var.sym]; int asc = (int)a1;
+      Var *v = &st->p->vars[c->args[0]->u.var.sym];
+      int desc = (int)a1 != 0;               /* 0 ascending, non-zero descending (Kontakt KSP) */
+      int lo = 0, hi = v->size - 1;
+      if (n >= 3) {
+        lo = to_int(a2);
+        if (n >= 4) hi = to_int(a3);
+        if (lo < 0) lo = 0;
+        if (hi >= v->size) hi = v->size - 1;
+        if (lo > hi) return 0;
+      }
+      if (hi - lo < 1) return 0;
       if (v->type == V_IARR) {
-        for (int i = 0; i < v->size; i++) for (int j = i + 1; j < v->size; j++) {
+        for (int i = lo; i <= hi; i++) for (int j = i + 1; j <= hi; j++) {
           int *x = &st->iv[v->base + i], *y = &st->iv[v->base + j];
-          if ((asc && *x > *y) || (!asc && *x < *y)) { int t = *x; *x = *y; *y = t; }
+          if ((!desc && *x > *y) || (desc && *x < *y)) { int t = *x; *x = *y; *y = t; }
         }
       } else if (v->type == V_RARR) {
-        for (int i = 0; i < v->size; i++) for (int j = i + 1; j < v->size; j++) {
+        for (int i = lo; i <= hi; i++) for (int j = i + 1; j <= hi; j++) {
           double *x = &st->rv[v->base + i], *y = &st->rv[v->base + j];
-          if ((asc && *x > *y) || (!asc && *x < *y)) { double t = *x; *x = *y; *y = t; }
+          if ((!desc && *x > *y) || (desc && *x < *y)) { double t = *x; *x = *y; *y = t; }
         }
       } else if (v->type == V_SARR) {
-        for (int i = 0; i < v->size; i++) for (int j = i + 1; j < v->size; j++) {
+        for (int i = lo; i <= hi; i++) for (int j = i + 1; j <= hi; j++) {
           const char *x = st->sv[v->base + i] ? st->sv[v->base + i] : "";
           const char *y = st->sv[v->base + j] ? st->sv[v->base + j] : "";
           int cmp = strcmp(x, y);
-          if ((asc && cmp > 0) || (!asc && cmp < 0)) { char *t = st->sv[v->base + i]; st->sv[v->base + i] = st->sv[v->base + j]; st->sv[v->base + j] = t; }
+          if ((!desc && cmp > 0) || (desc && cmp < 0)) { char *t = st->sv[v->base + i]; st->sv[v->base + i] = st->sv[v->base + j]; st->sv[v->base + j] = t; }
         }
       }
       return 0;
@@ -3522,7 +3532,7 @@ int ksp_prog_var_info(const KspProg *p, int sym, const char **name, int *type, i
 }
 int ksp_prog_find_var(const KspProg *p, const char *name) {
   if (!p || !name) return -1;
-  for (int i = 0; i < p->nvars; i++) if (!strcmp(p->vars[i].name, name)) return i;
+  for (int i = 0; i < p->nvars; i++) if (!_stricmp(p->vars[i].name, name)) return i;
   return -1;
 }
 const char *ksp_state_ui_label(const KspState *st, int sym) {
@@ -3625,7 +3635,7 @@ KspProg *ksp_compile(const char *source, char *err, int errcap) {
       int end = line + 1;
       while (end < p->nlines) { if (!strncmp(p->lines[end], "end function", 12)) break; end++; }
       int found = 0;
-      for (int k = 0; k < p->nfuncs; k++) if (!strcmp(p->funcs[k].name, nm)) { found = 1; break; }
+      for (int k = 0; k < p->nfuncs; k++) if (!_stricmp(p->funcs[k].name, nm)) { found = 1; break; }
       if (!found && *nm) {
         if (!grow((void **)&p->funcs, &p->capfuncs, p->nfuncs + 1, sizeof *p->funcs)) { free_prog(p); return NULL; }
         Func *nf = &p->funcs[p->nfuncs++];
@@ -3706,7 +3716,7 @@ KspProg *ksp_compile(const char *source, char *err, int errcap) {
       int start = line + 1, end = start;
       while (end < p->nlines) { if (!strncmp(p->lines[end], "end function", 12)) break; end++; }
       int fi = -1;
-      for (int k = 0; k < p->nfuncs; k++) if (!strcmp(p->funcs[k].name, nm)) { fi = k; break; }
+      for (int k = 0; k < p->nfuncs; k++) if (!_stricmp(p->funcs[k].name, nm)) { fi = k; break; }
       if (fi < 0) {
         if (!grow((void **)&p->funcs, &p->capfuncs, p->nfuncs + 1, sizeof *p->funcs)) { free_prog(p); return NULL; }
         fi = p->nfuncs++;
@@ -3871,8 +3881,17 @@ int ksp_state_apply_record(KspState *st, const char *text, int len) {
       char *ep; double d = strtod(val + i, &ep);
       if (ep == val + i) { i++; continue; }
       i = (int)(ep - val);
-      if (v->type == V_INT || v->type == V_IARR) st->iv[v->base + at] = (int)d;
-      else st->rv[v->base + at] = d;
+      if (v->type == V_INT || v->type == V_IARR) {
+        int iv = (int)d;
+        /* Persistent records for ui_menu controls store the selected item index, while the script
+           variable holds that item's value (menus often use -1 for Off or arbitrary ids). */
+        if (at == 0 && v->type == V_INT && v->is_ui && v->ui_kind == KSP_UI_MENU && st->ui) {
+          KspUiCtl *c = &st->ui[v - st->p->vars];
+          if (c->nitems > 0 && iv >= 0 && iv < c->nitems)
+            iv = (int)floor(c->item_value[iv] + 0.5);
+        }
+        st->iv[v->base + at] = iv;
+      } else st->rv[v->base + at] = d;
       at++;
     }
     if (at == 0) return 0;

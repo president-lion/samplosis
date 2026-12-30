@@ -165,6 +165,9 @@ typedef struct Nki {
 } Nki;
 
 static void nki_free(Nki *x);
+static int nki_script_text_ok(const char *s, uint32_t n);
+static void nki_add_script_rec(Nki *n, const char *s, uint32_t len, int script);
+static void k5_scan_controllers(Nki *n, const uint8_t *b, size_t len);
 
 static int nki_clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static double nki_clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -1343,19 +1346,41 @@ static void k2_parse_target_env(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
   }
 }
 
-/* K2-K4 XML scripts: <Scripts><Script><V name="sourceText" value="..."/> stored in slot order */
+/* K2-K4 XML scripts: <Scripts><Script><V name="sourceText" value="..."/> stored in slot order, with saved
+   persistent variable records as <V name="persistent_var_$name" value="..."/> beside the source */
 static void k2_parse_scripts(Nki *n, const KxDoc *d, int prg) {
   int scripts = kx_child(d, prg, "Scripts"), c;
   if (scripts < 0) return;
   for (c = d->el[scripts].first_child; c >= 0; c = d->el[c].next) {
     const char *src;
+    int slot, v;
     if (strcmp(kx_ename(d, c), "Script")) continue;
     src = kx_v(d, c, "sourceText");
     if (!src || !*src) continue;
     if (!nki_grow((void **)&n->scripts, &n->capscripts, n->nscripts + 1, sizeof *n->scripts)) return;
     n->scripts[n->nscripts] = nki_dup(src);
     if (!n->scripts[n->nscripts]) return;
-    n->nscripts++;
+    slot = n->nscripts++;
+    for (v = d->el[c].first_child; v >= 0; v = d->el[v].next) {
+      const char *vn, *val;
+      size_t nl, vl;
+      char *rec;
+      if (strcmp(kx_ename(d, v), "V")) continue;
+      vn = kx_attr(d, v, "name");
+      if (!vn || strncmp(vn, "persistent_var_", 15) || !strchr("$%~?!@", vn[15])) continue;
+      vn += 15;
+      val = kx_attr(d, v, "value");
+      if (!val) continue;
+      nl = strlen(vn); vl = strlen(val);
+      if (!nl) continue;
+      rec = malloc(nl + 1 + vl + 1);
+      if (!rec) return;
+      memcpy(rec, vn, nl + 1);
+      rec[nl] = ' ';
+      memcpy(rec + nl + 1, val, vl + 1);
+      nki_add_script_rec(n, rec, (uint32_t)(nl + 1 + vl), slot);
+      free(rec);
+    }
   }
 }
 
@@ -2484,9 +2509,75 @@ static int k4_parse_zones(K4Ctx *x, const uint8_t *body, size_t blen) {
   return 1;
 }
 
+/* Compact K4.2 stores up to five script slots inside the program private block, starting at offset 66:
+   each slot is version 0x60, a signed source length (-1 empty), the source, 7 flag bytes, two
+   length-prefixed strings, a count of saved persistent variable records, then a trailing flag byte. */
+static int k4_parse_scripts(Nki *n, const K4Struct *ps) {
+  const uint8_t *p; size_t at = 66, end; int slot;
+  if (!ps || !ps->priv || ps->privlen < 66 + 26) return 1;
+  p = ps->priv; end = ps->privlen;
+  for (slot = 0; slot < 5 && at + 6 <= end; slot++) {
+    int32_t slen, dl; size_t q; uint32_t nr, r;
+    int have_script = 0, script_idx = -1;
+    if (le16p(p + at) != 0x60) break;
+    slen = (int32_t)le32p(p + at + 2); q = at + 6;
+    if (slen < -1) break;
+    if (slen >= 0) {
+      if ((size_t)slen > end - q) break;
+      if (slen > 0 && nki_script_text_ok((const char *)(p + q), (uint32_t)slen)) {
+        if (nki_grow((void **)&n->scripts, &n->capscripts, n->nscripts + 1, sizeof *n->scripts)) {
+          char *copy = malloc((size_t)slen + 1);
+          if (copy) {
+            memcpy(copy, p + q, (size_t)slen); copy[slen] = 0;
+            n->scripts[n->nscripts++] = copy;
+            have_script = 1; script_idx = n->nscripts - 1;
+          }
+        }
+      }
+      q += (size_t)slen;
+    }
+    if (q + 7 > end) break;
+    q += 7;
+    for (int k = 0; k < 2; k++) {
+      if (q + 4 > end) goto slot_done;
+      dl = (int32_t)le32p(p + q); q += 4;
+      if (dl >= 0) { if ((size_t)dl > end - q) goto slot_done; q += (size_t)dl; }
+      else if (dl != -1) goto slot_done;
+    }
+    if (q + 4 > end) goto slot_done;
+    nr = le32p(p + q); q += 4;
+    if (nr > 4096) goto slot_done;
+    for (r = 0; r < nr; r++) {
+      uint32_t rl, i; int ok = 1;
+      if (q + 4 > end) goto slot_done;
+      rl = le32p(p + q); q += 4;
+      if (rl < 1 || (size_t)rl > end - q) goto slot_done;
+      for (i = 0; i < rl; i++) {
+        uint8_t c = p[q + i];
+        if (c == 0 || c == 127 || (c < 32 && c != '\t' && c != '\r' && c != '\n')) { ok = 0; break; }
+      }
+      if (ok && have_script && script_idx >= 0) {
+        uint8_t sig = p[q];
+        if (sig == '$' || sig == '%' || sig == '~' || sig == '?' || sig == '!' || sig == '@')
+          nki_add_script_rec(n, (const char *)(p + q), rl, script_idx);
+      }
+      q += rl;
+    }
+    if (q < end) q++;
+    if (have_script && script_idx >= 0)
+      k5_scan_controllers(n, (const uint8_t *)n->scripts[script_idx], (size_t)slen);
+    at = q;
+    continue;
+slot_done:
+    break;
+  }
+  return 1;
+}
+
 static int k4_parse_program(K4Ctx *x, const K4Struct *ps) {
   const uint8_t *gl = NULL, *zl = NULL; size_t gll = 0, zll = 0, q;
   if (!k4_parse_program_pub(x->n, ps)) return 0;
+  if (!k4_parse_scripts(x->n, ps)) return 0;
   for (q = 0; q + 6 <= ps->childlen;) {
     uint16_t cid = le16p(ps->child + q);
     uint32_t clen = le32p(ps->child + q + 2);
@@ -2732,7 +2823,7 @@ static int k5_dsin(Cur *c, K5Ctx *x, int depth) {
 
 static int k5_unpack_subtree(K5Ctx *x, char *why, int wcap) {
   Bl sub = x->sub;
-  uint8_t *heap = NULL; size_t heap_len = 0; int ok = 0;
+  uint8_t *heap = NULL, *oldheap = x->heap; size_t heap_len = 0; int ok = 0;
   if (sub.n < 5 || le32p(sub.p) != 1) { snprintf(why, (size_t)wcap, "its preset subtree is damaged"); return 0; }
   if (sub.p[4]) {
     uint32_t us, cs; size_t got = 0;
@@ -2779,11 +2870,12 @@ static int k5_unpack_subtree(K5Ctx *x, char *why, int wcap) {
     Cur c; Bl item;
     c.d = heap; c.n = heap_len; c.at = 0;
     if (!blk64(&c, &item)) { snprintf(why, (size_t)wcap, "its preset subtree is damaged"); goto done; }
-    x->recording_sub = 0;
-    if (!k5_hsin_item(item.p, item.n, x, 0) || !x->has_preset) {
+    x->recording_sub = 1; x->has_sub = 0; x->has_preset = 0;
+    if (!k5_hsin_item(item.p, item.n, x, 0) || (!x->has_preset && !x->has_sub)) {
       snprintf(why, (size_t)wcap, "its preset data is damaged"); goto done;
     }
     x->heap = heap; x->heap_len = heap_len; heap = NULL;
+    free(oldheap);
     ok = 1;
   }
 done:
@@ -2795,6 +2887,7 @@ done:
 typedef struct KPChunk {
   uint16_t id; int version, has_version, slot;
   Bl pub, priv;
+  const uint8_t *raw; size_t rawlen;
   struct KPChunk *ch; int nch, capch;
 } KPChunk;
 
@@ -2814,12 +2907,14 @@ static int kp_read_top_one(const uint8_t *b, size_t *pos, size_t end, KPChunk *c
 
 static int kp_struct(KPChunk *c, const uint8_t *b, size_t *pos, size_t end, int depth, long unstruct_hint) {
   uint8_t flag;
+  size_t start = *pos;
   if (depth > 32 || *pos >= end) return 0;
   flag = b[(*pos)++];
   if (!flag) {
     size_t n = unstruct_hint >= 0 ? (size_t)unstruct_hint : end - *pos;
     if (n > end - *pos) n = end - *pos;
     c->pub.p = b + *pos; c->pub.n = n; *pos += n;
+    c->raw = b + start; c->rawlen = *pos - start;
     return 1;
   }
   if (*pos + 2 > end) return 0;
@@ -2842,6 +2937,7 @@ static int kp_struct(KPChunk *c, const uint8_t *b, size_t *pos, size_t end, int 
       *dst = ch;
     }
   }
+  c->raw = b + start; c->rawlen = *pos - start;
   return 1;
 }
 
@@ -2876,7 +2972,7 @@ static int kp_fixed(KPChunk *c, const uint8_t *b, size_t *pos, size_t end, int d
 }
 
 static int kp_read_top_one(const uint8_t *b, size_t *pos, size_t end, KPChunk *c, int depth) {
-  uint32_t size; size_t os, oe, p;
+  uint32_t size; size_t os, oe, p, start = *pos;
   if (depth > 32 || *pos + 6 > end) return 0;
   c->id = le16p(b + *pos); size = le32p(b + *pos + 2); *pos += 6;
   os = *pos; if (size > end - os) return 0; oe = os + size; *pos = oe;
@@ -2907,8 +3003,27 @@ static int kp_read_top_one(const uint8_t *b, size_t *pos, size_t end, KPChunk *c
       }
       break;
     }
-    case 0x37: {                                     /* SLOT_LIST: count, a u32, then that many chunks */
-      uint32_t n, k; int bad = 0; p = os;
+    case 0x37: {                                     /* SLOT_LIST: 8-byte slot bit mask (or old count) + chunks */
+      uint32_t n, k; int bad = 0; uint64_t mask; p = os;
+      if (p + 8 > oe) { c->pub.p = b + os; c->pub.n = size; break; }
+      mask = le64u(b + p);
+      {
+        size_t q = p + 8;
+        for (k = 0; k < 64 && !bad; k++) {
+          KPChunk ch, *dst;
+          if (!(mask & (1ULL << k))) continue;
+          if (q >= oe) { bad = 1; break; }
+          memset(&ch, 0, sizeof ch);
+          if (!kp_read_top_one(b, &q, oe, &ch, depth + 1)) { kp_free(&ch); bad = 1; break; }
+          dst = kp_add(c);
+          if (!dst) { kp_free(&ch); bad = 1; break; }
+          *dst = ch;
+        }
+        if (!bad && q == oe) break;
+        for (k = 0; k < (uint32_t)c->nch; k++) kp_free(&c->ch[k]);
+        free(c->ch); c->ch = NULL; c->nch = c->capch = 0;
+      }
+      p = os;
       if (p + 8 > oe) { c->pub.p = b + os; c->pub.n = size; break; }
       n = le32p(b + p); p += 8;
       if (n == 0 || n > 64) { c->pub.p = b + os; c->pub.n = size; break; }
@@ -2957,6 +3072,7 @@ static int kp_read_top_one(const uint8_t *b, size_t *pos, size_t end, KPChunk *c
       c->pub.p = b + os; c->pub.n = size;
       break;
   }
+  c->raw = b + start; c->rawlen = *pos - start;
   return 1;
 }
 
@@ -3480,8 +3596,78 @@ static const KPChunk *k5_find_chunk(const KPChunk *c, int id, int id2) {
   return NULL;
 }
 
+static int k5_program_parse(Nki *n, const KPChunk *prog, char *why, int wcap) {
+  int k, j;
+  {
+    Rd r; char nm[256]; double all; uint32_t x32, dks; int8_t trans; float iv, ip, it;
+    r.p = prog->pub.p; r.n = prog->pub.n; r.at = 0; nm[0] = 0;
+    if (!rd_utf16(&r, nm, sizeof nm) || !rd_f64(&r, &all) || !rd_u8(&r, &x32)) { snprintf(why, (size_t)wcap, "its program is damaged"); return 0; }
+    trans = (int8_t)x32;
+    if (!rd_f32(&r, &iv) || !rd_f32(&r, &ip) || !rd_f32(&r, &it)) { snprintf(why, (size_t)wcap, "its program is damaged"); return 0; }
+    nki_copy(n->name, sizeof n->name, nm[0] ? nm : n->fallback_name);
+    n->prog_volume = isfinite(iv) && iv > 0 ? iv : 1;
+    n->prog_pan = isfinite(ip) ? ip : 0;
+    n->prog_tune = isfinite(it) && it > 0 ? it : 1;
+    n->transpose = (float)trans;
+    /* clip low/high velocity, low/high key; default key-switch; five u32 values; group solo */
+    {
+      uint32_t solo = 0;
+      if (rd_skip(&r, 4) && rd_u16(&r, &dks) && rd_skip(&r, 16) && rd_u8(&r, &solo)) {
+        n->group_solo = solo != 0;
+        if (dks <= 127) { n->sw_default = (int)dks; n->has_sw_default = 1; }
+      }
+    }
+    (void)all;
+  }
+  for (k = 0; k < prog->nch; k++) {
+    const KPChunk *ch = &prog->ch[k];
+    if (ch->id == 0x33) {
+      for (j = 0; j < ch->nch; j++) k5_group(n, &ch->ch[j], NULL);
+    } else if (ch->id == 0x34) {
+      for (j = 0; j < ch->nch; j++) k5_zone(n, &ch->ch[j]);
+    } else if (ch->id == 0x06) {
+      k5_script_pub(n, ch);
+    }
+  }
+  return 1;
+}
+
+static int k5_collect_programs(const KPChunk *c, const KPChunk ***arr, int *n, int *cap) {
+  int i;
+  if (c->id == 0x28) {
+    if (!nki_grow((void **)arr, cap, *n + 1, sizeof **arr)) return 0;
+    (*arr)[(*n)++] = c;
+    return 1;
+  }
+  if (c->id != 0x03 && c->id != 0x37 && c->id != 0x29 && c->id != 0x36) return 1;
+  for (i = 0; i < c->nch; i++) if (!k5_collect_programs(&c->ch[i], arr, n, cap)) return 0;
+  return 1;
+}
+
+static int k5_add_multi_part(Nki *parent, const KPChunk *fl, const KPChunk *prog, char *why, int wcap) {
+  Nki *sub = calloc(1, sizeof *sub), *na; int j;
+  if (!sub) { snprintf(why, (size_t)wcap, "out of memory"); return 0; }
+  sub->clip_lok = sub->clip_hik = sub->clip_lov = sub->clip_hiv = -1;
+  for (j = 0; j < 128; j++) sub->cc_init[j] = -1;
+  sub->prog_volume = 1; sub->prog_tune = 1;
+  sub->cancel = parent->cancel; sub->carg = parent->carg;
+  wcsncpy(sub->dir, parent->dir, NKI_WP - 1); sub->dir[NKI_WP - 1] = 0;
+  memcpy(sub->fallback_name, parent->fallback_name, sizeof sub->fallback_name);
+  nki_copy(sub->name, sizeof sub->name, parent->name);
+  if (fl && !k5_filelist(sub, fl)) { snprintf(why, (size_t)wcap, "its sample list is damaged"); nki_free(sub); free(sub); return 0; }
+  if (!k5_program_parse(sub, prog, why, wcap)) { nki_free(sub); free(sub); return 0; }
+  if (!sub->nz) { snprintf(why, (size_t)wcap, "it has no zones"); nki_free(sub); free(sub); return 0; }
+  na = realloc(parent->parts, (size_t)(parent->nparts + 1) * sizeof *na);
+  if (!na) { snprintf(why, (size_t)wcap, "out of memory"); nki_free(sub); free(sub); return 0; }
+  parent->parts = na;
+  parent->parts[parent->nparts++] = *sub;
+  free(sub);
+  return 1;
+}
+
 static int parse_k5(Nki *n, const uint8_t *file, size_t filelen, char *why, int wcap) {
-  K5Ctx x; Cur fc; Bl top; KPChunk *topch = NULL; int ntop = 0, captop = 0, i, pcount = 0, ok = 0;
+  K5Ctx x; Cur fc; Bl top; KPChunk *topch = NULL; const KPChunk **progs = NULL, *fl = NULL;
+  int ntop = 0, captop = 0, nprogs = 0, capprogs = 0, i, ok = 0, level;
   memset(&x, 0, sizeof x);
   x.dir = n->dir;
   fc.d = file; fc.n = filelen; fc.at = 0;
@@ -3489,10 +3675,12 @@ static int parse_k5(Nki *n, const uint8_t *file, size_t filelen, char *why, int 
   x.recording_sub = 1;
   if (!k5_hsin_item(top.p, top.n, &x, 0)) { snprintf(why, (size_t)wcap, "its container is damaged"); return 0; }
   if (!x.has_sub) { snprintf(why, (size_t)wcap, "it has no preset data"); return 0; }
-  if (!k5_unpack_subtree(&x, why, wcap)) goto done;
+  for (level = 0; level < 4; level++) {
+    if (!k5_unpack_subtree(&x, why, wcap)) goto done;
+    if (x.has_preset) break;
+    if (!x.has_sub) { snprintf(why, (size_t)wcap, "it has no preset data"); goto done; }
+  }
   if (!x.has_preset) { snprintf(why, (size_t)wcap, "it has no preset data"); goto done; }
-  k5_scan_scripts(n, x.preset.p, x.preset.n);
-  k5_scan_controllers(n, x.preset.p, x.preset.n);
   {
     const uint8_t *b = x.preset.p; size_t len = x.preset.n, pos = 0;
     while (pos < len) {
@@ -3503,57 +3691,25 @@ static int parse_k5(Nki *n, const uint8_t *file, size_t filelen, char *why, int 
       topch[ntop++] = c;
     }
   }
-  {
-    const KPChunk *fl = NULL;
-    for (i = 0; i < ntop && !fl; i++) fl = k5_find_chunk(&topch[i], 0x4b, 0x3d);
-    if (fl && !k5_filelist(n, fl)) { snprintf(why, (size_t)wcap, "its sample list is damaged"); goto done; }
+  for (i = 0; i < ntop && !fl; i++) fl = k5_find_chunk(&topch[i], 0x4b, 0x3d);
+  for (i = 0; i < ntop; i++) if (!k5_collect_programs(&topch[i], &progs, &nprogs, &capprogs)) {
+    snprintf(why, (size_t)wcap, "out of memory"); goto done;
   }
-  {
-    const KPChunk *prog = NULL; int k, j;
-    for (i = 0; i < ntop && !prog; i++) prog = k5_find_chunk(&topch[i], 0x28, -1);
-    if (prog) {
-    pcount++;
-    {
-      Rd r; char nm[256]; double all; uint32_t x32, dks; int8_t trans; float iv, ip, it;
-      r.p = prog->pub.p; r.n = prog->pub.n; r.at = 0; nm[0] = 0;
-      if (!rd_utf16(&r, nm, sizeof nm) || !rd_f64(&r, &all) || !rd_u8(&r, &x32)) { snprintf(why, (size_t)wcap, "its program is damaged"); goto done; }
-      trans = (int8_t)x32;
-      if (!rd_f32(&r, &iv) || !rd_f32(&r, &ip) || !rd_f32(&r, &it)) { snprintf(why, (size_t)wcap, "its program is damaged"); goto done; }
-      if (pcount == 1) {
-        nki_copy(n->name, sizeof n->name, nm[0] ? nm : n->fallback_name);
-        n->prog_volume = isfinite(iv) && iv > 0 ? iv : 1;
-        n->prog_pan = isfinite(ip) ? ip : 0;
-        n->prog_tune = isfinite(it) && it > 0 ? it : 1;
-        n->transpose = (float)trans;
-      }
-      /* clip low/high velocity, low/high key; default key-switch; five u32 values; group solo */
-      {
-        uint32_t solo = 0;
-        if (rd_skip(&r, 4) && rd_u16(&r, &dks) && rd_skip(&r, 16) && rd_u8(&r, &solo)) {
-          if (pcount == 1) {
-            n->group_solo = solo != 0;
-            if (dks <= 127) { n->sw_default = (int)dks; n->has_sw_default = 1; }
-          }
-        }
-      }
-      (void)all;
-    }
-    for (k = 0; k < prog->nch; k++) {
-      const KPChunk *ch = &prog->ch[k];
-      if (ch->id == 0x33) {
-        for (j = 0; j < ch->nch; j++) k5_group(n, &ch->ch[j], NULL);
-      } else if (ch->id == 0x34) {
-        for (j = 0; j < ch->nch; j++) k5_zone(n, &ch->ch[j]);
-      } else if (ch->id == 0x06) {
-        k5_script_pub(n, ch);
-      }
-    }
-    }
+  if (nprogs > 1) {
+    for (i = 0; i < nprogs; i++)
+      if (!k5_add_multi_part(n, fl, progs[i], why, wcap)) goto done;
+    ok = 1;
+    goto done;
   }
-  if (!pcount) { snprintf(why, (size_t)wcap, "it has no program"); goto done; }
+  k5_scan_scripts(n, x.preset.p, x.preset.n);
+  k5_scan_controllers(n, x.preset.p, x.preset.n);
+  if (fl && !k5_filelist(n, fl)) { snprintf(why, (size_t)wcap, "its sample list is damaged"); goto done; }
+  if (nprogs != 1) { snprintf(why, (size_t)wcap, "it has no program"); goto done; }
+  if (!k5_program_parse(n, progs[0], why, wcap)) goto done;
   if (!n->nz) { snprintf(why, (size_t)wcap, "it has no zones"); goto done; }
   ok = 1;
 done:
+  free(progs);
   for (i = 0; i < ntop; i++) kp_free(&topch[i]);
   free(topch);
   free(x.heap);
@@ -4439,7 +4595,7 @@ int sf_is_nki(const char *path, const uint8_t *head, size_t n) {
   };
   const char *dot = path ? strrchr(path, '.') : NULL;
   size_t i;
-  if (dot && !_stricmp(dot, ".nkm")) return k4_is_compact(head, n);
+  if (dot && !_stricmp(dot, ".nkm")) return k4_is_compact(head, n) || (n >= 16 && !memcmp(head + 12, "hsin", 4));
   if (dot && (!_stricmp(dot, ".nki") || !_stricmp(dot, ".nksn"))) return 1;
   if (n >= 16 && !memcmp(head, "/\\ NI FC MTD  /\\", 16)) return 1;
   if (n >= 16 && !memcmp(head + 12, "hsin", 4)) return 1;

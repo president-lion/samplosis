@@ -262,8 +262,10 @@ void sf_gig_free(SmpFont *f);
 /* sfsfz.c: fills f from an SFZ file (f->size, mtime and path set): 1 when it did; 0 with why (a reason to put in
    brackets) or -1 with why (the whole reason) when it can't. Main thread (it reads every sample file's header). */
 int sf_parse_sfz(SmpFont *f, const char *path, int (*cancel)(void *), void *carg, char *why, int wcap);
-/* an SFZ sample whose length isn't known until the loader decodes it (that length then counts) */
-#define SF_UNKNOWN_FRAMES (1u << 26)
+/* an SFZ sample whose length isn't known until the loader decodes it (that length then counts).
+   Kept near the uint32 limit so plain PCM files longer than 2^26 frames (e.g. concatenated
+   multi-take WAVs) still stream directly from their file instead of falling back to full decoding. */
+#define SF_UNKNOWN_FRAMES 0xFFFFFFF0u
 /* sfsfz.c: 1 when a file should be read as SFZ: its name ends .sfz, or its first bytes (head, n of them) are text with
    an SFZ header in them */
 int sf_is_sfz(const char *path, const uint8_t *head, size_t n);

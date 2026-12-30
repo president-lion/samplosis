@@ -215,7 +215,65 @@ end function
         assert gi("$b") == 4817285
         assert gi("$ok") == 111
         assert gi("$sum") == 1201
-        assert abs(gr("?nums", 0) - 1.5) < 1e-9 and abs(gr("?nums", 3) - 4.5) < 1e-9
+        assert abs(gr("?nums", 0) - 4.5) < 1e-9 and abs(gr("?nums", 3) - 1.5) < 1e-9
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_sort_direction_and_optional_range(lib):
+    """sort(array, direction): 0 is ascending, non-zero descending; optional from/to sort that inclusive
+    range only (Kontakt's arpeggiators rely on sort(..., 1) placing the played notes before trailing zeros)."""
+    source = """{ Compiled on test }
+on init
+  declare %desc[5] := (3, 0, 2, 0, 1)
+  declare %asc[5] := (3, 0, 2, 0, 1)
+  declare %rng[5] := (5, 4, 3, 2, 1)
+  sort(%desc, 1)
+  sort(%asc, 0)
+  sort(%rng, 0, 1, 3)
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        gi = lambda name, idx: lib.smp_ksp_get_int(st, name.encode(), idx)
+        assert [gi("%desc", i) for i in range(5)] == [3, 2, 1, 0, 0]
+        assert [gi("%asc", i) for i in range(5)] == [0, 0, 1, 2, 3]
+        assert [gi("%rng", i) for i in range(5)] == [5, 2, 3, 4, 1]
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_persistent_ui_menu_records_are_item_indices(lib):
+    """Kontakt saves a ui_menu's selected item index in persistent records; restoring it must map the index to
+    that menu item's value, including non-zero-based values such as -1 for Off."""
+    source = """{ Compiled on test }
+on init
+  declare ui_menu $mode
+  add_menu_item($mode, "Off", -1)
+  add_menu_item($mode, "---", 99)
+  add_menu_item($mode, "---", 99)
+  add_menu_item($mode, "Low", 10)
+  add_menu_item($mode, "High", 20)
+  declare $seen := 0
+end on
+on note
+  $seen := $mode
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_apply_record(st, b"$mode 4") == 1
+        assert lib.smp_ksp_get_int(st, b"$mode", 0) == 20
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert lib.smp_ksp_get_int(st, b"$seen", 0) == 20
+        assert lib.smp_ksp_apply_record(st, b"$mode 0") == 1
+        assert lib.smp_ksp_get_int(st, b"$mode", 0) == -1
     finally:
         lib.smp_ksp_state_free(st)
         lib.smp_ksp_free(p)
@@ -465,6 +523,64 @@ end on
     finally:
         lib.smp_ksp_state_free(st)
         lib.smp_ksp_free(p)
+
+
+def test_ksp_case_insensitive_variable_and_function_names(lib):
+    """Kontakt identifiers are case-insensitive: a UI variable declared as $Voices is the same as $voices."""
+    source = """{ Compiled on test }
+on init
+  declare ui_knob $Voices (1,8,1)
+  $voices := 1
+  declare $int_voices
+  declare $out
+  $Int_Voices := $voices
+end on
+function Bump
+  inc($OUT)
+end function
+on note
+  ignore_event($EVENT_ID)
+  call bump
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$Voices", 0) == 1
+        assert lib.smp_ksp_get_int(st, b"$int_voices", 0) == 1
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert lib.smp_ksp_get_int(st, b"$out", 0) == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_scripted_nki_incoming_event_id_and_custom_pars_reach_release(lib, tmp_path):
+    """A note-on and its release share $EVENT_ID, and custom event parameters set on the note remain readable
+    through %EVENT_PAR in the release callback."""
+    script = """{ Compiled on test }
+on init
+  declare $on_id
+  declare $ok
+end on
+on note
+  set_event_par($EVENT_ID, 0, 7)
+  ignore_event($EVENT_ID)
+  $on_id := $EVENT_ID
+end on
+on release
+  if ($EVENT_ID = $on_id and %EVENT_PAR[0] = 7)
+    $ok := 1
+    play_note($EVENT_NOTE, 100, 0, 0)
+  end if
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "EventPar", script)
+    x = _render(lib, nki, 0, tmp_path, "eventpar", secs=0.25,
+                events="midi 144 60 100 0\nmidi 128 60 0 2000\n")
+    assert float(np.max(np.abs(x[:1500]))) < 1e-4                # the note itself was ignored
+    assert float(np.max(np.abs(x[2000:]))) > 0.02                # the release callback played it
 
 
 def test_scripted_nki_multiple_slots_pgs_find_group_and_pgs_changed(lib, tmp_path):
@@ -2677,6 +2793,30 @@ end on
     x = _render(lib, nki, 0, tmp_path, "mode2_save", secs=0.12, events="midi 144 60 100 0\n")
     assert _rms(x) > 0.01
     assert (libdir / "Resources" / "data" / "a.nka").read_text().splitlines() == ["%a", "3", "4"]
+
+
+def test_old_xml_script_persistent_vars_restored(lib, tmp_path):
+    """Old K2-K4 XML <Script> blocks carry saved persistent_var_* values; they restore the script's saved state
+    instead of leaving its declared defaults."""
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare $off := 12
+  make_persistent($off)
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE + $off, $EVENT_VELOCITY, 0, -1)
+end on
+"""
+    xml = k2_xml("OldScriptPersist", groups=[k2_group(0, "g")],
+                 zones=[k2_zone(0, 0, key=60, lo=0, hi=127, root=60, frames=RATE // 2,
+                                file=k2path("", "a.wav"))],
+                 scripts=[(script, [("$off", "0")])])
+    p = write_k2(tmp_path / "OldScriptPersist.nki", xml)
+    x = _render(lib, p, 0, tmp_path, "old_script_persist", secs=0.18,
+                events="midi 144 60 100 0\nmidi 128 60 0 8000\n")
+    assert abs(_freq(x[int(0.02 * OUT):int(0.12 * OUT), 0], OUT) - 440.0) < 15.0
 
 
 def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):
