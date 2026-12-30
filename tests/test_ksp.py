@@ -8,7 +8,7 @@ import soundfile as sf
 from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub, pchunk, loop_array,
                       k2_xml, k2_group, k2_zone, write_k2, k2path, write_k5_nkm,
                       k42_scripted_program, k42_scripted_stream, k42_nkm_stream, k42_header, fastlz_literals,
-                      structured)
+                      structured, fixed_array, internal_mod_blob, external_mod_blob)
 from test_sf2 import sf_open, presets, regions
 from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
 
@@ -4656,3 +4656,98 @@ end on
     finally:
         lib.smp_ksp_state_free(st)
         lib.smp_ksp_free(p)
+
+
+FILTER_MOD_SCRIPT = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_FILTER,0,4,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_SUBTYPE,$FILTER_TYPE_SV_LP1,0,4,-1)
+  set_engine_par($ENGINE_PAR_CUTOFF,250000,0,4,-1)
+  set_engine_par($ENGINE_PAR_RESONANCE,0,0,4,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_BYPASS,0,0,4,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,350000)
+end on
+"""
+
+
+def _scripted_mod_nki(tmp_path, name, children):
+    inst = tmp_path / name / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    return write_k5_nki(inst / (name + ".nki"), name=name,
+                        groups=[(group_pub("G0"), children)],
+                        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                            num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=FILTER_MOD_SCRIPT)
+
+
+def test_scripted_nki_filter_envelope_and_external_cutoff_modulators(lib, tmp_path):
+    """A K5 group filter envelope opens a script-set group low-pass filter and decays it closed; an external
+    CC-to-cutoff modulator opens the same filter while the controller is raised."""
+    env = internal_mod_blob(attack=0, hold=0, decay=150, sustain=0, release=100, intensity=0.5,
+                            target="filterCutoff", source_name="ENV_AHDSR", source_index=2)
+    env_nki = _scripted_mod_nki(tmp_path, "FilterEnv",
+                                pchunk(0x3B, fixed_array([(0, 0x0D, env)])))
+    x = _render(lib, env_nki, 0, tmp_path, "filter_env", secs=0.35, events="midi 144 60 100 0\n")
+    early = _rms(x[int(0.02 * OUT):int(0.10 * OUT)])
+    late = _rms(x[int(0.24 * OUT):int(0.33 * OUT)])
+    assert early > 0.01 and early > late * 2.5, (early, late)
+
+    cc = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(4, "filterCutoff", 1.0, cc=1))]))
+    cc_nki = _scripted_mod_nki(tmp_path, "FilterCC", cc)
+    up = _render(lib, cc_nki, 0, tmp_path, "filter_cc_up", secs=0.2,
+                 events="midi 176 1 127 0\nmidi 144 60 100 0\n")
+    down = _render(lib, cc_nki, 0, tmp_path, "filter_cc_dn", secs=0.2,
+                   events="midi 176 1 0 0\nmidi 144 60 100 0\n")
+    up_r = _rms(up[int(0.03 * OUT):int(0.18 * OUT)])
+    down_r = _rms(down[int(0.03 * OUT):int(0.18 * OUT)])
+    assert up_r > 0.01 and up_r > down_r * 2.5, (up_r, down_r)
+
+
+def test_ksp_note_expressions_and_ump_per_note_controllers_shape_voices(lib, tmp_path):
+    """CLAP note expressions and external MIDI 2.0 per-note controllers shape the played voices directly:
+    volume/expression scale gain, pan offsets the stereo image, tuning bends the pitch, and UMP per-note bend applies."""
+    script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 180000)
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "NoteExpr", script)
+    base = _render(lib, nki, 0, tmp_path, "expr_base", secs=0.24, events="midi 144 60 100 0\n")
+    vol = _render(lib, nki, 0, tmp_path, "expr_vol", secs=0.24,
+                  events="expr 0 60 250000 0\nmidi 144 60 100 0\n")
+    ratio = _rms(vol) / _rms(base)
+    assert 0.18 < ratio < 0.35, ratio
+    tune = _render(lib, nki, 0, tmp_path, "expr_tune", secs=0.24,
+                   events="expr 2 60 2000000 0\nmidi 144 60 100 0\n")
+    seg = tune[int(0.04 * OUT):int(0.16 * OUT), 0]
+    assert abs(_freq(seg, OUT) - 440.0 * 2 ** (2.0 / 12.0)) < 12.0
+    pan = _render(lib, nki, 0, tmp_path, "expr_pan", secs=0.24,
+                  events="expr 1 60 0 0\nmidi 144 60 100 0\n")
+    lr = pan[int(0.02 * OUT):int(0.16 * OUT)]
+    assert np.sqrt(np.mean(lr[:, 0] ** 2)) > 0.01 and np.sqrt(np.mean(lr[:, 1] ** 2)) < 0.05 * np.sqrt(np.mean(lr[:, 0] ** 2))
+    bend = _render(lib, nki, 0, tmp_path, "ump_pbend", secs=0.24,
+                   events="ump %d %d 0\nmidi 144 60 100 0\n" % (
+                       (4 << 28) | (6 << 20) | (60 << 8), 0xC0000000))
+    seg = bend[int(0.04 * OUT):int(0.16 * OUT), 0]
+    assert abs(_freq(seg, OUT) - 440.0 * 2 ** (1.0 / 12.0)) < 12.0
+    expr = _render(lib, nki, 0, tmp_path, "expr_gain", secs=0.24,
+                   events="expr 4 60 300000 0\nmidi 144 60 100 0\n")
+    assert 0.22 < _rms(expr) / _rms(base) < 0.38
+    live = _render(lib, nki, 0, tmp_path, "expr_live", secs=0.24,
+                   events="midi 144 60 100 0\nexpr 4 60 200000 4800\n")
+    assert _rms(live[int(0.13 * OUT):int(0.22 * OUT)]) < 0.35 * _rms(live[int(0.02 * OUT):int(0.09 * OUT)])
+    vib = _render(lib, nki, 0, tmp_path, "expr_vib", secs=0.26,
+                  events="expr 3 60 1000000 0\nmidi 144 60 100 0\n")
+    seg = vib[int(0.01 * OUT):int(0.21 * OUT), 0]
+    zc = np.where(np.diff(np.signbit(seg)))[0]
+    freqs = OUT / np.diff(zc).astype(float)
+    assert np.max(freqs) - np.min(freqs) > 12.0
+    bright_nki = _scripted_mod_nki(tmp_path, "ExprBright", b"")
+    dark = _render(lib, bright_nki, 0, tmp_path, "bright_base", secs=0.18, events="midi 144 60 100 0\n")
+    bright = _render(lib, bright_nki, 0, tmp_path, "bright_on", secs=0.18,
+                     events="expr 5 60 1000000 0\nmidi 144 60 100 0\n")
+    assert _rms(bright) > _rms(dark) * 1.5, (_rms(bright), _rms(dark))

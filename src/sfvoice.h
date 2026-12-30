@@ -20,7 +20,12 @@ typedef struct SmpSfChan {
   int bend /* 0..16383, 8192 is the centre */, bend_range_cents, pressure, poly[128];
   int fine_cents, coarse_semis;          /* RPN 1 and RPN 2 */
   int keypan;                            /* 1: pan by key (the setting on, and the channel isn't playing drums) */
+  /* per-note controllers/expressions, indexed by MIDI key (neutral defaults set by smp_sf_chan_notes_reset):
+     volume offset in dB, pan offset in SF2 units, tuning cents, vibrato depth 0..1, expression gain 0..1,
+     brightness cutoff offset in cents */
+  float note_vol_db[128], note_pan[128], note_tune[128], note_vib[128], note_expr[128], note_bright[128];
 } SmpSfChan;
+void smp_sf_chan_notes_reset(SmpSfChan *c);   /* all per-note values to neutral (expression 1) */
 
 /* samples between control updates (envelopes, LFOs, modulators, filter coefficients) */
 #define SMP_SFV_CTL 32
@@ -56,7 +61,7 @@ typedef struct SmpSfVoice {
   double g[SMP_SF_NGEN], mod[SMP_SF_NGEN];
   double chan_tune;                      /* RPN fine and coarse tuning, in cents */
   /* what the generators work out to */
-  double cents0, ratio_k, atten_gain, pan_l, pan_r, rev_send, cho_send, q_lin, q_gain;
+  double cents0, ratio_k, atten_gain, pan_l, pan_r, note_pan, rev_send, cho_send, q_lin, q_gain;
   double cond_gain;                      /* the region conditions' fixed gain: crossfades, amp_veltrack and a release
                                             trigger's rt_decay, worked out at start (1 for the SF2 family) */
   double v_delay, v_attack, v_hold, v_decay, v_sus_db, v_release;       /* samples, and dB of attenuation */
@@ -79,7 +84,8 @@ typedef struct SmpSfVoice {
      held at its sustain point (held), samples into the segment (t), the value it set out from and its value now,
      each point's length in samples (its time and the controllers on it at note-on), and its depths now */
   int nfx, keydelta;                     /* keydelta: SFZ's CC140, set by the player after the start */
-  struct { int pt, held; double t, from, val, len[SMP_FLEX_PTS], depth[4], depth2; } fx[SMP_FLEX_MAX];
+  double nvib_phase, nvib_depth;         /* per-note vibrato from CLAP/MIDI 2.0 note expressions, 5 Hz */
+  struct { int pt, held; double t, from, val, len[SMP_FLEX_PTS], depth[5], depth2; } fx[SMP_FLEX_MAX];
   double level;                          /* the last envelope level times the attenuation, for stealing */
   /* kill: a linear fade */
   int killing; double fade, fade_step;

@@ -97,11 +97,12 @@ def k2_env_mod(target="volume", attack=10.0, hold=0.0, decay=100.0, sustain=0.5,
             % (target, attack, hold, decay, sustain, release, note_off_less))
 
 
-def k2_ext_mod(source="velocity", target="volume", intensity="1."):
+def k2_ext_mod(source="velocity", target="volume", intensity="1.", cc=None):
+    extra = '<V name="ccNumber" value="%d"/>' % cc if cc is not None else ""
     return ('<K2_ExtMod index="0" version="1.0"><Targets><Target index="0">'
             '<V name="target" value="%s"/><V name="intensity" value="%s"/></Target></Targets>'
-            '<V name="source" value="%s"/><V name="bypass" value="no"/></K2_ExtMod>'
-            % (target, intensity, source))
+            '<V name="source" value="%s"/><V name="bypass" value="no"/>%s</K2_ExtMod>'
+            % (target, intensity, source, extra))
 
 
 def k2_zone(group=0, index=0, key=60, lo=None, hi=None, vel=(0, 127), root=60, vol="1.", pan="0.", tune="1.",
@@ -260,22 +261,43 @@ def fixed_array(items, slots=16):
     return out
 
 
-def internal_mod_blob(attack=10.0, hold=20.0, decay=100.0, sustain=0.5, release=50.0, intensity=1.0):
-    # first modulated parameter: volume
-    b1 = u32(1) + ascii_u32("volume") + f32(intensity) + u16(0xFFFF) + bytes([0x10]) + struct.pack("<h", 0)
-    b1 += ascii_u32("ENV_AHDSR_VOLUME") + b"\x00"            # no modulation shaper
+def internal_mod_blob(attack=10.0, hold=20.0, decay=100.0, sustain=0.5, release=50.0, intensity=1.0,
+                      target="volume", source_name="ENV_AHDSR", source_index=0, flags=0x10,
+                      curve=-0.332, ahd=False, dbd=None):
+    # first modulated parameter; envelope block2 offsets 34..58
+    b1 = u32(1) + ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
+    b1 += ascii_u32(source_name + "_" + target.upper()) + b"\x00"   # description, no modulation shaper
     trailer_off = len(b1)
-    b1 += bytes([1, 0, 1]) + bytes(5) + ascii_u32("ENV_AHDSR") + u32(0)
+    b1 += bytes([1, 0, 1]) + bytes(5) + ascii_u32(source_name) + u32(source_index)
     assert len(b1) > trailer_off
-    b2 = bytes(34) + f32(-0.332) + f32(attack) + f32(decay) + f32(hold) + f32(release) + f32(sustain) + b"\x00"
+    if dbd is not None:
+        d1, br, d2 = dbd
+        b2 = bytes(34) + f32(d1) + f32(br) + f32(d2) + bytes(20)
+    else:
+        b2 = bytes(34) + f32(curve) + f32(attack) + f32(decay) + f32(hold) + f32(release) + f32(sustain)
+        b2 += bytes([1 if ahd else 0])
     assert len(b2) >= 59
     pub = b"\x01" + u16(0x80) + u32(len(b1)) + b1 + u32(0) + u32(len(b2)) + b2
     return pub
 
 
-def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None):
+def internal_lfo_blob(target="pitch", wave=0, freq=1.0, delay=0.0, phase=0.0, intensity=1.0, flags=0x10,
+                      source_name="LFO_SINE", description=None):
+    b1 = u32(1) + ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
+    b1 += ascii_u32(description or (source_name + "_" + target.upper())) + b"\x00"
+    b1 += bytes([1, 0, 1]) + bytes(5) + ascii_u32(source_name) + u32(1)
+    b2 = bytearray(56)
+    struct.pack_into("<I", b2, 9, wave)
+    struct.pack_into("<f", b2, 13, delay)
+    struct.pack_into("<f", b2, 17, freq)
+    struct.pack_into("<f", b2, 25, phase)
+    pub = b"\x01" + u16(0x80) + u32(len(b1)) + b1 + u32(0) + u32(len(b2)) + bytes(b2)
+    return pub
+
+
+def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None, flags=0x10):
     # block: count, first modulated parameter, source
-    blk = u32(1) + ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([0x10]) + struct.pack("<h", 0)
+    blk = u32(1) + ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
     blk += ascii_u32("VEL_VOLUME") + b"\x00"                 # no modulation shaper
     blk += ascii_u32("SRC") + u32(1) + u32(source_type)
     if source_type == 4:
@@ -1859,4 +1881,244 @@ def test_nki_full_library_plain_nkx_resource_archive(lib, tmp_path):
         lib.smp_sf_close(f)
 
 
+def _mod_nki(tmp_path, name, children, secs=2.0, root=69, script=None):
+    inst = tmp_path / name / "Instruments"
+    inst.mkdir(parents=True)
+    n = int(RATE * secs)
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    groups = [(group_pub("G0"), children)]
+    zones = [(0, zone_pub(root_key=root, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                          num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))]
+    return write_k5_nki(inst / (name + ".nki"), name=name, groups=groups, zones=zones,
+                        files=["a.wav"], script=script)
+
+
+def test_nki_k5_envelopes_lfos_and_external_modulators(lib, tmp_path):
+    """K5 internal pitch/cutoff/pan envelopes and LFOs become playable SFZ flex envelopes/LFOs, and external
+    velocity/CC/key modulators become the matching SFZ modulators."""
+    # pitch envelope: +1 octave at note-on, decaying to the root over 0.25 s
+    env = internal_mod_blob(attack=0, hold=0, decay=250, sustain=0, release=200, intensity=1.0,
+                            target="pitch", source_name="ENV_AHDSR", source_index=2)
+    p = _mod_nki(tmp_path, "PitchEnv", pchunk(0x3B, fixed_array([(0, 0x0D, env)])))
+    f = opened(lib, p)
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)
+        assert r[0].cond.nflex == 1
+        x, nv = note(lib, f, 69, n=int(0.8 * OUT))
+        assert nv == 1
+        early = peak_hz(x[int(0.015 * OUT):int(0.10 * OUT), 0], OUT)
+        late = peak_hz(x[int(0.35 * OUT):int(0.65 * OUT), 0], OUT)
+        assert early > 620, early
+        assert abs(late - 440) < 12, late
+    finally:
+        lib.smp_sf_close(f)
+
+    # pitch LFO: square 2 Hz, half-octave intensity: +600 cents then -600 cents
+    lfo = internal_lfo_blob("pitch", wave=1, freq=2.0, intensity=0.5)
+    p = _mod_nki(tmp_path, "PitchLfo", pchunk(0x3B, fixed_array([(0, 0x0D, lfo)])))
+    f = opened(lib, p)
+    try:
+        assert ignored(lib, f) == (0, "")
+        assert regions(lib, f, 0)[0].cond.nflex == 1
+        x, _ = note(lib, f, 69, n=int(0.8 * OUT))
+        up = peak_hz(x[int(0.04 * OUT):int(0.19 * OUT), 0], OUT)
+        down = peak_hz(x[int(0.30 * OUT):int(0.45 * OUT), 0], OUT)
+        assert abs(up - 440 * 2 ** 0.5) < 18, up
+        assert abs(down - 440 / 2 ** 0.5) < 18, down
+    finally:
+        lib.smp_sf_close(f)
+
+    # volume LFO: square 2 Hz, intensity 0.5 -> 0 dB on the positive half, -6.02 dB on the negative half
+    vlfo = internal_lfo_blob("volume", wave=1, freq=2.0, intensity=0.5)
+    p = _mod_nki(tmp_path, "VolLfo", pchunk(0x3B, fixed_array([(0, 0x0D, vlfo)])))
+    f = opened(lib, p)
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)
+        assert r[0].cond.nflex == 1
+        x, _ = note(lib, f, 69, n=int(0.8 * OUT))
+        hi = float(np.sqrt(np.mean(x[int(0.04 * OUT):int(0.19 * OUT), 0] ** 2)))
+        lo = float(np.sqrt(np.mean(x[int(0.30 * OUT):int(0.45 * OUT), 0] ** 2)))
+        assert 0.42 < lo / hi < 0.60, lo / hi
+    finally:
+        lib.smp_sf_close(f)
+
+    # pan LFO: square 2 Hz, half-scale shifts the stereo image right then left
+    plfo = internal_lfo_blob("pan", wave=1, freq=2.0, intensity=0.5)
+    p = _mod_nki(tmp_path, "PanLfo", pchunk(0x3B, fixed_array([(0, 0x0D, plfo)])))
+    f = opened(lib, p)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, _ = note(lib, f, 69, n=int(0.8 * OUT))
+        a = x[int(0.04 * OUT):int(0.19 * OUT)]
+        b = x[int(0.30 * OUT):int(0.45 * OUT)]
+        ar = [float(np.sqrt(np.mean(c ** 2))) for c in (a[:, 0], a[:, 1])]
+        br = [float(np.sqrt(np.mean(c ** 2))) for c in (b[:, 0], b[:, 1])]
+        assert ar[1] > ar[0] * 2 and br[0] > br[1] * 2, (ar, br)
+    finally:
+        lib.smp_sf_close(f)
+
+    # external modulators: cutoff velocity/CC/key-position, pitch velocity/CC, pan CC and AHDSR CC
+    ext = pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(6, "filterCutoff", 0.5)),
+        (1, 0x0C, external_mod_blob(4, "filterCutoff", 1.0, cc=1)),
+        (2, 0x0C, external_mod_blob(5, "filterCutoff", 0.5)),
+        (3, 0x0C, external_mod_blob(6, "pitch", 0.5)),
+        (4, 0x0C, external_mod_blob(4, "pitch", 0.5, cc=2)),
+        (5, 0x0C, external_mod_blob(4, "pan", 0.5, cc=3)),
+        (6, 0x0C, external_mod_blob(4, "ahdsr_attack", 1.0, cc=16)),
+    ], slots=32))
+    p = _mod_nki(tmp_path, "ExtMods", ext)
+    f = opened(lib, p)
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)[0]
+        ms = [(r.imod[i].src, r.imod[i].dest, r.imod[i].amount) for i in range(r.nimod)]
+        assert any(dest == 8 and src == 0x0002 and amt == 4800 for src, dest, amt in ms), ms
+        assert any(dest == 8 and (src & 0x7F) == 1 and amt == 9600 for src, dest, amt in ms), ms
+        assert any(dest == 8 and src == 0x0003 and amt == 6400 for src, dest, amt in ms), ms
+        assert any(dest == 59 and src == 0x0002 and amt == 600 for src, dest, amt in ms), ms
+        assert any(dest == 59 and (src & 0x7F) == 2 and amt == 600 for src, dest, amt in ms), ms
+        assert any(dest == 17 and (src & 0x7F) == 3 and amt == 250 for src, dest, amt in ms), ms
+        assert any(dest == 34 and (src & 0x7F) == 16 for src, dest, amt in ms), ms
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k2_xml_pitch_envelope_lfo_and_filter_mods(lib, tmp_path):
+    """Old K2 XML pitch envelope/LFOs and external cutoff/pan/CC modulators map to the same SFZ modulators."""
+    write_wav(tmp_path / "a.wav", sine(RATE * 2, 440.0))
+    intmods = [
+        k2_env_mod("pitch", 0, 0, 250, 0, 200),
+        k2_env_mod("filterCutoff", 0, 0, 100, 0.5, 100),
+        ('<K2_IntMod index="2" version="0.60"><Targets><Target index="0">'
+         '<V name="target" value="pan"/><V name="intensity" value="0.5"/></Target></Targets>'
+         '<V name="bypass" value="no"/><V name="frequency" value="2."/>'
+         '<LFO type="square" version="0.50"><V name="delay" value="0."/></LFO></K2_IntMod>'),
+    ]
+    extmods = [k2_ext_mod("velocity", "filterCutoff", "0.5"),
+               k2_ext_mod("keyPosition", "filterCutoff", "0.5"),
+               k2_ext_mod("midiCC", "pan", "0.5", cc=1)]
+    g = k2_group(0, "g", intmods=intmods, extmods=extmods)
+    z = k2_zone(0, 0, key=69, lo=0, hi=127, root=69, frames=RATE * 2, file=k2path("Samples", "a.wav"))
+    p = write_k2(tmp_path / "OldMods.nki", k2_xml("OldMods", groups=[g], zones=[z]))
+    f = opened(lib, p)
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)[0]
+        assert r.cond.nflex == 3
+        ms = [(r.imod[i].src, r.imod[i].dest, r.imod[i].amount) for i in range(r.nimod)]
+        assert any(dest == 8 and src == 0x0002 and amt == 4800 for src, dest, amt in ms), ms
+        assert any(dest == 8 and src == 0x0003 and amt == 6400 for src, dest, amt in ms), ms
+        assert any(dest == 17 and (src & 0x7F) == 1 for src, dest, amt in ms), ms
+        x, nv = note(lib, f, 69, n=int(0.8 * OUT))
+        assert nv == 1
+        early = peak_hz(x[int(0.015 * OUT):int(0.10 * OUT), 0], OUT)
+        late = peak_hz(x[int(0.35 * OUT):int(0.65 * OUT), 0], OUT)
+        assert early > 620 and abs(late - 440) < 12
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k42_compact_lfo_and_cutoff_modulators(lib, tmp_path):
+    """The Kontakt 4.2 compact parser shares the K5 modulator reader: pitch LFO and external cutoff modulators."""
+    write_wav(tmp_path / "sine.wav", sine(RATE * 2, 440.0))
+    gchildren = pchunk(0x3B, fixed_array([(0, 0x0D, internal_lfo_blob("pitch", wave=1, freq=2.0, intensity=0.5))]))
+    gchildren += pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(4, "filterCutoff", 1.0, cc=1)),
+        (1, 0x0C, external_mod_blob(5, "filterCutoff", 0.5)),
+    ], slots=32))
+    stream = k42_stream(
+        "CompactMods",
+        groups=[(group_pub("g"), gchildren)],
+        zones=[(0, zone_pub(root_key=69, low_key=0, high_key=127, num_frames=RATE * 2, filename_id=0,
+                            version=0x93), pchunk(0x39, loop_array(0)))],
+        files=["sine.wav"])
+    p = tmp_path / "CompactMods.nki"
+    p.write_bytes(k42_standalone(stream))
+    f = opened(lib, str(p))
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)[0]
+        assert r.cond.nflex == 1
+        ms = [(r.imod[i].src, r.imod[i].dest, r.imod[i].amount) for i in range(r.nimod)]
+        assert any(dest == 8 and (src & 0x7F) == 1 and amt == 9600 for src, dest, amt in ms), ms
+        assert any(dest == 8 and src == 0x0003 and amt == 6400 for src, dest, amt in ms), ms
+        x, nv = note(lib, f, 69, n=int(0.8 * OUT))
+        assert nv == 1
+        up = peak_hz(x[int(0.04 * OUT):int(0.19 * OUT), 0], OUT)
+        down = peak_hz(x[int(0.30 * OUT):int(0.45 * OUT), 0], OUT)
+        assert abs(up - 440 * 2 ** 0.5) < 18 and abs(down - 440 / 2 ** 0.5) < 18
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k1_niss_pitch_envelope_lfo_and_filter_mods(lib, tmp_path):
+    """Kontakt 1 NiSS XML pitch envelope/pan LFO and key-position-to-cutoff modulator map to playable SFZ mods."""
+    write_wav(tmp_path / "a.wav", sine(RATE * 2, 440.0))
+    xml = '''<?xml version="1.0"?>
+<NiSS_Program index="0" name="OldMods" version="0.60">
+  <Parameters>
+    <V name="masterVolume" value="1"/><V name="masterPan" value="0"/><V name="masterTune" value="1"/>
+    <V name="lowVelocity" value="1"/><V name="highVelocity" value="127"/><V name="lowKey" value="0"/><V name="highKey" value="127"/>
+  </Parameters>
+  <Groups>
+    <NiSS_Group index="0" name="g" version="0.60">
+      <Parameters>
+        <V name="volume" value="1"/><V name="pan" value="0"/><V name="tune" value="1"/>
+        <V name="keyTracking" value="yes"/><V name="reverse" value="no"/><V name="releaseTrigger" value="no"/>
+        <V name="m_bMuted" value="no"/><V name="m_bSolo" value="no"/><V name="voiceGroup" value="-1"/>
+      </Parameters>
+      <GroupStart><StartCriteria index="0" version="0.70"/></GroupStart>
+      <IntModulators>
+        <NiSS_IntMod index="0" version="0.50">
+          <V name="target" value="pitch"/><V name="intensity" value="1"/><V name="bypass" value="no"/>
+          <Envelope type="ahdsr" version="0.60">
+            <V name="atkCurving" value="0"/><V name="attack" value="0"/><V name="decay" value="250"/>
+            <V name="hold" value="0"/><V name="release" value="200"/><V name="sustain" value="0"/>
+          </Envelope>
+        </NiSS_IntMod>
+        <NiSS_IntMod index="1" version="0.50">
+          <V name="target" value="pan"/><V name="intensity" value="0.5"/><V name="bypass" value="no"/>
+          <V name="frequency" value="2"/><V name="retrigger" value="yes"/>
+          <LFO type="square" version="0.50"><V name="delay" value="0"/></LFO>
+        </NiSS_IntMod>
+      </IntModulators>
+      <ExtModulators>
+        <NiSS_ExtMod index="0" version="0.80">
+          <V name="target" value="filterCutoff"/><V name="intensity" value="0.5"/>
+          <V name="bypass" value="no"/><V name="source" value="keyPosition"/>
+        </NiSS_ExtMod>
+      </ExtModulators>
+    </NiSS_Group>
+  </Groups>
+  <Zones>
+    <NiSS_Zone index="0" groupIdx="0" version="0.60">
+      <Parameters>
+        <V name="sampleStart" value="0"/><V name="sampleEnd" value="0"/>
+        <V name="lowVelocity" value="1"/><V name="highVelocity" value="127"/>
+        <V name="lowKey" value="0"/><V name="highKey" value="127"/>
+        <V name="rootKey" value="69"/><V name="zoneVolume" value="1"/>
+        <V name="zonePan" value="0"/><V name="zoneTune" value="1"/>
+      </Parameters>
+      <Loops/><Sample><V name="file" value="a.wav"/></Sample>
+    </NiSS_Zone>
+  </Zones>
+</NiSS_Program>'''
+    p = write_k1(tmp_path / "OldMods.nki", xml)
+    f = opened(lib, str(p))
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)[0]
+        assert r.cond.nflex == 2
+        ms = [(r.imod[i].src, r.imod[i].dest, r.imod[i].amount) for i in range(r.nimod)]
+        assert any(dest == 8 and src == 0x0003 and amt == 6400 for src, dest, amt in ms), ms
+        x, nv = note(lib, f, 69, n=int(0.8 * OUT))
+        assert nv == 1
+        early = peak_hz(x[int(0.015 * OUT):int(0.10 * OUT), 0], OUT)
+        late = peak_hz(x[int(0.35 * OUT):int(0.65 * OUT), 0], OUT)
+        assert early > 620 and abs(late - 440) < 12
+    finally:
+        lib.smp_sf_close(f)
 

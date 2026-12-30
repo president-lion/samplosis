@@ -40,6 +40,14 @@ enum { E_DELAY, E_ATTACK, E_HOLD, E_DECAY, E_SUSTAIN, E_RELEASE, E_DONE };
 #define FLOOR_DB (-ENV_DB)
 
 static double clampd(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
+void smp_sf_chan_notes_reset(SmpSfChan *c) {
+  int i;
+  if (!c) return;
+  for (i = 0; i < 128; i++) {
+    c->note_vol_db[i] = 0; c->note_pan[i] = 0; c->note_tune[i] = 0;
+    c->note_vib[i] = 0; c->note_expr[i] = 1; c->note_bright[i] = 0;
+  }
+}
 
 /* timecents to samples, limited to lo..hi timecents: -12000 is the shortest the spec allows (about 1 ms);
    the upper limit is 5000 for delays and holds (after the key scaling) and 8000 for the rest, as the spec's
@@ -261,12 +269,12 @@ static void fx_depths(SmpSfVoice *v, const SmpSfChan *c) {
   int k, j;
   for (k = 0; k < v->nfx; k++) {
     const SmpSfFlexEg *g = &v->reg->cond.flex[k];
-    for (j = 0; j < 4; j++) v->fx[k].depth[j] = g->depth[j];
+    for (j = 0; j < 5; j++) v->fx[k].depth[j] = g->depth[j];
     v->fx[k].depth2 = g->depth2;
     for (j = 0; j < g->ndm; j++) {          /* CC140 is ARIA's key delta (semitones from the last note), 141 its size */
-      int n = g->dm[j].cc;
+      int n = g->dm[j].cc, tg = g->dm[j].target;
       double x = n < 128 ? c->cc[n] / 127.0 : n == 140 ? v->keydelta : abs(v->keydelta);
-      v->fx[k].depth[g->dm[j].target & 3] += g->dm[j].amount * x;
+      if (tg >= 0 && tg < 5) v->fx[k].depth[tg] += g->dm[j].amount * x;
     }
     if (g->kind == 1) {                 /* an LFO's rate, live */
       double f = g->freq;
@@ -277,7 +285,7 @@ static void fx_depths(SmpSfVoice *v, const SmpSfChan *c) {
     if (g->kind == 2) v->fx[k].val = c->cc[g->cc & 127] / 127.0;   /* a controller as the source */
     if (v->lmod && g->dsmod) {          /* a Decent Sampler modulator: on or off, and its amount, live */
       double s = v->lmod[(g->dsmod - 1) * SF_MP_N + SF_MP_ENABLED];
-      for (j = 0; j < 4; j++) v->fx[k].depth[j] *= s;
+      for (j = 0; j < 5; j++) v->fx[k].depth[j] *= s;
       v->fx[k].depth2 *= s;
     }
   }
@@ -314,18 +322,31 @@ static void fx_start(SmpSfVoice *v, const SmpSfChan *c) {
   }
 }
 
-/* their sum on pitch (cents), cutoff (cents), volume (dB) and amplitude (a factor) */
-static void fx_sum(const SmpSfVoice *v, double *pitch, double *cutoff, double *cutoff2, double *gain) {
+/* their sum on pitch (cents), cutoff (cents), volume (dB), amplitude (a factor) and pan (SF2 units) */
+static void fx_sum(const SmpSfVoice *v, double *pitch, double *cutoff, double *cutoff2, double *gain, double *pan) {
   int k;
   double db = 0, amp = 1;
-  *pitch = *cutoff = *cutoff2 = 0;
+  *pitch = *cutoff = *cutoff2 = *pan = 0;
   for (k = 0; k < v->nfx; k++) {
+    const SmpSfFlexEg *g = &v->reg->cond.flex[k];
     double x = v->fx[k].val;
     *pitch += x * v->fx[k].depth[SMP_FX_PITCH];
     *cutoff += x * v->fx[k].depth[SMP_FX_CUTOFF];
     *cutoff2 += x * v->fx[k].depth2;
-    db += x * v->fx[k].depth[SMP_FX_VOLUME];
+    if (g->kind == 1 && g->unipolar) {         /* Kontakt-style volume LFO: only attenuation, wave peak is 0 dB */
+      double fade = 1.0, w;
+      if (v->fx[k].len[0] > 0 && v->fx[k].from <= v->fx[k].len[0]) continue;   /* delay: no modulation */
+      if (v->fx[k].len[1] > 0) {
+        double e = (v->fx[k].from - v->fx[k].len[0]) / v->fx[k].len[1];
+        fade = e < 0 ? 0 : e > 1 ? 1 : e;
+      }
+      if (fade <= 0) continue;
+      w = x / fade;                            /* the wave before the fade scaled it: map then fade the modulation */
+      if (g->unipolar == 2) w = -w;
+      db += (w * 0.5 - 0.5) * fabs(v->fx[k].depth[SMP_FX_VOLUME]) * fade;
+    } else db += x * v->fx[k].depth[SMP_FX_VOLUME];
     amp *= 1 + x * v->fx[k].depth[SMP_FX_AMPLITUDE] / 100;
+    *pan += x * v->fx[k].depth[SMP_FX_PAN] * 5.0;   /* percent -> SF2 pan units */
   }
   *gain = (amp > 0 ? amp : 0) * (db != 0 ? pow(10.0, clampd(db, -144, 24) / 20) : 1);
 }
@@ -340,13 +361,15 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
   add_mods(v->mod, r->imod, r->nimod, &m, !isnan(r->cond.amp_veltrack));   /* set: the default is replaced */
   add_mods(v->mod, r->pmod, r->npmod, &m, !isnan(r->cond.amp_veltrack));
   for (i = 0; i < SMP_SF_NGEN; i++) g[i] = r->gen[i] + v->mod[i];
+  g[G_FC] += c->note_bright[v->key & 127];
 
   /* Pitch, in cents from the sample as recorded. The channel's pitch bend is not added here: it comes through
      the default pitch wheel modulator (to G_PITCH, 12700 cents scaled by the pitch wheel sensitivity, which is
-     the channel's bend range). RPN fine and coarse tuning are added directly. */
+     the channel's bend range). RPN fine and coarse tuning, and per-note tuning, are added directly. */
   v->chan_tune = c->fine_cents + 100.0 * c->coarse_semis;
   v->cents0 = (v->pkey - v->root) * g[G_SCALE] + 100.0 * g[G_COARSE] + g[G_FINE] + v->correction +
-              g[G_PITCH] + v->chan_tune + 100.0 * v->transpose + v->rnd_cents + (v->lcents ? *v->lcents : 0);
+              g[G_PITCH] + v->chan_tune + 100.0 * v->transpose + v->rnd_cents +
+              c->note_tune[v->key & 127] + (v->lcents ? *v->lcents : 0);
   v->ratio_k = v->srate / rate;
 
   /* gain: initialAttenuation times the EMU factor, plus the modulators' attenuation (velocity, CC7, CC11). SF2
@@ -364,8 +387,12 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
     v->atten_gain *= r->cond.xf_cccurve == 1 ? x : sqrt(x);
   }
   if (v->lgain) v->atten_gain *= *v->lgain > 0 ? *v->lgain : 0;    /* a Decent Sampler knob's layer gain */
+  v->atten_gain *= pow(10.0, clampd(c->note_vol_db[v->key & 127], -144, 24) / 20.0) *
+                   clampd(c->note_expr[v->key & 127], 0, 1);
   {
-    double pan = g[G_PAN], th;
+    double pan, th;
+    v->note_pan = clampd(c->note_pan[v->key & 127], -500, 500);
+    pan = g[G_PAN] + v->note_pan;
     if (c->keypan && r->gen[G_SCALE] != 0) pan += 500 * smp_key_pan(v->key);   /* by key: not a region that
                                                                              doesn't follow the key (a drum) */
     th = (clampd(pan, -500, 500) + 500) / 1000.0 * (PI / 2);   /* constant power, -3 dB each at 0 */
@@ -375,6 +402,7 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
   }
   v->rev_send = clampd(g[G_REVERB], 0, 1000) / 1000.0;
   v->cho_send = clampd(g[G_CHORUS], 0, 1000) / 1000.0;
+  v->nvib_depth = c->note_vib[v->key & 127];
 
   /* The filter's Q, as SF2.04 defines initialFilterQ: the height in cB of the resonance above the DC gain, and 0
      or less is not resonant. Q is chosen so the response's peak is exactly that high: for a 2-pole lowpass the
@@ -593,15 +621,28 @@ static void control(SmpSfVoice *v) {
   if (v->venv.stage == E_DONE) v->ending = 1;    /* this stretch fades to 0, then the voice ends */
 
   me = menv_out(&v->menv);
+  if (v->nvib_depth > 0) {
+    v->nvib_phase += 5.0 * SMP_SFV_CTL / v->rate;
+    v->nvib_phase -= floor(v->nvib_phase);
+  }
   cents = v->cents0 + me * g[G_MODENV_PITCH] + v->modlfo.val * g[G_MODLFO_PITCH] +
-          v->viblfo.val * g[G_VIBLFO_PITCH];
+          v->viblfo.val * g[G_VIBLFO_PITCH] +
+          (v->nvib_depth > 0 ? sin(2 * PI * v->nvib_phase) * 50.0 * v->nvib_depth : 0.0);
   ratio = pow(2.0, cents / 1200.0) * v->ratio_k;
   amp = venv_amp(&v->venv);
   gain = amp * v->atten_gain * pow(10.0, v->modlfo.val * g[G_MODLFO_VOL] / 200.0);
-  if (v->nfx) {                   /* the flex envelopes on pitch, cutoff and level */
+  double fpan = 0, pl = v->pan_l, pr = v->pan_r;
+  if (v->nfx) {                   /* the flex envelopes/LFOs on pitch, cutoff, level and pan */
     double fp, fc, fc2, fg;
-    fx_sum(v, &fp, &fc, &fc2, &fg);
+    fx_sum(v, &fp, &fc, &fc2, &fg, &fpan);
     ratio *= pow(2.0, fp / 1200.0); gain *= fg; fx_cut = fc; fx_cut2 = fc2;
+    if (fpan != 0) {
+      double pan = g[G_PAN] + v->note_pan + fpan;
+      double th = (clampd(pan, -500, 500) + 500) / 1000.0 * (PI / 2);
+      pl = cos(th); pr = sin(th);
+      if (pr < 1e-12) pr = 0;
+      if (pl < 1e-12) pl = 0;
+    }
   }
   if (v->looping && v->reg && v->reg->cond.loop_tuning != 0 && v->le > v->ls && v->pos >= (double)v->ls) {
     int in_loop = 1;
@@ -644,8 +685,8 @@ static void control(SmpSfVoice *v) {
     }
   }
   v->d_ratio = (ratio - v->ratio) * inv;
-  v->d_gl = (gain * v->pan_l - v->gl) * inv;
-  v->d_gr = (gain * v->pan_r - v->gr) * inv;
+  v->d_gl = (gain * pl - v->gl) * inv;
+  v->d_gr = (gain * pr - v->gr) * inv;
   v->d_grev = (gain * v->rev_send - v->grev) * inv;
   v->d_gcho = (gain * v->cho_send - v->gcho) * inv;
   v->d_b0 = (c[0] - v->b0) * inv; v->d_b1 = (c[1] - v->b1) * inv; v->d_b2 = (c[2] - v->b2) * inv;
@@ -1362,6 +1403,7 @@ SMP_API int smp_sf_test_note(SmpFont *f, int preset, int key, int vel, double ra
   nreg = smp_sf_regions(f, preset, &regs);
   if (nreg <= 0) return 0;
   memset(&ch, 0, sizeof ch);
+  smp_sf_chan_notes_reset(&ch);
   ch.cc[7] = 100; ch.cc[10] = 64; ch.cc[11] = 127;      /* GM reset values */
   ch.bend = 8192; ch.bend_range_cents = 200;
   smp_sf_use(f, preset, 1);

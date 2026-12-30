@@ -356,16 +356,17 @@ enum { SMP_XM_CUTOFF2, SMP_XM_RESO2, SMP_XM_EQFREQ /* +band */, SMP_XM_EQBW = SM
 /* An SFZ flex envelope: points 0..npts-1, each reached timeK seconds after the one before (point 0 from 0 at the
    start) through its curve (0 linear, 4 x^2, 5 sqrt x; SFZ's curve numbers), with its level (-1..1). It holds at
    point sustain until the note is released, then goes on through the rest; past the last point it holds there.
-   Its value times depth[] moves pitch (cents), cutoff (cents), volume (dB) and amplitude (percent, added to 100).
+   Its value times depth[] moves pitch (cents), cutoff (cents), volume (dB), amplitude (percent, added to 100) and
+   pan (percent, SFZ pan units).
    tm: a controller's seconds on a point's time (egN_timeK_onccN, at note-on); dm: a controller's on a depth
    (egN_pitch_onccN, live). */
 #define SMP_FLEX_PTS 9
 #define SMP_FLEX_MAX 32
-enum { SMP_FX_PITCH, SMP_FX_CUTOFF, SMP_FX_VOLUME, SMP_FX_AMPLITUDE };
+enum { SMP_FX_PITCH, SMP_FX_CUTOFF, SMP_FX_VOLUME, SMP_FX_AMPLITUDE, SMP_FX_PAN };
 typedef struct SmpSfFlexEg {
   uint8_t npts, sustain, ntm, ndm;
   float time[SMP_FLEX_PTS], level[SMP_FLEX_PTS]; uint8_t curve[SMP_FLEX_PTS];
-  float depth[4];
+  float depth[5];
   struct { uint8_t cc, pt; float amount; } tm[4];
   struct { uint8_t cc, target; float amount; } dm[4];
   /* added for SFZ's LFOs (lfoN_freq, lfoN_wave, lfoN_pitch...), kind 1 (0: the envelope above). An LFO has no
@@ -382,6 +383,7 @@ typedef struct SmpSfFlexEg {
      on the depths, an envelope's attack, decay, sustain and release, an LFO's rate); kind 2 is a controller as the
      source (cc, its value 0..1), as Decent Sampler's midiCC modulator is */
   float depth2; uint8_t dsmod, cc;
+  uint8_t unipolar;               /* LFO volume: 1 wave +1 = 0 dB, -1 = -depth dB; 2 the inverse (Kontakt volume LFO) */
 } SmpSfFlexEg;
 enum { SMP_LFO_FREQ, SMP_LFO_DELAY, SMP_LFO_FADE, SMP_LFO_PHASE };
 

@@ -114,12 +114,13 @@
 
 enum { V_FREE, V_PENDING, V_LIVE };
 enum { EV_MSG, EV_SYSRESET, EV_RESET, EV_NOTE_CTRL };
+enum { NE_NONE, NE_VOL_DB, NE_PAN, NE_TUNE_CENTS, NE_VIBRATO, NE_EXPRESSION, NE_BRIGHTNESS };
 enum { MODE_ONE = 0, MODE_ALL = 1 };
 /* who has the sf_used presets: nobody, held (either side may release), the main thread or the audio thread
    releasing them right now */
 enum { U_NONE = 0, U_HELD = 1, U_MAIN = 3, U_AUDIO = 4 };
 
-typedef struct { int at, kind; uint8_t b[3]; int x, y, z; } Ev;
+typedef struct { int at, kind; uint8_t b[3]; int x, y, z; int ekind; double eval; } Ev;
 
 /* KSP UI control values saved with the project: one immutable snapshot per change is published through Cfg
    (main thread writes, audio thread reads at script configuration). Entries are a script slot, control name and value. */
@@ -633,6 +634,7 @@ static void chan_controllers(Chan *h) {    /* Reset All Controllers, as GM's rec
   for (k = 64; k <= 67; k++) h->c.cc[k] = 0;
   h->c.bend = 8192; h->c.pressure = 0;
   for (k = 0; k < 128; k++) h->c.poly[k] = 0;
+  smp_sf_chan_notes_reset(&h->c);
   h->rpn_msb = h->rpn_lsb = 127; h->nrpn = 0;
   h->nrpn_msb = h->nrpn_lsb = 0; h->rpn_val = h->nrpn_val = 0;
 }
@@ -641,6 +643,7 @@ static void chan_defaults(Chan *h) {        /* power on, and the GM, GS and XG r
   int keep = h->preset;
   memset(h, 0, sizeof *h);
   h->preset = keep;
+  smp_sf_chan_notes_reset(&h->c);
   h->c.cc[7] = 100; h->c.cc[8] = 64; h->c.cc[10] = 64; h->c.cc[11] = 127;
   h->cc_set[7] = h->cc_set[8] = h->cc_set[10] = h->cc_set[11] = 1;
   h->c.cc[91] = 40;                         /* GM2's (and FluidSynth's) default reverb send */
@@ -1833,6 +1836,19 @@ static void script_set_slot_filter(ScriptCtx *sc, Slot *t) {
   if (t->script_group >= 0 && t->script_group < sc->ngroups) {
     fc = script_slot_fc(sc, t->script_group); q = script_slot_q(sc, t->script_group);
     ft = script_slot_filt(sc, t->script_group);
+  }
+  /* a template's sfz fil_keytrack modulator adds cents-per-key * key from key 0; take the key-centre
+     (60) part out of the base the script sets, as sfz's finish_region does for its own cutoff */
+  {
+    int i, n;
+    double shift = 0;
+    const SmpSfMod *lists[2] = { t->dyn.imod, t->dyn.pmod };
+    int counts[2] = { t->dyn.nimod, t->dyn.npmod };
+    for (n = 0; n < 2; n++) for (i = 0; i < counts[n]; i++)
+      if (lists[n][i].dest == G_FC && !(lists[n][i].src & 0x80) && (lists[n][i].src & 127) == 3 &&
+          (lists[n][i].src >> 10) == 0 && lists[n][i].amt_src == 0 && lists[n][i].trans == 0)
+        shift += (double)lists[n][i].amount * 60.0 / 128.0;
+    fc -= (int)llround(shift);
   }
   t->dyn.gen[G_FC] = (int16_t)fc;
   t->dyn.gen[G_Q] = (int16_t)q;
@@ -4861,7 +4877,7 @@ static void push(SmpSynth *s, int kind, const uint8_t *b, int at) {
   e = &s->ev[s->nev++];
   e->kind = kind; e->at = at < 0 ? 0 : at;
   e->b[0] = b ? b[0] : 0; e->b[1] = b ? b[1] : 0; e->b[2] = b ? b[2] : 0;
-  e->x = e->y = e->z = 0;
+  e->x = e->y = e->z = 0; e->ekind = NE_NONE; e->eval = 0;
 }
 
 static void push_note_ctrl(SmpSynth *s, int channel, int controller, int note, int value, int at) {
@@ -4871,6 +4887,18 @@ static void push_note_ctrl(SmpSynth *s, int channel, int controller, int note, i
   e->kind = EV_NOTE_CTRL; e->at = at < 0 ? 0 : at;
   e->b[0] = (uint8_t)(channel & 15); e->b[1] = e->b[2] = 0;
   e->x = controller; e->y = note; e->z = value;
+  e->ekind = NE_NONE; e->eval = 0;
+}
+
+static void push_note_expr(SmpSynth *s, int channel, int controller, int note, int value,
+                           int ekind, double eval, int at) {
+  Ev *e;
+  if (!s || s->nev >= MAXEV) return;
+  e = &s->ev[s->nev++];
+  e->kind = EV_NOTE_CTRL; e->at = at < 0 ? 0 : at;
+  e->b[0] = (uint8_t)(channel & 15); e->b[1] = e->b[2] = 0;
+  e->x = controller; e->y = note; e->z = value;
+  e->ekind = ekind; e->eval = eval;
 }
 
 SMP_API void smp_synth_note_controller(SmpSynth *s, int channel, int controller, int note, int value, int at) {
@@ -4880,28 +4908,39 @@ SMP_API void smp_synth_note_controller(SmpSynth *s, int channel, int controller,
 
 SMP_API void smp_synth_note_expression(SmpSynth *s, int channel, int note, int expression, double value, int at) {
   int v;
-  if (!s || note < 0 || note > 127) return;
+  if (!s || note < 0 || note > 127 || value != value) return;
   if (channel < 0 || channel > 15) channel = 0;
   switch (expression) {
-    case 0: /* CLAP volume: amplitude factor 0..4, map the top to a 7-bit per-note volume */
-      v = (int)(floor(sqrt(value > 0 ? value : 0) * 63.5 + 0.5));
-      if (v < 0) v = 0; if (v > 127) v = 127;
-      push_note_ctrl(s, channel, 7, note, v, at); break;
-    case 1: /* pan 0..1 -> CC 10 style 7-bit value */
-      v = (int)(floor((value < 0 ? 0 : value > 1 ? 1 : value) * 127.0 + 0.5));
-      push_note_ctrl(s, channel, 10, note, v, at); break;
-    case 2: /* tuning in semitones: full scale 2 semitones = 14-bit bend range */
+    case 0: /* CLAP volume: amplitude factor 0..4 */
       {
-        double semis = value < -120 ? -120 : value > 120 ? 120 : value;
-        double f = semis / 2.0 * 8192.0;
-        v = (int)(f < -8192 ? -8192 : f > 8191 ? 8191 : (f >= 0 ? f + 0.5 : f - 0.5));
+        double a = value < 0 ? 0 : value > 4 ? 4 : value;
+        double db = a <= 1e-6 ? -144.0 : 20.0 * log10(a);
+        v = (int)(floor(sqrt(a) * 63.5 + 0.5));
+        if (v < 0) v = 0; if (v > 127) v = 127;
+        push_note_expr(s, channel, 7, note, v, NE_VOL_DB, db, at);
       }
-      push_note_ctrl(s, channel, 512, note, v, at); break;
-    case 3: /* vibrato -> modulation */
-    case 4: /* expression */
-    case 5: /* brightness */
-      v = (int)(floor((value < 0 ? 0 : value > 1 ? 1 : value) * 127.0 + 0.5));
-      push_note_ctrl(s, channel, expression == 3 ? 1 : expression == 4 ? 11 : 74, note, v, at); break;
+      break;
+    case 1: { /* pan 0..1, 0.5 centre -> SF2 pan offset -500..500 */
+      double x = value < 0 ? 0 : value > 1 ? 1 : value;
+      v = (int)(floor(x * 127.0 + 0.5));
+      push_note_expr(s, channel, 10, note, v, NE_PAN, (x - 0.5) * 1000.0, at);
+      break;
+    }
+    case 2: { /* tuning in semitones, -120..+120 */
+      double semis = value < -120 ? -120 : value > 120 ? 120 : value;
+      double f = semis / 2.0 * 8192.0;
+      v = (int)(f < -8192 ? -8192 : f > 8191 ? 8191 : (f >= 0 ? f + 0.5 : f - 0.5));
+      push_note_expr(s, channel, 512, note, v, NE_TUNE_CENTS, semis * 100.0, at);
+      break;
+    }
+    case 3: case 4: case 5: {
+      double x = value < 0 ? 0 : value > 1 ? 1 : value;
+      int ctrl = expression == 3 ? 1 : expression == 4 ? 11 : 74;
+      int ek = expression == 3 ? NE_VIBRATO : expression == 4 ? NE_EXPRESSION : NE_BRIGHTNESS;
+      v = (int)(floor(x * 127.0 + 0.5));
+      push_note_expr(s, channel, ctrl, note, v, ek, ek == NE_BRIGHTNESS ? x * 4800.0 : x, at);
+      break;
+    }
     case 6: /* pressure: polyphonic aftertouch path */
       v = (int)(floor((value < 0 ? 0 : value > 1 ? 1 : value) * 127.0 + 0.5));
       {
@@ -5008,13 +5047,44 @@ SMP_API void smp_synth_midi(SmpSynth *s, const uint8_t *msg, int len, int at) {
 
 static void reset_now(SmpSynth *s);
 
+/* per-note controllers/expressions that shape the played voices themselves, in addition to reaching scripts */
+static void apply_note_engine(SmpSynth *s, int c, int note, int ekind, double eval) {
+  Chan *h = &s->ch[c]; int i;
+  if (note < 0) note = 0; if (note > 127) note = 127;
+  switch (ekind) {
+    case NE_VOL_DB: h->c.note_vol_db[note] = (float)clampd(eval, -144.0, 24.0); break;
+    case NE_PAN: h->c.note_pan[note] = (float)clampd(eval, -500.0, 500.0); break;
+    case NE_TUNE_CENTS: h->c.note_tune[note] = (float)clampd(eval, -12000.0, 12000.0); break;
+    case NE_VIBRATO: h->c.note_vib[note] = (float)clampd(eval, 0.0, 1.0); break;
+    case NE_EXPRESSION: h->c.note_expr[note] = (float)clampd(eval, 0.0, 1.0); break;
+    case NE_BRIGHTNESS: h->c.note_bright[note] = (float)clampd(eval, -12000.0, 12000.0); break;
+    default: return;
+  }
+  for (i = 0; i < MAXV; i++)
+    if (s->sl[i].st == V_LIVE && s->sl[i].chan == c && s->sl[i].key == note)
+      smp_sfv_update(&s->v[i], &h->c);
+}
+
 static void handle(SmpSynth *s, const Ev *e) {
   int c = e->b[0] & 15, d1 = e->b[1], d2 = e->b[2];
   Chan *h = &s->ch[c];
   if (e->kind == EV_SYSRESET) { system_reset(s); return; }
   if (e->kind == EV_RESET) { reset_now(s); return; }
   if (e->kind == EV_NOTE_CTRL) {
-    ScriptCtx *sc = s->ch[c].scr; int j;
+    ScriptCtx *sc = s->ch[c].scr; int j, ekind = e->ekind; double eval = e->eval;
+    if (!ekind) {
+      int v = e->z;
+      switch (e->x) {
+        case 512: ekind = NE_TUNE_CENTS; eval = clampd((double)v, -8192.0, 8191.0) * 200.0 / 8192.0; break;
+        case 7: ekind = NE_VOL_DB;
+          eval = v <= 0 ? -144.0 : 20.0 * log10(clampd((double)v, 1.0, 127.0) / 127.0); break;
+        case 10: ekind = NE_PAN; eval = (clampd((double)v, 0.0, 127.0) / 127.0 - 0.5) * 1000.0; break;
+        case 11: ekind = NE_EXPRESSION; eval = clampd((double)v / 127.0, 0.0, 1.0); break;
+        case 1: ekind = NE_VIBRATO; eval = clampd((double)v / 127.0, 0.0, 1.0); break;
+        case 74: ekind = NE_BRIGHTNESS; eval = clampd((double)v / 127.0, 0.0, 1.0) * 4800.0; break;
+      }
+    }
+    if (ekind) apply_note_engine(s, c, e->y, ekind, eval);
     if (sc && !sc->fx_only)
       for (j = 0; j < sc->nst; j++) ksp_state_note_controller(sc->sts[j], e->x, e->y, e->z);
     return;
@@ -5911,7 +5981,7 @@ SMP_API int smp_synth_script_cfg(SmpSynth *s, const char *text, char *err, int c
 }
 
 /* ---- the test render ---- */
-typedef struct { long frame; int kind, len; uint8_t b[32]; } TEv;
+typedef struct { long frame; int kind, len; uint8_t b[32]; int expr, note; double val; } TEv;
 
 static void wav_header(FILE *f, uint32_t frames, double rate, int ch) {
   uint32_t data = frames * 4 * (uint32_t)ch, riff = 36 + data, sr = (uint32_t)(rate + 0.5), br = sr * 4 * (uint32_t)ch, fmt = 16;
@@ -5947,6 +6017,9 @@ SMP_API int smp_synth_render_test(SmpSynth *s, const char *events, long frames, 
       } else if (!strcmp(word, "ump") && nn >= 3 && nn - 1 <= 8) {
         t.kind = 1; t.len = nn - 1; t.frame = (long)nums[nn - 1];
         for (i = 0; i < t.len; i++) { uint32_t v = (uint32_t)nums[i]; memcpy(t.b + i * 4, &v, 4); }
+      } else if (!strcmp(word, "expr") && nn == 4) {
+        t.kind = 3; t.expr = (int)nums[0]; t.note = (int)nums[1];
+        t.val = (double)nums[2] / 1000000.0; t.frame = (long)nums[3];
       } else if (!strcmp(word, "reset") && nn == 1) {
         t.kind = EV_RESET; t.frame = nums[0];
       } else { free(ev); return 2; }
@@ -5993,7 +6066,8 @@ SMP_API int smp_synth_render_test(SmpSynth *s, const char *events, long frames, 
       else if (ev[k].kind == 1) {
         uint32_t w[8]; memcpy(w, ev[k].b, sizeof w);
         smp_synth_ump(s, w, ev[k].len, at);
-      } else smp_synth_midi(s, ev[k].b, ev[k].len, at);
+      } else if (ev[k].kind == 3) smp_synth_note_expression(s, 0, ev[k].note, ev[k].expr, ev[k].val, at);
+      else smp_synth_midi(s, ev[k].b, ev[k].len, at);
     }
     smp_synth_process(s, outs, n);
     for (j = 0; j < n; j++) for (i = 0; i < nch; i++) il[(size_t)j * (size_t)nch + (size_t)i] = outs[i][j];

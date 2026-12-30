@@ -127,6 +127,7 @@ typedef struct {
   char sample[MAX_SPATH];
   int lokey, hikey, lovel, hivel, keycenter;   /* keycenter -2: pitch_keycenter=sample, the file's own root */
   double keytrack, tune, transpose;            /* cents per key, cents, semitones */
+  double pitch_veltrack;                       /* cents at velocity 127 */
   double volume, amplitude, pan, width, veltrack;   /* dB, percent, -100..100, percent, percent */
   double lv_volume[3];                  /* global_volume, master_volume, group_volume (dB): added to volume, not replaced by it */
   int velcurve_n; uint8_t velset[128]; float velcurve[128];   /* amp_velcurve_N points given */
@@ -144,18 +145,18 @@ typedef struct {
   struct FlexO {
     uint8_t set, npts, sustain, ntm, ndm;
     double time[SMP_FLEX_PTS], level[SMP_FLEX_PTS]; uint8_t curve[SMP_FLEX_PTS];
-    double depth[4];
+    double depth[5];
     struct { uint8_t cc, pt; double amount; } tm[4];
     struct { uint8_t cc, target; double amount; } dm[4];
-    double depth2; uint8_t dsmod;                 /* egN_cutoff2; samplosis_dsmod (Decent Sampler's modulators) */
+    double depth2; uint8_t dsmod, unipolar;       /* egN_cutoff2; samplosis_dsmod (Decent Sampler's modulators) */
   } flex[SMP_FLEX_MAX];
   /* LFOs by number (lfoN is lfo[N - 1]), as SmpSfFlexEg has them (kind 1); fsrc: lfoN_freq_lfoM's M, 0 none */
   struct LfoO {
     uint8_t set, wave, ndm, nlm; int fsrc;
-    double freq, delay, fade, phase, famount, depth[4];
+    double freq, delay, fade, phase, famount, depth[5];
     struct { uint8_t cc, target; double amount; } dm[4];
     struct { uint8_t cc, what; double amount; } lm[6];
-    double depth2; uint8_t dsmod; int srccc;     /* lfoN_cutoff2; samplosis_dsmod; samplosis_cc (its CC + 1, 0 none) */
+    double depth2; uint8_t dsmod, unipolar; int srccc; /* lfoN_cutoff2; samplosis_dsmod; samplosis_cc (its CC + 1, 0 none) */
   } lfo[SMP_FLEX_MAX];
   double offset_random; int ndelay_cc; struct { uint8_t cc; double amount; } delay_cc[2];   /* frames; seconds */
   Lfo amplfo, fillfo, pitchlfo, lfo1, lfo2;
@@ -572,7 +573,7 @@ static int fil_kind(const char *v) {
    the player keeps live, and lfoN_samplosis_cc=N makes an LFO a controller's value instead (kind 2). egN_shapeK, egN_dynamic, egN_loop and controllers past 127
    (ARIA's extended ones) aren't. */
 static int flex_opcode(P *p, Opts *o, const char *nm, const char *v) {
-  static const char *const tgn[4] = {"pitch", "cutoff", "volume", "amplitude"};
+  static const char *const tgn[5] = {"pitch", "cutoff", "volume", "amplitude", "pan"};
   char *e; long n = strtol(nm + 2, &e, 10), k;
   struct FlexO *x;
   double d; int i, cc;
@@ -581,8 +582,9 @@ static int flex_opcode(P *p, Opts *o, const char *nm, const char *v) {
   x = &o->flex[n - 1]; e++;
   if (!strcmp(e, "cutoff2")) { if (num(v, &d)) { x->depth2 = d; x->set = 1; } return 1; }
   if (!strcmp(e, "samplosis_dsmod")) { if (inum(v, &i)) { x->dsmod = (uint8_t)clampi(i, 0, 255); x->set = 1; } return 1; }
+  if (!strcmp(e, "samplosis_unipolar")) { if (inum(v, &i)) { x->unipolar = i != 0; x->set = 1; } return 1; }
   if (!strcmp(e, "sustain")) { if (inum(v, &i)) { x->sustain = (uint8_t)clampi(i, 0, SMP_FLEX_PTS - 1); x->set = 1; } return 1; }
-  for (i = 0; i < 4; i++) {
+  for (i = 0; i < 5; i++) {
     size_t L = strlen(tgn[i]);
     if (!strncmp(e, tgn[i], L)) {
       if (!e[L]) { if (num(v, &d)) { x->depth[i] = d; x->set = 1; } return 1; }
@@ -625,7 +627,7 @@ static int flex_opcode(P *p, Opts *o, const char *nm, const char *v) {
    controllers on them, lfoN_cutoff2, and lfoN_freq_lfoM (another LFO on this one's rate). lfoN_pan, lfoN_eqK, lfoN_count, the
    step sequencer and curves on its controllers aren't. */
 static int lfo_opcode(P *p, Opts *o, const char *nm, const char *v) {
-  static const char *const tgn[4] = {"pitch", "cutoff", "volume", "amplitude"};
+  static const char *const tgn[5] = {"pitch", "cutoff", "volume", "amplitude", "pan"};
   static const char *const prm[4] = {"freq", "delay", "fade", "phase"};
   char *e; long n = strtol(nm + 3, &e, 10);
   struct LfoO *x;
@@ -635,9 +637,10 @@ static int lfo_opcode(P *p, Opts *o, const char *nm, const char *v) {
   x = &o->lfo[n - 1]; e++;
   if (!strcmp(e, "cutoff2")) { if (num(v, &d)) { x->depth2 = d; x->set = 1; } return 1; }
   if (!strcmp(e, "samplosis_dsmod")) { if (inum(v, &i)) { x->dsmod = (uint8_t)clampi(i, 0, 255); x->set = 1; } return 1; }
+  if (!strcmp(e, "samplosis_unipolar")) { if (inum(v, &i)) { x->unipolar = i != 0; x->set = 1; } return 1; }
   if (!strcmp(e, "samplosis_cc")) { if (inum(v, &i)) { x->srccc = clampi(i, 0, 127) + 1; x->set = 1; } return 1; }
   if (!strcmp(e, "wave")) { if (inum(v, &i)) { x->wave = (uint8_t)clampi(i, 0, 7); x->set = 1; } return 1; }
-  for (i = 0; i < 4; i++) {
+  for (i = 0; i < 5; i++) {
     size_t L = strlen(tgn[i]);
     if (!strncmp(e, tgn[i], L)) {
       if (!e[L]) { if (num(v, &d)) { x->depth[i] = d; x->set = 1; } return 1; }
@@ -814,6 +817,7 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
   if (IS("hivel")) { inum(v, &o->hivel); return; }
   if (IS("pitch_keycenter")) { if (ieq(v, "sample")) o->keycenter = -2; else key(p, v, &o->keycenter); return; }
   if (IS("pitch_keytrack")) { num(v, &o->keytrack); return; }
+  if (IS("pitch_veltrack")) { num(v, &o->pitch_veltrack); return; }
   if (IS("tune") || IS("pitch")) { num(v, &o->tune); return; }
   if (IS("transpose")) { num(v, &o->transpose); return; }
   /* level and pan */
@@ -1869,13 +1873,13 @@ static int add_flex(P *p, const Opts *o, int *n) {
     const struct FlexO *x = &o->flex[i];
     SmpSfFlexEg *g = &set[m];
     int deep = x->ndm > 0 || x->depth2 != 0;
-    for (j = 0; j < 4; j++) if (x->depth[j] != 0) deep = 1;
+    for (j = 0; j < 5; j++) if (x->depth[j] != 0) deep = 1;
     if (!x->set || !x->npts || !deep) continue;
     memset(g, 0, sizeof *g);
-    g->depth2 = (float)x->depth2; g->dsmod = x->dsmod;
+    g->depth2 = (float)x->depth2; g->dsmod = x->dsmod; g->unipolar = x->unipolar;
     g->npts = x->npts; g->sustain = (uint8_t)(x->sustain < x->npts ? x->sustain : x->npts - 1);
     for (j = 0; j < x->npts; j++) { g->time[j] = (float)x->time[j]; g->level[j] = (float)x->level[j]; g->curve[j] = x->curve[j]; }
-    for (j = 0; j < 4; j++) g->depth[j] = (float)x->depth[j];
+    for (j = 0; j < 5; j++) g->depth[j] = (float)x->depth[j];
     g->ntm = x->ntm; g->ndm = x->ndm;
     for (j = 0; j < x->ntm; j++) { g->tm[j].cc = x->tm[j].cc; g->tm[j].pt = x->tm[j].pt; g->tm[j].amount = (float)x->tm[j].amount; }
     for (j = 0; j < x->ndm; j++) { g->dm[j].cc = x->dm[j].cc; g->dm[j].target = x->dm[j].target; g->dm[j].amount = (float)x->dm[j].amount; }
@@ -1888,14 +1892,14 @@ static int add_flex(P *p, const Opts *o, int *n) {
       const struct LfoO *x = &o->lfo[i];
       SmpSfFlexEg *g = &set[m];
       int deep = x->ndm > 0 || x->depth2 != 0;
-      for (j = 0; j < 4; j++) if (x->depth[j] != 0) deep = 1;
+      for (j = 0; j < 5; j++) if (x->depth[j] != 0) deep = 1;
       if (!x->set || !deep) continue;
       memset(g, 0, sizeof *g);
-      g->depth2 = (float)x->depth2; g->dsmod = x->dsmod;
-      if (x->srccc) { g->kind = 2; g->cc = (uint8_t)(x->srccc - 1); g->fsrc = -1; for (j = 0; j < 4; j++) g->depth[j] = (float)x->depth[j]; at[i] = m++; continue; }
+      g->depth2 = (float)x->depth2; g->dsmod = x->dsmod; g->unipolar = x->unipolar;
+      if (x->srccc) { g->kind = 2; g->cc = (uint8_t)(x->srccc - 1); g->fsrc = -1; for (j = 0; j < 5; j++) g->depth[j] = (float)x->depth[j]; at[i] = m++; continue; }
       g->kind = 1; g->wave = x->wave; g->fsrc = -1; g->famount = (float)x->famount;
       g->freq = (float)x->freq; g->delay = (float)x->delay; g->fade = (float)x->fade; g->phase = (float)x->phase;
-      for (j = 0; j < 4; j++) g->depth[j] = (float)x->depth[j];
+      for (j = 0; j < 5; j++) g->depth[j] = (float)x->depth[j];
       g->ndm = x->ndm; g->nlm = x->nlm;
       for (j = 0; j < x->ndm; j++) { g->dm[j].cc = x->dm[j].cc; g->dm[j].target = x->dm[j].target; g->dm[j].amount = (float)x->dm[j].amount; }
       for (j = 0; j < x->nlm; j++) { g->lm[j].cc = x->lm[j].cc; g->lm[j].what = x->lm[j].what; g->lm[j].amount = (float)x->lm[j].amount; }
@@ -1970,7 +1974,7 @@ static void finish_region(P *p) {
   int64_t start, endx, ls_abs, le_abs;
   uint32_t at = 0, hf, rate;
   SmpSfRegion r;
-  SmpSfMod m[12 + MAX_CCM];
+  SmpSfMod m[16 + MAX_CCM];
   double db, fc_raw;
   if (p->collect) { if (o->sample[0]) sample_file(p, o->sample); return; }
   fold_static(p, &p->region);
@@ -2141,15 +2145,23 @@ static void finish_region(P *p) {
       m[nmod++] = w;
       if (B) m[nmod++] = x;
     }
-    if (o->cutoff > 0 && o->fil_type >= 0) {
+    if (o->pitch_veltrack != 0) {
+      SmpSfMod w = {0x0002, 59, (int16_t)clampi((int)floor(o->pitch_veltrack + 0.5), -32768, 32767), 0, 0};
+      m[nmod++] = w;
+    }
+    if (o->fil_veltrack != 0) {
       /* A cutoff below SF2's floor (1500 cents, 20 Hz) that velocity opens (cutoff=10 fil_veltrack=20000, a common
          trick): the generator stays at the floor and the modulator takes what was cut off it, so full velocity
          opens exactly where SFZ puts it (sfizz's reading); softer notes open a little more than SFZ's straight line
-         from 10 Hz would. */
+         from 10 Hz would. Without a base cutoff a scripted instrument sets the filter's starting cutoff itself. */
       double vt = o->fil_veltrack;
-      if (fc_raw < 1500 && vt > 0) vt = fc_raw + vt - 1500 > 0 ? fc_raw + vt - 1500 : 0;
+      if (o->cutoff > 0 && o->fil_type >= 0 && fc_raw < 1500 && vt > 0)
+        vt = fc_raw + vt - 1500 > 0 ? fc_raw + vt - 1500 : 0;
       if (vt != 0) { SmpSfMod w = {0x0002, 8, (int16_t)clampi((int)floor(vt + 0.5), -32768, 32767), 0, 0}; m[nmod++] = w; }
-      if (o->fil_keytrack != 0) { SmpSfMod w = {0x0003, 8, (int16_t)clampi((int)floor(clampd(o->fil_keytrack, -255, 255) * 128 + 0.5), -32768, 32767), 0, 0}; m[nmod++] = w; }
+    }
+    if (o->fil_keytrack != 0) {
+      SmpSfMod w = {0x0003, 8, (int16_t)clampi((int)floor(clampd(o->fil_keytrack, -255, 255) * 128 + 0.5), -32768, 32767), 0, 0};
+      m[nmod++] = w;
     }
     /* Controllers (gain_ccN and the rest): a linear modulator from the CC (0x0080 | N: unipolar, positive) to the
        generator. Level in dB is attenuation in cB (no EMU factor on modulators); pan percent is SF2's tenths;
@@ -2163,11 +2175,11 @@ static void finish_region(P *p) {
         double a = o->ccm[k].amount, amt = 0;
         if (tg == CM_GAIN) { dest = G_ATTEN; amt = -a * 10; }
         else if (tg == CM_PITCH) { dest = 59; amt = a; }
-        else if (tg == CM_CUTOFF) { if (o->cutoff > 0 && o->fil_type >= 0) { dest = 8; amt = a; } }
+        else if (tg == CM_CUTOFF) { dest = 8; amt = a; }
         else if (tg == CM_PAN) { dest = 17; amt = a * 5; }
         else if (tg == CM_VIBDEPTH) { dest = 6; amt = a; }
-        else if (tg == CM_RESO) { if (o->cutoff > 0 && o->fil_type >= 0) { dest = 9; amt = a * 10; } }   /* dB as cB */
-        else if (tg == CM_FILDEPTH) { if (o->cutoff > 0 && o->fil_type >= 0) { dest = 11; amt = a; } }
+        else if (tg == CM_RESO) { dest = 9; amt = a * 10; }   /* dB as cB */
+        else if (tg == CM_FILDEPTH) { dest = 11; amt = a; }
         else if (tg == CM_PITCHDEPTH) { dest = 7; amt = a; }
         else if (tg >= CM_MODENV0 && tg < CM_MODENV0 + 6) {
           /* as the amplitude envelope's: timecents between the stage at the controller's 0 and at its 127; the

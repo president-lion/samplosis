@@ -77,6 +77,22 @@ typedef struct {
   uint32_t frames;                      /* old XML Sample's numFrames when known, else 0 */
 } NkiSample;
 
+/* NKI group modulators translated to SFZ flex envelopes/LFOs and controller modulations */
+enum { NKIM_T_VOLUME = 1, NKIM_T_PITCH, NKIM_T_CUTOFF, NKIM_T_PAN, NKIM_T_INTENSITY,
+       NKIM_T_AHDSR_ATTACK, NKIM_T_AHDSR_HOLD, NKIM_T_AHDSR_DECAY, NKIM_T_AHDSR_SUSTAIN,
+       NKIM_T_AHDSR_RELEASE };
+enum { NKIM_S_ENV = 1, NKIM_S_LFO, NKIM_S_VELOCITY, NKIM_S_CC, NKIM_S_KEYPOS, NKIM_S_PITCHBEND,
+       NKIM_S_RELEASE };
+typedef struct {
+  int target, source, env_kind;         /* env_kind: 0 AHDSR, 1 AHD, 2 DBD */
+  double intensity;                     /* signed */
+  double env_curve, env_attack, env_hold, env_decay, env_sustain, env_release;   /* seconds, 0..1 */
+  int lfo_wave; double lfo_delay, lfo_freq, lfo_phase;
+  int cc;
+} NkiMod;
+
+#define NKI_MAX_CCVOL 16
+
 typedef struct {
   char name[64];
   float volume, pan, tune;              /* linear volume, pan -1..1, tune as a frequency ratio */
@@ -88,8 +104,9 @@ typedef struct {
   int has_velvol;
   double velvol;                        /* velocity to volume depth */
   int bend_cents;                       /* pitch bend range in cents, 0 when none */
-  struct { int cc; double depth; int curve; } ccvol[4];
+  struct { int cc; double depth; int curve; } ccvol[NKI_MAX_CCVOL];
   int nccvol;                           /* CC->volume modulators: controller, depth, curve index (-1 linear) */
+  NkiMod *mods; int nmods, capmods;     /* pitch/filter/pan/volume envelopes, LFOs and controller modulators */
 } NkiGroup;
 
 typedef struct {
@@ -157,7 +174,7 @@ typedef struct Nki {
   int sw_default; int has_sw_default;
   int group_solo, is_additive;
   char fallback_name[64];
-  int ig_reverse, ig_altloop, ig_xfade, ig_other_mod, ig_lfo_mod, ig_other_env, ig_other_start, ig_other_zone;
+  int ig_reverse, ig_altloop, ig_xfade, ig_other_mod, ig_other_env, ig_other_start, ig_other_zone;
   int wpath_dir_set; wchar_t dir[NKI_WP];              /* the .nki's folder, with a trailing backslash */
   int dirs_left; ULONGLONG until;
   int (*cancel)(void *); void *carg;
@@ -183,6 +200,10 @@ static void nki_free(Nki *x);
 static int nki_script_text_ok(const char *s, uint32_t n);
 static void nki_add_script_rec(Nki *n, const char *s, uint32_t len, int script);
 static void k5_scan_controllers(Nki *n, const uint8_t *b, size_t len);
+static uint16_t le16p(const uint8_t *p);
+static uint32_t le32p(const uint8_t *p);
+static float lef32p(const uint8_t *p);
+static int nki_xml_source_stype(const char *src);
 
 static int nki_clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static double nki_clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -213,6 +234,339 @@ static int nki_grow(void **p, int *cap, int need, size_t each) {
   if (!(q = realloc(*p, (size_t)c * each))) return 0;
   *p = q; *cap = c;
   return 1;
+}
+static int nki_has_ci(const char *s, const char *sub) {
+  size_t n = strlen(sub); const char *p;
+  if (!s || !n) return 0;
+  for (p = s; *p; p++) if (!_strnicmp(p, sub, n)) return 1;
+  return 0;
+}
+static int nki_ascii_at(const uint8_t *b, size_t n, size_t off, char *out, size_t cap, size_t *next) {
+  uint32_t L; size_t i;
+  if (off > n || n - off < 4) return 0;
+  L = le32p(b + off);
+  if (L > n - off - 4 || L > 255) return 0;
+  for (i = 0; i < L; i++) { uint8_t c = b[off + 4 + i]; if (c < 0x20 || c > 0x7E) return 0; }
+  if (out && cap) {
+    size_t k = L < cap - 1 ? L : cap - 1;
+    if (k) memcpy(out, b + off + 4, k);
+    out[k] = 0;
+  }
+  if (next) *next = off + 4 + L;
+  return 1;
+}
+static int nki_mod_target(const char *t) {
+  if (!t) return 0;
+  if (!strcmp(t, "volume")) return NKIM_T_VOLUME;
+  if (!strcmp(t, "pitch")) return NKIM_T_PITCH;
+  if (!strcmp(t, "filterCutoff")) return NKIM_T_CUTOFF;
+  if (!strcmp(t, "pan")) return NKIM_T_PAN;
+  if (!strcmp(t, "intensity")) return NKIM_T_INTENSITY;
+  if (!strcmp(t, "ahdsr_attack")) return NKIM_T_AHDSR_ATTACK;
+  if (!strcmp(t, "ahdsr_hold")) return NKIM_T_AHDSR_HOLD;
+  if (!strcmp(t, "ahdsr_decay")) return NKIM_T_AHDSR_DECAY;
+  if (!strcmp(t, "ahdsr_sustain")) return NKIM_T_AHDSR_SUSTAIN;
+  if (!strcmp(t, "ahdsr_release")) return NKIM_T_AHDSR_RELEASE;
+  return 0;
+}
+static NkiMod *nki_add_mod(NkiGroup *g) {
+  NkiMod *m;
+  if (!g || g->nmods >= 128) return NULL;
+  if (!nki_grow((void **)&g->mods, &g->capmods, g->nmods + 1, sizeof *g->mods)) return NULL;
+  m = &g->mods[g->nmods++];
+  memset(m, 0, sizeof *m);
+  m->lfo_freq = 1.0;
+  return m;
+}
+static int nki_curve_index(Nki *n, const uint8_t *cp) {
+  int k;
+  for (k = 0; k < 128; k++) {
+    float f;
+    memcpy(&f, cp + k * 4, 4);
+    if (!isfinite(f) || f < 0 || f > 1.001f) return -1;
+  }
+  for (k = 0; k < n->ncurves; k++) if (!memcmp(n->curves[k], cp, 512)) return k;
+  if (n->ncurves >= 100) return -1;
+  if (!nki_grow((void **)&n->curves, &n->capcurves, n->ncurves + 1, sizeof *n->curves)) return -1;
+  memcpy(n->curves[n->ncurves], cp, 512);
+  return n->ncurves++;
+}
+static int nki_add_env_mod(NkiGroup *g, int target, double intensity, const char *source_name,
+                           const uint8_t *b2, size_t b2n) {
+  NkiMod *m;
+  int dbd = nki_has_ci(source_name, "DBD");
+  int ahd;
+  double curve = 0, a = 0, d = 0, h = 0, r = 0, s = 0;
+  if (!b2 || intensity == 0) return 1;
+  if (dbd) {
+    if (b2n < 46) return 0;
+    d = (lef32p(b2 + 38) == 0 ? lef32p(b2 + 34) : lef32p(b2 + 34) + lef32p(b2 + 42)) / 1000.0;
+    if (!isfinite(d)) return 0;
+    m = nki_add_mod(g);
+    if (!m) return 0;
+    m->target = target; m->source = NKIM_S_ENV; m->env_kind = 2; m->intensity = intensity;
+    m->env_decay = nki_clampd(d, 0, 60);
+    return 1;
+  }
+  if (b2n < 59) return 0;
+  curve = lef32p(b2 + 34); a = lef32p(b2 + 38); d = lef32p(b2 + 42);
+  h = lef32p(b2 + 46); r = lef32p(b2 + 50); s = lef32p(b2 + 54);
+  if (!isfinite(a) || !isfinite(d) || !isfinite(h) || !isfinite(r) || !isfinite(s)) return 0;
+  ahd = b2[58] != 0 || (nki_has_ci(source_name, "AHD") && !nki_has_ci(source_name, "AHDSR"));
+  m = nki_add_mod(g);
+  if (!m) return 0;
+  m->target = target; m->source = NKIM_S_ENV; m->env_kind = ahd ? 1 : 0; m->intensity = intensity;
+  m->env_curve = isfinite(curve) ? nki_clampd(curve, -1, 1) : 0;
+  m->env_attack = nki_clampd(a / 1000.0, 0, 60); m->env_hold = nki_clampd(h / 1000.0, 0, 60);
+  m->env_decay = nki_clampd(d / 1000.0, 0, 60);
+  m->env_release = ahd ? 0.0 : nki_clampd(r / 1000.0, 0, 60);
+  m->env_sustain = ahd ? 0.0 : nki_clampd(s, 0, 1);
+  return 1;
+}
+static int nki_add_lfo_mod(NkiGroup *g, int target, double intensity, const uint8_t *b2, size_t b2n) {
+  NkiMod *m;
+  int wave; float delay, freq, phase;
+  if (intensity == 0) return 1;
+  if (!b2 || b2n < 29) return 0;
+  wave = (int)le32p(b2 + 9); delay = lef32p(b2 + 13); freq = lef32p(b2 + 17); phase = lef32p(b2 + 25);
+  if (!isfinite(delay) || !isfinite(freq) || !isfinite(phase)) return 0;
+  if (wave < 0 || wave > 3) return 0;          /* Kontakt's random LFO has no SFZ wave yet */
+  m = nki_add_mod(g);
+  if (!m) return 0;
+  m->target = target; m->source = NKIM_S_LFO; m->intensity = intensity;
+  m->lfo_wave = wave; m->lfo_delay = nki_clampd(delay / 1000.0, 0, 60);
+  m->lfo_freq = nki_clampd(freq, 0, 1000); m->lfo_phase = nki_clampd(phase, 0, 1);
+  return 1;
+}
+static void nki_handle_internal_mod(Nki *n, NkiGroup *g, const char *target_s, int source_index,
+                                    double intensity, int flags, const char *source_name,
+                                    const uint8_t *b2, size_t b2n) {
+  int target = nki_mod_target(target_s);
+  int inverted = (flags & 2) != 0;
+  double si = inverted ? -intensity : intensity;
+  int dbd, ahd;
+  if (!isfinite(intensity)) return;
+  if (!target) {
+    if (source_index == 0 || source_index == 2) n->ig_other_env = 1; else n->ig_other_mod = 1;
+    return;
+  }
+  if (intensity == 0) return;
+  dbd = nki_has_ci(source_name, "DBD");
+  ahd = dbd ? 0 : (nki_has_ci(source_name, "AHD") && !nki_has_ci(source_name, "AHDSR"));
+  if (source_index == 0 || source_index == 2) {
+    if (target == NKIM_T_VOLUME) {
+      if (inverted) { n->ig_other_mod = 1; return; }
+      if (dbd) {
+        if (!b2 || b2n < 46) { n->ig_other_env = 1; return; }
+        g->env_valid = 1; g->env_attack = g->env_hold = g->env_release = 0; g->env_sustain = 0;
+        g->env_decay = nki_clampd((lef32p(b2 + 38) == 0 ? lef32p(b2 + 34) : lef32p(b2 + 34) + lef32p(b2 + 42)) / 1000.0, 0, 60);
+      } else {
+        float a, d, h, r, s;
+        if (!b2 || b2n < 59) { n->ig_other_env = 1; return; }
+        a = lef32p(b2 + 38); d = lef32p(b2 + 42); h = lef32p(b2 + 46);
+        r = lef32p(b2 + 50); s = lef32p(b2 + 54);
+        if (!isfinite(a) || !isfinite(d) || !isfinite(h) || !isfinite(r) || !isfinite(s)) { n->ig_other_env = 1; return; }
+        if (b2[58] != 0) ahd = 1;
+        g->env_valid = 1;
+        g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
+        g->env_decay = nki_clampd(d / 1000.0, 0, 60);
+        g->env_release = nki_clampd((ahd ? d : r) / 1000.0, 0, 60);
+        g->env_sustain = ahd ? 0 : nki_clampd(s, 0, 1);
+      }
+      return;
+    }
+    if (target == NKIM_T_PITCH || target == NKIM_T_CUTOFF || target == NKIM_T_PAN) {
+      if (!nki_add_env_mod(g, target, si, source_name, b2, b2n)) n->ig_other_env = 1;
+    } else n->ig_other_env = 1;
+    return;
+  }
+  if (source_index == 1) {
+    if (target == NKIM_T_VOLUME || target == NKIM_T_PITCH || target == NKIM_T_CUTOFF || target == NKIM_T_PAN) {
+      if (!nki_add_lfo_mod(g, target, si, b2, b2n)) n->ig_other_mod = 1;
+    } else n->ig_other_mod = 1;
+    return;
+  }
+  if (source_index == 5) { n->ig_other_mod = 1; return; }   /* glide/portamento isn't a group modulator here */
+  n->ig_other_mod = 1;
+}
+static int nki_ext_source(int stype) {
+  if (stype == 0 || stype == 6) return NKIM_S_VELOCITY;
+  if (stype == 1) return NKIM_S_PITCHBEND;
+  if (stype == 4) return NKIM_S_CC;
+  if (stype == 5) return NKIM_S_KEYPOS;
+  if (stype == 8) return NKIM_S_RELEASE;
+  return 0;
+}
+static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, int stype, int cc,
+                                    double intensity, int flags, const uint8_t *curve) {
+  int target = nki_mod_target(target_s);
+  int src = nki_ext_source(stype);
+  int inverted = (flags & 2) != 0;
+  double si = inverted ? -intensity : intensity;
+  NkiMod *m;
+  if (!isfinite(intensity)) return;
+  if (!target || !src) { n->ig_other_mod = 1; return; }
+  if (target == NKIM_T_VOLUME) {
+    if (src == NKIM_S_VELOCITY) {
+      g->has_velvol = 1; g->velvol = si > 0 ? nki_clampd(si, 0, 1) : 0;
+    } else if (src == NKIM_S_CC && cc >= 0 && cc < 128) {
+      int found;
+      if (si <= 0) return;
+      for (found = 0; found < g->nccvol; found++) if (g->ccvol[found].cc == cc) break;
+      if (found >= NKI_MAX_CCVOL) { n->ig_other_mod = 1; return; }
+      if (found == g->nccvol) g->nccvol++;
+      g->ccvol[found].cc = cc;
+      g->ccvol[found].depth = nki_clampd(si, 0, 1);
+      g->ccvol[found].curve = curve ? nki_curve_index(n, curve) : -1;
+    } else n->ig_other_mod = 1;
+    return;
+  }
+  if (intensity == 0) return;
+  if (target == NKIM_T_PITCH) {
+    if (src == NKIM_S_PITCHBEND) {
+      int semis = (int)floor(si * 12.0 + (si >= 0 ? 0.5 : -0.5));
+      g->bend_cents = nki_clampi(semis, -48, 48) * 100;
+    } else if (src == NKIM_S_VELOCITY || src == NKIM_S_CC) {
+      m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target; m->source = src; m->intensity = si; m->cc = cc;
+    } else n->ig_other_mod = 1;
+    return;
+  }
+  if (target == NKIM_T_CUTOFF) {
+    if (src == NKIM_S_VELOCITY || src == NKIM_S_KEYPOS || (src == NKIM_S_CC && cc >= 0 && cc < 128)) {
+      m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target; m->source = src; m->intensity = si; m->cc = cc;
+    } else n->ig_other_mod = 1;
+    return;
+  }
+  if (target == NKIM_T_PAN) {
+    if (src == NKIM_S_CC && cc >= 0 && cc < 128) {
+      m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target; m->source = src; m->intensity = si; m->cc = cc;
+    } else n->ig_other_mod = 1;
+    return;
+  }
+  if (target >= NKIM_T_AHDSR_ATTACK && target <= NKIM_T_AHDSR_RELEASE) {
+    if (src == NKIM_S_CC && cc >= 0 && cc < 128) {
+      m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target; m->source = src; m->intensity = si; m->cc = cc;
+    } else n->ig_other_mod = 1;
+    return;
+  }
+  n->ig_other_mod = 1;
+}
+
+typedef struct { char target[64]; float intensity; int flags; } NkiModParam;
+
+static int nki_mod_skip_shaper(const uint8_t *b, size_t n, size_t off, size_t *next) {
+  if (off >= n) return 0;
+  switch (b[off]) {
+    case 0: *next = off + 1; return 1;
+    case 1:
+      if (off + 2 + 512 > n) return 0;
+      *next = off + 2 + 512; return 1;
+    case 2: {
+      size_t cnt;
+      if (off + 3 > n) return 0;
+      cnt = b[off + 2];
+      if (off + 3 + cnt * 12 > n) return 0;
+      *next = off + 3 + cnt * 12; return 1;
+    }
+    default: return 0;
+  }
+}
+static int nki_mod_params_rec(const uint8_t *b, size_t n, size_t off, int rem, size_t trailer,
+                              NkiModParam *out, int max, int *nout) {
+  char tn[64], desc[64];
+  size_t p, dn;
+  float inten;
+  int flags, idx, k;
+  uint16_t marker;
+  if (rem == 0) return off == trailer || off + 1 == trailer;
+  if (off >= n || !nki_ascii_at(b, n, off, tn, sizeof tn, &p) || p + 9 > n || p + 9 > trailer) return 0;
+  inten = lef32p(b + p); marker = le16p(b + p + 4); flags = b[p + 6];
+  if (marker != 0xFFFF && marker != 0x029A) return 0;
+  p += 9;
+  idx = *nout;
+  if (idx < max) {
+    memset(&out[idx], 0, sizeof out[idx]);
+    snprintf(out[idx].target, sizeof out[idx].target, "%s", tn);
+    out[idx].intensity = inten; out[idx].flags = flags;
+  }
+  (*nout)++;
+  if (flags & 0x08) {
+    if (nki_mod_params_rec(b, n, p + 5, rem - 1, trailer, out, max, nout)) return 1;
+  } else if (p < n && nki_ascii_at(b, n, p, desc, sizeof desc, &dn)) {
+    for (k = 0; k <= 2; k++) {
+      size_t sh;
+      if (nki_mod_skip_shaper(b, n, dn + (size_t)k, &sh) &&
+          nki_mod_params_rec(b, n, sh, rem - 1, trailer, out, max, nout)) return 1;
+    }
+  }
+  *nout = idx;
+  return 0;
+}
+static int nki_intmod_trailer(const uint8_t *b1, size_t n1, size_t *trailer, char *source, size_t scap,
+                              int *src_idx, int *bypass) {
+  size_t o, next;
+  for (o = 4; o + 12 <= n1; o++) {
+    if (b1[o] > 1 || b1[o + 1] > 1 || b1[o + 2] > 1) continue;
+    if (!nki_ascii_at(b1, n1, o + 8, source, scap, &next)) continue;
+    if (next + 4 != n1) continue;
+    *trailer = o; *src_idx = (int)le32p(b1 + n1 - 4); *bypass = b1[o + 1] > 0;
+    return 1;
+  }
+  return 0;
+}
+static void nki_parse_internal_blocks(Nki *n, NkiGroup *g, const uint8_t *b1, size_t n1,
+                                      const uint8_t *b2, size_t n2) {
+  size_t trailer, at;
+  char source[64] = "";
+  int src_idx = -1, bypass = 0, np = 0, i;
+  uint32_t count;
+  NkiModParam params[16];
+  if (!b1 || n1 < 4 || !nki_intmod_trailer(b1, n1, &trailer, source, sizeof source, &src_idx, &bypass)) return;
+  if (bypass) return;
+  count = le32p(b1);
+  if (count >= 1 && count <= 64 && nki_mod_params_rec(b1, n1, 4, (int)count, trailer, params, 16, &np) && np > 0) {
+    /* parsed all targets */
+  } else {
+    np = 0;
+    if (!nki_ascii_at(b1, n1, 4, params[0].target, sizeof params[0].target, &at) || at + 9 > n1) return;
+    params[0].intensity = lef32p(b1 + at);
+    params[0].flags = b1[at + 6];
+    np = 1;
+  }
+  for (i = 0; i < np && i < 16; i++)
+    nki_handle_internal_mod(n, g, params[i].target, src_idx, params[i].intensity, params[i].flags, source, b2, n2);
+}
+static void nki_parse_external_block(Nki *n, NkiGroup *g, const uint8_t *blk, size_t size) {
+  char target[64];
+  float inten;
+  int flags, stype = -1, cc = -1;
+  size_t p, i, src_off = (size_t)-1;
+  const uint8_t *curve = NULL;
+  if (!blk || size < 13 || le32p(blk) < 1) return;
+  if (!nki_ascii_at(blk, size, 4, target, sizeof target, &p) || p + 9 > size) return;
+  inten = lef32p(blk + p); flags = blk[p + 6];
+  p += 9;
+  for (i = p; i + 10 <= size; i++) {
+    size_t nx;
+    uint32_t one, st;
+    if (!nki_ascii_at(blk, size, i, NULL, 0, &nx) || nx == i + 4 || nx + 8 > size) continue;
+    one = le32p(blk + nx); st = le32p(blk + nx + 4);
+    if (one != 1 || st > 16) continue;
+    src_off = i; stype = (int)st;
+    if (st == 4 && nx + 9 <= size) cc = blk[nx + 8];
+    break;
+  }
+  if (src_off == (size_t)-1) { n->ig_other_mod = 1; return; }
+  if (stype == 4 && src_off >= 512 + 18) curve = blk + src_off - 512;
+  nki_handle_external_mod(n, g, target, stype, cc, inten, flags, curve);
 }
 
 static char *nki_dup(const char *s) {
@@ -616,7 +970,7 @@ static void nki_scan_script_support(const char *src, int *fx, int *filt, int *mo
   }
 }
 static void nki_report_ignored(SfzBuild *b, const Nki *n) {
-  if (n->ig_other_mod || (n->ig_lfo_mod && !n->scripted)) sfz_ignored(b, "unsupported modulators");
+  if (n->ig_other_mod) sfz_ignored(b, "unsupported modulators");
   if (n->ig_other_env) sfz_ignored(b, "pitch and filter envelopes");
   if (n->ig_other_start) sfz_ignored(b, "other start criteria");
   if (n->ig_other_zone) sfz_ignored(b, "zone settings Samplosis can't play");
@@ -673,6 +1027,127 @@ static void nki_ccvol_opcode(SfzBuild *b, const NkiGroup *g) {
   }
 }
 
+/* group modulators as SFZ flex envelopes, LFOs and controller/velocity/key modulation opcodes */
+static void nki_emit_mods(SfzBuild *b, const NkiGroup *g) {
+  int i, eg = 0, lfo = 0;
+  char nm[64];
+  if (!g) return;
+  for (i = 0; i < g->nmods; i++) {
+    const NkiMod *m = &g->mods[i];
+    if (m->source == NKIM_S_ENV) {
+      double depth, times[4], levels[4];
+      int points, sustain, cv, j;
+      if (m->target == NKIM_T_PITCH) depth = m->intensity * 1200.0;
+      else if (m->target == NKIM_T_CUTOFF) depth = m->intensity * 12000.0;
+      else if (m->target == NKIM_T_PAN) depth = m->intensity * 100.0;
+      else continue;
+      if (!isfinite(depth) || fabs(depth) < 1e-9 || eg >= SMP_FLEX_MAX) continue;
+      eg++;
+      cv = m->env_curve < -0.05 ? 4 : m->env_curve > 0.05 ? 5 : 0;
+      memset(times, 0, sizeof times); memset(levels, 0, sizeof levels);
+      if (m->env_kind == 2) {
+        points = 2; sustain = 1;
+        levels[0] = 1; times[1] = m->env_decay; levels[1] = 0;
+      } else if (m->env_kind == 1) {
+        points = 3; sustain = 2;
+        times[0] = m->env_attack; levels[0] = 1;
+        times[1] = m->env_hold; levels[1] = 1;
+        times[2] = m->env_decay; levels[2] = 0;
+      } else {
+        points = 4; sustain = 2;
+        times[0] = m->env_attack; levels[0] = 1;
+        times[1] = m->env_hold; levels[1] = 1;
+        times[2] = m->env_decay; levels[2] = m->env_sustain;
+        times[3] = m->env_release; levels[3] = 0;
+      }
+      snprintf(nm, sizeof nm, "eg%d_%s", eg,
+               m->target == NKIM_T_PITCH ? "pitch" : m->target == NKIM_T_CUTOFF ? "cutoff" : "pan");
+      nki_opd(b, nm, depth);
+      for (j = 0; j < points; j++) {
+        snprintf(nm, sizeof nm, "eg%d_time%d", eg, j); nki_opd(b, nm, times[j]);
+        snprintf(nm, sizeof nm, "eg%d_level%d", eg, j); nki_opd(b, nm, levels[j]);
+        if (cv) { snprintf(nm, sizeof nm, "eg%d_curve%d", eg, j); nki_opi(b, nm, cv); }
+      }
+      snprintf(nm, sizeof nm, "eg%d_sustain", eg); nki_opi(b, nm, sustain);
+    } else if (m->source == NKIM_S_LFO) {
+      double depth = 0, db = 0;
+      int swwave;
+      if (m->target == NKIM_T_PITCH) depth = m->intensity * 1200.0;
+      else if (m->target == NKIM_T_CUTOFF) depth = m->intensity * 12000.0;
+      else if (m->target == NKIM_T_PAN) depth = m->intensity * 100.0;
+      else if (m->target == NKIM_T_VOLUME) {
+        double a = fabs(m->intensity);
+        if (a > 1.0) a = 1.0;
+        if (a <= 0) continue;
+        db = -20.0 * log10(1.0 - a);
+        if (!isfinite(db) || db > 96.0) db = 96.0;
+        depth = db;
+      } else continue;
+      if (!isfinite(m->lfo_freq) || m->lfo_freq <= 0) continue;
+      if (!isfinite(depth) || fabs(depth) < 1e-9 || lfo >= SMP_FLEX_MAX) continue;
+      lfo++;
+      switch (m->lfo_wave) {
+        case 0: swwave = 1; break;             /* sine */
+        case 1: swwave = 3; break;             /* square */
+        case 2: swwave = 0; break;             /* triangle */
+        case 3: swwave = 7; break;             /* sawtooth down */
+        default: swwave = 1; break;
+      }
+      snprintf(nm, sizeof nm, "lfo%d_freq", lfo); nki_opd(b, nm, m->lfo_freq);
+      snprintf(nm, sizeof nm, "lfo%d_wave", lfo); nki_opi(b, nm, swwave);
+      if (m->lfo_delay > 0) { snprintf(nm, sizeof nm, "lfo%d_delay", lfo); nki_opd(b, nm, m->lfo_delay); }
+      if (m->lfo_phase > 0) { snprintf(nm, sizeof nm, "lfo%d_phase", lfo); nki_opd(b, nm, m->lfo_phase); }
+      if (m->target == NKIM_T_VOLUME) {
+        snprintf(nm, sizeof nm, "lfo%d_volume", lfo); nki_opd(b, nm, depth);
+        snprintf(nm, sizeof nm, "lfo%d_samplosis_unipolar", lfo); nki_opi(b, nm, m->intensity < 0 ? 2 : 1);
+      } else {
+        const char *tg = m->target == NKIM_T_PITCH ? "pitch" : m->target == NKIM_T_CUTOFF ? "cutoff" : "pan";
+        snprintf(nm, sizeof nm, "lfo%d_%s", lfo, tg); nki_opd(b, nm, depth);
+      }
+    } else {
+      switch (m->target) {
+        case NKIM_T_CUTOFF:
+          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+            snprintf(nm, sizeof nm, "cutoff_oncc%d", m->cc);
+            nki_opd(b, nm, nki_clampd(m->intensity * 12000.0, -9600, 9600));
+          } else if (m->source == NKIM_S_VELOCITY) {
+            nki_opd(b, "fil_veltrack", nki_clampd(m->intensity * 9600.0, -9600, 9600));
+          } else if (m->source == NKIM_S_KEYPOS) {
+            nki_opd(b, "fil_keytrack", nki_clampd(m->intensity * 100.0, -1200, 1200));
+          }
+          break;
+        case NKIM_T_PITCH:
+          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+            snprintf(nm, sizeof nm, "pitch_oncc%d", m->cc);
+            nki_opd(b, nm, nki_clampd(m->intensity * 1200.0, -12000, 12000));
+          } else if (m->source == NKIM_S_VELOCITY) {
+            nki_opd(b, "pitch_veltrack", nki_clampd(m->intensity * 1200.0, -12000, 12000));
+          }
+          break;
+        case NKIM_T_PAN:
+          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+            snprintf(nm, sizeof nm, "pan_oncc%d", m->cc);
+            nki_opd(b, nm, nki_clampd(m->intensity * 100.0, -1000, 1000));
+          }
+          break;
+        case NKIM_T_AHDSR_ATTACK: case NKIM_T_AHDSR_HOLD: case NKIM_T_AHDSR_DECAY:
+        case NKIM_T_AHDSR_SUSTAIN: case NKIM_T_AHDSR_RELEASE:
+          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+            const char *stg = m->target == NKIM_T_AHDSR_ATTACK ? "attack" :
+                              m->target == NKIM_T_AHDSR_HOLD ? "hold" :
+                              m->target == NKIM_T_AHDSR_DECAY ? "decay" :
+                              m->target == NKIM_T_AHDSR_SUSTAIN ? "sustain" : "release";
+            double amt = m->target == NKIM_T_AHDSR_SUSTAIN ? m->intensity * 100.0 : m->intensity * 15.0;
+            snprintf(nm, sizeof nm, "ampeg_%s_oncc%d", stg, m->cc);
+            nki_opd(b, nm, amt);
+          }
+          break;
+        default: break;
+      }
+    }
+  }
+}
+
 /* emit the raw NKI groups and zones as SFZ regions: the regular preset, or the shared template bank of a
    script-driven font (script mode keeps every group and leaves start criteria to the KSP script) */
 static int nki_feed_raw(SfzBuild *b, Nki *n, int script) {
@@ -725,6 +1200,7 @@ static int nki_feed_raw(SfzBuild *b, Nki *n, int script) {
       nki_opi(b, "bend_down", -cents);
     }
     if (!script) nki_ccvol_opcode(b, g);
+    nki_emit_mods(b, g);
     for (i = 0; i < n->nz; i++) {
       const NkiZone *z = &n->z[i];
       const NkiSample *s;
@@ -1326,10 +1802,12 @@ static void k2_parse_group(Nki *n, const KxDoc *d, int ge, int index_attr) {
   {
     int em = kx_child(d, ge, "ExtModulators");
     if (em >= 0) for (c = d->el[em].first_child; c >= 0; c = d->el[c].next) {
-      const char *src; int tar;
+      const char *src; int tar, stype, cc = -1;
       if (strcmp(kx_ename(d, c), "K2_ExtMod")) continue;
       if (kx_yes(d, c, "bypass", 0)) continue;
       src = kx_v(d, c, "source");
+      stype = nki_xml_source_stype(src);
+      if (stype == 4) cc = kx_i(d, c, "ccNumber", -1);
       tar = kx_child(d, c, "Targets");
       if (tar >= 0) {
         int t;
@@ -1339,11 +1817,7 @@ static void k2_parse_group(Nki *n, const KxDoc *d, int ge, int index_attr) {
           if (strcmp(kx_ename(d, t), "Target")) continue;
           tn = kx_v(d, t, "target"); in = kx_d(d, t, "intensity", 1);
           if (!tn) continue;
-          if (!strcmp(tn, "volume") && src && !_stricmp(src, "velocity")) { g->has_velvol = 1; g->velvol = in; }
-          else if (!strcmp(tn, "pitch") && src && !strcmp(src, "pitchBend")) {
-            g->bend_cents = (int)floor(in * 12.0 + (in >= 0 ? 0.5 : -0.5)) * 100;
-          } else if (strcmp(tn, "ahdsr_attack") != 0 && strcmp(tn, "volume") != 0) n->ig_other_mod = 1;
-          else if (strcmp(tn, "volume") != 0) n->ig_other_mod = 1;
+          nki_handle_external_mod(n, g, tn, stype, cc, in, 0, NULL);
         }
       }
     }
@@ -1442,47 +1916,109 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
   }
 }
 
-/* an internal modulator of an old group: only the volume envelope is read; others count ignored */
+static int nki_xml_source_stype(const char *src) {
+  if (!src) return -1;
+  if (!_stricmp(src, "velocity")) return 0;
+  if (!_stricmp(src, "pitchBend") || !_stricmp(src, "pitchbend")) return 1;
+  if (!_stricmp(src, "midiCC") || !_stricmp(src, "midicc")) return 4;
+  if (!_stricmp(src, "keyPosition") || !_stricmp(src, "keyposition") || !_stricmp(src, "keyPos")) return 5;
+  if (!_stricmp(src, "releaseTrigger") || !_stricmp(src, "releaseTriggerCounter")) return 8;
+  return -1;
+}
+static int nki_xml_lfo_wave(const char *type) {
+  if (!type || !_stricmp(type, "sine")) return 0;
+  if (!_stricmp(type, "rectangle") || !_stricmp(type, "square")) return 1;
+  if (!_stricmp(type, "triangle")) return 2;
+  if (!_stricmp(type, "sawtooth") || !_stricmp(type, "sawtoothDown") || !_stricmp(type, "sawDown")) return 3;
+  if (!_stricmp(type, "random")) return 4;
+  return -1;
+}
+
+/* an internal modulator of an old XML group: envelopes and LFOs on volume, pitch, cutoff and pan */
 static void k2_parse_target_env(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
-  int targets, t, env;
-  const char *target = NULL;
+  int targets, t, env, lfo;
   if (kx_yes(d, mod, "bypass", 0)) return;
   targets = kx_child(d, mod, "Targets");
-  if (targets >= 0) {
-    for (t = d->el[targets].first_child; t >= 0; t = d->el[t].next) {
-      const char *tn;
-      if (strcmp(kx_ename(d, t), "Target")) continue;
-      tn = kx_v(d, t, "target");
-      if (tn && !strcmp(tn, "volume")) { target = "volume"; break; }
-      if (tn) target = tn;
-    }
-  }
   env = kx_child(d, mod, "Envelope");
-  if (!target || strcmp(target, "volume")) {
-    if (env >= 0) n->ig_other_env = 1;
-    return;
-  }
-  if (env < 0) return;
-  {
-    const char *type = kx_attr(d, env, "type");
-    double a = kx_d(d, env, "attack", 0), h = kx_d(d, env, "hold", 0), dec = kx_d(d, env, "decay", 0);
-    double r = kx_d(d, env, "release", 0), s = kx_d(d, env, "sustain", 1);
-    if (!type || !strcmp(type, "ahdsr")) {
-      g->env_valid = 1;
-      g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
-      g->env_decay = nki_clampd(dec / 1000.0, 0, 60); g->env_release = nki_clampd(r / 1000.0, 0, 60);
-      g->env_sustain = nki_clampd(s, 0, 1);
-      if (kx_yes(d, env, "noteOffLessMode", 0)) g->one_shot = 1;
-    } else if (!strcmp(type, "ahd")) {
-      g->env_valid = 1;
-      g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
-      g->env_decay = nki_clampd(dec / 1000.0, 0, 60); g->env_release = nki_clampd(dec / 1000.0, 0, 60);
-      g->env_sustain = 0;
-    } else if (!strcmp(type, "dbd")) {
-      double d1 = kx_d(d, env, "decay1", 0), br = kx_d(d, env, "break", 0), d2 = kx_d(d, env, "decay2", 0);
-      g->env_valid = 1; g->env_attack = g->env_hold = g->env_release = 0; g->env_sustain = 0;
-      g->env_decay = nki_clampd((br == 0 ? d1 : d1 + d2) / 1000.0, 0, 60);
-    } else n->ig_other_env = 1;
+  lfo = kx_child(d, mod, "LFO");
+  if (lfo < 0) lfo = kx_child(d, mod, "Lfo");
+  if (targets < 0) return;
+  for (t = d->el[targets].first_child; t >= 0; t = d->el[t].next) {
+    const char *tn;
+    double intensity;
+    int target = 0;
+    if (strcmp(kx_ename(d, t), "Target")) continue;
+    tn = kx_v(d, t, "target");
+    if (!tn) continue;
+    intensity = kx_d(d, t, "intensity", 1);
+    target = nki_mod_target(tn);
+    if (env >= 0) {
+      const char *type = kx_attr(d, env, "type");
+      double a = kx_d(d, env, "attack", 0), h = kx_d(d, env, "hold", 0), dec = kx_d(d, env, "decay", 0);
+      double r = kx_d(d, env, "release", 0), s = kx_d(d, env, "sustain", 1);
+      int dbd = type && !strcmp(type, "dbd");
+      int ahd = type && !strcmp(type, "ahd");
+      int ahdsr = !type || !strcmp(type, "ahdsr");
+      if (!ahdsr && !ahd && !dbd) { n->ig_other_env = 1; continue; }
+      if (target == NKIM_T_VOLUME) {
+        if (intensity == 0) continue;
+        if (ahdsr) {
+          g->env_valid = 1;
+          g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
+          g->env_decay = nki_clampd(dec / 1000.0, 0, 60); g->env_release = nki_clampd(r / 1000.0, 0, 60);
+          g->env_sustain = nki_clampd(s, 0, 1);
+          if (kx_yes(d, env, "noteOffLessMode", 0)) g->one_shot = 1;
+        } else if (ahd) {
+          g->env_valid = 1;
+          g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
+          g->env_decay = nki_clampd(dec / 1000.0, 0, 60); g->env_release = nki_clampd(dec / 1000.0, 0, 60);
+          g->env_sustain = 0;
+        } else {
+          double d1v = kx_d(d, env, "decay1", 0), br = kx_d(d, env, "break", 0), d2v = kx_d(d, env, "decay2", 0);
+          g->env_valid = 1; g->env_attack = g->env_hold = g->env_release = 0; g->env_sustain = 0;
+          g->env_decay = nki_clampd((br == 0 ? d1v : d1v + d2v) / 1000.0, 0, 60);
+        }
+      } else if (target == NKIM_T_PITCH || target == NKIM_T_CUTOFF || target == NKIM_T_PAN) {
+        NkiMod *m;
+        if (intensity == 0) continue;
+        m = nki_add_mod(g);
+        if (!m) return;
+        m->target = target; m->source = NKIM_S_ENV; m->intensity = intensity;
+        if (dbd) {
+          double d1v = kx_d(d, env, "decay1", 0), br = kx_d(d, env, "break", 0), d2v = kx_d(d, env, "decay2", 0);
+          m->env_kind = 2;
+          m->env_decay = nki_clampd((br == 0 ? d1v : d1v + d2v) / 1000.0, 0, 60);
+        } else {
+          m->env_kind = ahd ? 1 : 0;
+          m->env_curve = kx_d(d, env, "atkCurving", kx_d(d, env, "curve", 0));
+          m->env_attack = nki_clampd(a / 1000.0, 0, 60); m->env_hold = nki_clampd(h / 1000.0, 0, 60);
+          m->env_decay = nki_clampd(dec / 1000.0, 0, 60);
+          m->env_release = ahd ? 0 : nki_clampd(r / 1000.0, 0, 60);
+          m->env_sustain = ahd ? 0 : nki_clampd(s, 0, 1);
+        }
+      } else n->ig_other_mod = 1;
+    } else if (lfo >= 0) {
+      const char *wavetype = kx_attr(d, lfo, "type");
+      const char *freqs = kx_v(d, mod, "frequency");
+      double freq, delay, phase;
+      int wave = nki_xml_lfo_wave(wavetype);
+      NkiMod *m;
+      if (intensity == 0) continue;
+      if (wave < 0 || wave > 3) { n->ig_other_mod = 1; continue; }
+      if (!freqs) freqs = kx_v(d, lfo, "frequency");
+      if (!kx_num(freqs, &freq)) freq = kx_d(d, lfo, "frequency", -1);
+      if (!(freq > 0)) continue;
+      delay = kx_d(d, lfo, "delay", kx_d(d, mod, "delay", 0));
+      phase = kx_d(d, lfo, "startPhase", kx_d(d, mod, "startPhase", 0));
+      if (target != NKIM_T_VOLUME && target != NKIM_T_PITCH && target != NKIM_T_CUTOFF && target != NKIM_T_PAN) {
+        n->ig_other_mod = 1; continue;
+      }
+      m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target; m->source = NKIM_S_LFO; m->intensity = intensity;
+      m->lfo_wave = wave; m->lfo_delay = nki_clampd(delay / 1000.0, 0, 60);
+      m->lfo_freq = nki_clampd(freq, 0, 1000); m->lfo_phase = nki_clampd(phase, 0, 1);
+    }
   }
 }
 
@@ -1723,44 +2259,79 @@ static const char *k1_target(const KxDoc *d, int mod) {
 
 static void k1_parse_intmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
   const char *target;
-  int env;
+  int env, lfo, target_id;
   double inten;
   if (k1_yes(d, mod, "bypass", 0)) return;
   inten = k1_d(d, mod, "intensity", 1);
   if (inten == 0) return;
   target = k1_target(d, mod);
+  if (!target) return;
+  target_id = nki_mod_target(target);
   env = kx_child(d, mod, "Envelope");
-  if (target && !strcmp(target, "volume")) {
-    if (env >= 0) k1_parse_env(n, g, d, env);
-  } else if (env >= 0) n->ig_other_env = 1;
+  lfo = kx_child(d, mod, "LFO");
+  if (lfo < 0) lfo = kx_child(d, mod, "Lfo");
+  if (env >= 0) {
+    const char *type = kx_attr(d, env, "type");
+    double a = k1_d(d, env, "attack", 0), h = k1_d(d, env, "hold", 0), dec = k1_d(d, env, "decay", 0);
+    double r = k1_d(d, env, "release", 0), s = k1_d(d, env, "sustain", 1);
+    int dbd = type && !strcmp(type, "dbd");
+    int ahd = type && !strcmp(type, "ahd");
+    int ahdsr = !type || !strcmp(type, "ahdsr");
+    if (!ahdsr && !ahd && !dbd) { n->ig_other_env = 1; return; }
+    if (target_id == NKIM_T_VOLUME) { k1_parse_env(n, g, d, env); return; }
+    if (target_id == NKIM_T_PITCH || target_id == NKIM_T_CUTOFF || target_id == NKIM_T_PAN) {
+      NkiMod *m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target_id; m->source = NKIM_S_ENV; m->intensity = inten;
+      if (dbd) {
+        double d1 = k1_d(d, env, "decay1", 0), br = k1_d(d, env, "break", 0), d2 = k1_d(d, env, "decay2", 0);
+        m->env_kind = 2;
+        m->env_decay = nki_clampd((br == 0 ? d1 : d1 + d2) / 1000.0, 0, 60);
+      } else {
+        m->env_kind = ahd ? 1 : 0;
+        m->env_curve = k1_d(d, env, "atkCurving", k1_d(d, env, "curve", 0));
+        m->env_attack = nki_clampd(a / 1000.0, 0, 60); m->env_hold = nki_clampd(h / 1000.0, 0, 60);
+        m->env_decay = nki_clampd(dec / 1000.0, 0, 60);
+        m->env_release = ahd ? 0 : nki_clampd(r / 1000.0, 0, 60);
+        m->env_sustain = ahd ? 0 : nki_clampd(s, 0, 1);
+      }
+    } else n->ig_other_env = 1;
+    return;
+  }
+  if (lfo >= 0) {
+    const char *type = kx_attr(d, lfo, "type");
+    double freq = k1_d(d, mod, "frequency", -1), delay, phase;
+    int wave = nki_xml_lfo_wave(type);
+    NkiMod *m;
+    if (freq <= 0) freq = k1_d(d, lfo, "frequency", -1);
+    if (!(freq > 0)) return;
+    if (wave < 0 || wave > 3) { n->ig_other_mod = 1; return; }
+    if (target_id != NKIM_T_VOLUME && target_id != NKIM_T_PITCH && target_id != NKIM_T_CUTOFF && target_id != NKIM_T_PAN) {
+      n->ig_other_mod = 1; return;
+    }
+    delay = k1_d(d, lfo, "delay", k1_d(d, mod, "delay", 0));
+    phase = k1_d(d, lfo, "startPhase", k1_d(d, mod, "startPhase", 0));
+    m = nki_add_mod(g);
+    if (!m) return;
+    m->target = target_id; m->source = NKIM_S_LFO; m->intensity = inten;
+    m->lfo_wave = wave; m->lfo_delay = nki_clampd(delay / 1000.0, 0, 60);
+    m->lfo_freq = nki_clampd(freq, 0, 1000); m->lfo_phase = nki_clampd(phase, 0, 1);
+  }
 }
 
 static void k1_parse_extmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
   const char *src, *target;
   double inten;
+  int stype, cc = -1;
   if (k1_yes(d, mod, "bypass", 0)) return;
   inten = k1_d(d, mod, "intensity", 1);
   if (inten == 0) return;
   src = k1_v(d, mod, "source");
   target = k1_target(d, mod);
   if (!src || !target) return;
-  if (!strcmp(target, "volume")) {
-    if (!_stricmp(src, "velocity")) {
-      g->has_velvol = 1;
-      g->velvol = nki_clampd(inten, 0, 1);
-    } else if (!_stricmp(src, "midiCC")) {
-      int cc = k1_i(d, mod, "ccNumber", -1);
-      if (cc >= 0 && cc < 128 && g->nccvol < 4 && inten > 0) {
-        g->ccvol[g->nccvol].cc = cc;
-        g->ccvol[g->nccvol].depth = nki_clampd(inten, 0, 1);
-        g->ccvol[g->nccvol].curve = -1;
-        g->nccvol++;
-      } else if (inten <= 0) n->ig_other_mod = 1;
-    } else n->ig_other_mod = 1;
-  } else if (!strcmp(target, "pitch")) {
-    if (!_stricmp(src, "pitchBend")) g->bend_cents = (int)floor(inten * 12.0 + (inten >= 0 ? 0.5 : -0.5)) * 100;
-    else n->ig_other_mod = 1;
-  } else n->ig_other_mod = 1;
+  stype = nki_xml_source_stype(src);
+  if (stype == 4) cc = k1_i(d, mod, "ccNumber", -1);
+  nki_handle_external_mod(n, g, target, stype, cc, inten, 0, NULL);
 }
 
 static void k1_parse_group(Nki *n, const KxDoc *d, int ge, int index_attr) {
@@ -2399,27 +2970,10 @@ static int k4_file_sid(K4Ctx *x, uint32_t fid, uint32_t frames) {
   return sid;
 }
 
-static int k4_ascii_tok(const uint8_t *d, size_t n, size_t at, uint32_t *slen, size_t *next) {
-  uint32_t l, i;
-  if (at > n || n - at < 4) return 0;
-  l = le32p(d + at);
-  if (l > 512 || l > n - at - 4) return 0;
-  for (i = 0; i < l; i++) {
-    unsigned char ch = d[at + 4 + i];
-    if (ch < 0x20 || ch > 0x7E) return 0;
-  }
-  *slen = l; *next = at + 4 + l;
-  return 1;
-}
-
 static void k4_parse_internal(Nki *n, NkiGroup *g, const uint8_t *d, size_t len) {
-  size_t pos = 0, b1len, b2len, at;
-  uint32_t mainv, ver, slen, tlen, srcidx = 0, six;
-  size_t tpos;
+  size_t pos = 0, b1len, b2len;
+  uint32_t mainv, ver;
   const uint8_t *b1, *b2;
-  char target[64], source[64];
-  float inten;
-  int found = 0, bypassed = 0, inverted;
   if (len < 16) return;
   mainv = d[pos++];
   if (mainv == 0) { if (pos >= len) return; mainv = d[pos++]; }
@@ -2435,109 +2989,15 @@ static void k4_parse_internal(Nki *n, NkiGroup *g, const uint8_t *d, size_t len)
   b2len = le32p(d + pos); pos += 4;
   if (b2len > len - pos) return;
   b2 = d + pos;
-  if (b1len < 24) return;
-  if (!k4_ascii_tok(b1, b1len, 4, &tlen, &tpos) || !tlen || tlen >= sizeof target) return;
-  memcpy(target, b1 + 8, tlen); target[tlen] = 0;
-  if (tpos + 9 > b1len) return;
-  inten = lef32p(b1 + tpos);
-  inverted = (b1[tpos + 6] & 2) != 0;
-  source[0] = 0;
-  /* find the length-prefixed source name followed by its 4-byte source kind at the end of block 1 */
-  for (at = tpos + 9; at + 12 <= b1len; at++) {
-    size_t nx;
-    if (k4_ascii_tok(b1, b1len, at, &slen, &nx) && slen > 0 && slen < sizeof source && nx + 4 == b1len) {
-      six = le32p(b1 + nx);
-      if (six <= 16) {
-        memcpy(source, b1 + at + 4, slen); source[slen] = 0;
-        srcidx = six; found = 1;
-        if (at >= 8) bypassed = b1[at - 8 + 1] != 0;
-        break;
-      }
-    }
-  }
-  if (!found || bypassed) return;
-  if (inten == 0 || inverted) { if (!strcmp(target, "volume")) n->ig_other_mod = 1; return; }
-  if (!strcmp(target, "volume") && !strncmp(source, "ENV_", 4)) {
-    if (!strcmp(source, "ENV_DBD")) {
-      if (b2len >= 46) {
-        float d1 = lef32p(b2 + 34), brk = lef32p(b2 + 38), d2 = lef32p(b2 + 42);
-        double dec = (brk == 0 ? d1 : d1 + d2) / 1000.0;
-        if (!(dec >= 0)) dec = 0;
-        if (dec > 60) dec = 60;
-        g->env_valid = 1; g->env_attack = g->env_hold = g->env_release = 0; g->env_sustain = 0; g->env_decay = dec;
-      } else n->ig_other_env = 1;
-    } else if (!strncmp(source, "ENV_AHDSR", 9) || !strncmp(source, "ENV_AHD", 7)) {
-      if (b2len >= 59) {
-        float attack = lef32p(b2 + 38), decay = lef32p(b2 + 42), hold = lef32p(b2 + 46);
-        float release = lef32p(b2 + 50), sustain = lef32p(b2 + 54);
-        int ahd = !strcmp(source, "ENV_AHD") || b2[58] != 0;
-        double a, h, de, r, su;
-        if (!(attack >= 0)) attack = 0; if (attack > 60000) attack = 60000;
-        if (!(decay >= 0)) decay = 0; if (decay > 60000) decay = 60000;
-        if (!(hold >= 0)) hold = 0; if (hold > 60000) hold = 60000;
-        if (!(release >= 0)) release = 0; if (release > 60000) release = 60000;
-        a = attack / 1000.0; h = hold / 1000.0; de = decay / 1000.0; r = release / 1000.0;
-        su = sustain >= 0 ? (sustain > 1 ? 1 : sustain) : 0;
-        if (ahd) { su = 0; r = de; }
-        g->env_valid = 1; g->env_attack = a; g->env_hold = h; g->env_decay = de;
-        g->env_release = r; g->env_sustain = su;
-      } else n->ig_other_env = 1;
-    } else if (srcidx == 1) n->ig_lfo_mod = 1;
-    else n->ig_other_env = 1;
-  } else {
-    if (srcidx == 1) n->ig_lfo_mod = 1;
-    else if (srcidx == 5) n->ig_other_mod = 1;
-    else n->ig_other_env = 1;
-  }
+  nki_parse_internal_blocks(n, g, b1, b1len, b2, b2len);
 }
 
 static void k4_parse_external(Nki *n, NkiGroup *g, const uint8_t *d, size_t len) {
-  size_t size, at, q, nx, srcpos = 0;
-  const uint8_t *blk;
-  uint32_t tlen, slen, stype = 33, t;
-  float inten;
-  int flags, inverted, found = 0;
-  char target[64];
+  size_t size;
   if (len < 11) return;
   size = le32p(d + 3);
   if (size < 4 || size > len - 7) return;
-  blk = d + 7;
-  if (le32p(blk) < 1) return;
-  if (!k4_ascii_tok(blk, size, 4, &tlen, &at) || !tlen || tlen >= sizeof target) return;
-  memcpy(target, blk + 8, tlen); target[tlen] = 0;
-  if (at + 9 > size) return;
-  inten = lef32p(blk + at);
-  flags = blk[at + 6]; inverted = (flags & 2) != 0;
-  at += 9;
-  if (!k4_ascii_tok(blk, size, at, &slen, &nx)) return;
-  at = nx;
-  for (q = at; q + 13 <= size; q++) {
-    if (k4_ascii_tok(blk, size, q, &slen, &nx) && slen > 0 && nx + 8 <= size && le32p(blk + nx) == 1) {
-      t = le32p(blk + nx + 4);
-      if (t <= 16) { stype = t; srcpos = nx + 8; found = 1; }
-    }
-  }
-  if (!found) return;
-  if (!strcmp(target, "volume")) {
-    if (stype == 0 || stype == 6) {
-      g->has_velvol = 1;
-      g->velvol = (!inverted && inten > 0) ? nki_clampd(inten, 0, 1) : 0;
-    } else if (stype == 4) {
-      if (g->nccvol < 4 && inten > 0 && !inverted && srcpos < size) {
-        g->ccvol[g->nccvol].cc = blk[srcpos];
-        g->ccvol[g->nccvol].depth = nki_clampd(inten, 0, 1);
-        g->ccvol[g->nccvol].curve = -1;
-        g->nccvol++;
-      } else if (inverted || inten <= 0) n->ig_other_mod = 1;
-    } else n->ig_other_mod = 1;
-  } else if (!strcmp(target, "pitch")) {
-    if (stype == 1) {
-      double semis = fabs((double)inten) * 12.0;
-      if (semis > 48) semis = 48;
-      g->bend_cents = (int)floor(semis + 0.5) * 100;
-    } else n->ig_other_mod = 1;
-  } else if (!strcmp(target, "filterCutoff")) n->ig_other_mod = 1;
-  else n->ig_other_mod = 1;
+  nki_parse_external_block(n, g, d + 7, size);
 }
 
 static int k4_fixed_array(K4Ctx *x, NkiGroup *g, const uint8_t *d, size_t n, int defslots) {
@@ -3499,22 +3959,8 @@ static int k5_filelist(Nki *n, const KPChunk *fl) {
 
 /* ---- modern group modulators ---- */
 
-static int k5_ascii_at(const uint8_t *b, size_t n, size_t off, char *out, size_t cap, size_t *next) {
-  uint32_t L; size_t i;
-  if (off + 4 > n) return 0;
-  L = le32p(b + off);
-  if (L > n - off - 4 || L > 255) return 0;
-  for (i = 0; i < L; i++) { uint8_t c = b[off + 4 + i]; if (c < 0x20 || c > 0x7E) return 0; if (out && i + 1 < cap) out[i] = (char)c; }
-  if (out) out[i < cap ? i : cap - 1] = 0;
-  if (next) *next = off + 4 + L;
-  return 1;
-}
-
 static void k5_internal_mod(Nki *n, NkiGroup *g, const KPChunk *c) {
-  Rd r; uint32_t x, size1, size2; uint8_t b1[1]; Bl blk1, blk2; size_t trailer = (size_t)-1;
-  char target[64] = "", desc[64] = "", source[64] = ""; float intensity = 1; int flags = 0, source_index = -1, bypass = 0;
-  const char *tname;
-  (void)n;
+  Rd r; uint32_t x, size1, size2; Bl blk1, blk2;
   r.p = c->pub.p; r.n = c->pub.n; r.at = 0;
   if (c->id == 0) { if (!rd_u32(&r, &x)) return; }
   if (!rd_u8(&r, &x)) return;
@@ -3526,121 +3972,15 @@ static void k5_internal_mod(Nki *n, NkiGroup *g, const KPChunk *c) {
   if (!rd_u32(&r, &x) || x != 0) return;
   if (!rd_u32(&r, &size2) || size2 > r.n - r.at) return;
   blk2.p = r.p + r.at; blk2.n = size2;
-  (void)b1;
-  /* the trailer ends block 1: 3 flag bytes, 5 unknown, source name, source index (32 bits) */
-  {
-    size_t o, sname_len;
-    for (o = 4; o + 12 <= blk1.n; o++) {
-      if (blk1.p[o] > 1 || blk1.p[o + 1] > 1 || blk1.p[o + 2] > 1) continue;
-      if (!k5_ascii_at(blk1.p, blk1.n, o + 8, source, sizeof source, &sname_len)) continue;
-      if (sname_len + 4 == blk1.n) { trailer = o; source_index = (int)le32p(blk1.p + blk1.n - 4); break; }
-    }
-    if (trailer == (size_t)-1) return;
-    bypass = blk1.p[trailer + 1] > 0;
-    if (bypass) return;
-  }
-  if (blk1.n < 4) return;
-  {
-    uint32_t count = le32p(blk1.p); size_t p = 4, next;
-    if (count < 1) return;
-    if (!k5_ascii_at(blk1.p, blk1.n, p, target, sizeof target, &p)) return;
-    if (p + 9 > blk1.n) return;
-    intensity = lef32p(blk1.p + p); flags = blk1.p[p + 4 + 2]; p += 9;
-    if (!(flags & 0x08)) {
-      if (!k5_ascii_at(blk1.p, blk1.n, p, desc, sizeof desc, &next)) return;
-    }
-  }
-  tname = target;
-  if (strcmp(tname, "volume")) {
-    if (source_index == 0 || source_index == 2) n->ig_other_env = 1;
-    else if (source_index == 1) n->ig_other_mod = 1;
-    return;
-  }
-  if (source_index == 0 || source_index == 2) {
-    int ahd = !strcmp(source, "ENV_AHD"), dbd = !strcmp(source, "ENV_DBD");
-    if (dbd) {
-      if (blk2.n < 46) return;
-      {
-        float d1 = lef32p(blk2.p + 34), br = lef32p(blk2.p + 38), d2 = lef32p(blk2.p + 42);
-        g->env_valid = 1; g->env_attack = g->env_hold = g->env_release = 0; g->env_sustain = 0;
-        g->env_decay = nki_clampd((br == 0 ? d1 : d1 + d2) / 1000.0, 0, 60);
-      }
-    } else if (blk2.n >= 59) {
-      float curve = lef32p(blk2.p + 34), a = lef32p(blk2.p + 38), d = lef32p(blk2.p + 42), h = lef32p(blk2.p + 46);
-      float rel = lef32p(blk2.p + 50), sus = lef32p(blk2.p + 54);
-      (void)curve;
-      g->env_valid = 1;
-      g->env_attack = nki_clampd(a / 1000.0, 0, 60); g->env_hold = nki_clampd(h / 1000.0, 0, 60);
-      g->env_decay = nki_clampd(d / 1000.0, 0, 60); g->env_release = nki_clampd((ahd ? d : rel) / 1000.0, 0, 60);
-      g->env_sustain = nki_clampd(ahd ? 0 : sus, 0, 1);
-    }
-  } else if (source_index == 1) {
-    if (!_strnicmp(source, "LFO", 3)) n->ig_lfo_mod = 1; else n->ig_other_mod = 1;
-  }
+  nki_parse_internal_blocks(n, g, blk1.p, blk1.n, blk2.p, blk2.n);
 }
 
 static void k5_external_mod(Nki *n, NkiGroup *g, const KPChunk *c) {
-  const uint8_t *d = c->pub.p, *blk; size_t len = c->pub.n, bsize, p, i, src_off = (size_t)-1;
-  char target[64] = ""; float intensity = 1; int flags = 0, stype = -1, src_cc = -1; uint32_t count, bsz;
+  const uint8_t *d = c->pub.p, *blk; size_t len = c->pub.n, bsz;
   if (len < 11) return;
   bsz = le32p(d + 3); if (bsz < 4 || bsz > len - 7) return;
-  blk = d + 7; bsize = bsz; count = le32p(blk);
-  if (count < 1 || bsize < 4) return;
-  p = 4;
-  if (!k5_ascii_at(blk, bsize, p, target, sizeof target, &p)) return;
-  if (p + 9 > bsize) return;
-  intensity = lef32p(blk + p); flags = blk[p + 4 + 2];
-  /* after the target, intensity and flags come a shaper/description and then the source: an ASCII name, 1 (32 bits),
-     source type, and for a CC its controller byte. The filler between varies with the version. */
-  for (i = p + 9; i + 10 <= bsize; i++) {
-    size_t next; uint32_t one, st;
-    if (!k5_ascii_at(blk, bsize, i, NULL, 0, &next) || next + 8 > bsize) continue;
-    one = le32p(blk + next); st = le32p(blk + next + 4);
-    if (one != 1 || !(st == 0 || st == 1 || st == 4 || st == 5 || st == 6 || st == 8)) continue;
-    if (st == 4) {
-      if (next + 9 > bsize) continue;
-      src_cc = blk[next + 8];
-    }
-    src_off = i; stype = (int)st; break;
-  }
-  if (src_off == (size_t)-1) return;
-  if (flags & 2) intensity = -intensity;
-  if (!strcmp(target, "volume") && (stype == 0 || stype == 6)) {
-    g->has_velvol = 1; g->velvol = nki_clampd(intensity, 0, 1);
-  } else if (!strcmp(target, "pitch") && stype == 1) {
-    g->bend_cents = (int)floor(intensity * 12.0 + (intensity >= 0 ? 0.5 : -0.5)) * 100;
-  } else if (!strcmp(target, "volume") && stype == 4 && src_cc >= 0) {
-    double d = nki_clampd(intensity, 0, 1);
-    int curve = -1, found;
-    if (src_off >= 512 + 18) {
-      const uint8_t *cp = blk + src_off - 512;
-      int k, ok = 1;
-      for (k = 0; k < 128; k++) {
-        float f;
-        memcpy(&f, cp + k * 4, 4);
-        if (!isfinite(f) || f < 0 || f > 1.001f) { ok = 0; break; }
-      }
-      if (ok) {
-        for (found = 0; found < n->ncurves; found++)
-          if (!memcmp(n->curves[found], cp, 512)) { curve = found; break; }
-        if (curve < 0 && n->ncurves < 100) {
-          if (n->ncurves >= n->capcurves) {
-            int nc = n->capcurves ? n->capcurves * 2 : 8;
-            void *na = realloc(n->curves, (size_t)nc * sizeof *n->curves);
-            if (na) { n->curves = na; n->capcurves = nc; }
-          }
-          if (n->ncurves < n->capcurves) {
-            memcpy(n->curves[n->ncurves], cp, 512);
-            curve = n->ncurves++;
-          }
-        }
-      }
-    }
-    found = -1;
-    for (i = 0; i < (size_t)g->nccvol; i++) if (g->ccvol[i].cc == src_cc) { found = (int)i; break; }
-    if (found < 0 && g->nccvol < 4) found = g->nccvol++;
-    if (found >= 0) { g->ccvol[found].cc = src_cc; g->ccvol[found].depth = d; g->ccvol[found].curve = curve; }
-  } else if (strcmp(target, "volume") != 0) n->ig_other_mod = 1;
+  blk = d + 7;
+  nki_parse_external_block(n, g, blk, bsz);
 }
 
 static void k5_start_criteria(Nki *n, NkiGroup *g, const Bl *b) {
@@ -4921,6 +5261,7 @@ static void snap_group_header(SfzBuild *b, Nki *n, const NkiSnap *s, int gi, dou
     nki_opi(b, "bend_up", cents); nki_opi(b, "bend_down", -cents);
   }
   nki_ccvol_opcode(b, g);
+  nki_emit_mods(b, g);
 }
 
 /* a snapshot whose instrument has no script state: its groups with the snapshot's mutes, volumes and pans */
@@ -5473,6 +5814,7 @@ static void nki_free(Nki *x) {
     x->parts = NULL; x->nparts = 0;
   }
   for (i = 0; i < x->ns; i++) { free(x->s[i].path); free(x->s[i].name); free(x->s[i].rel); }
+  for (i = 0; i < x->ng; i++) free(x->g[i].mods);
   free(x->s); free(x->g); free(x->z);
   for (i = 0; i < x->nsnaps; i++) {
     int r;

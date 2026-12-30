@@ -284,7 +284,7 @@ typedef struct {
   int part;                               /* index into KspFont.parts, -1 when not scripted */
 } KspPresetData;
 #define KSP_MAX_SCRIPT_SLOTS 5
-#define KSP_MAX_GROUP_CCVOL 4
+#define KSP_MAX_GROUP_CCVOL 16
 typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
 typedef struct { int par, group, slot, bus; double val; char *ir; } KspEpInit;
 typedef struct { int start, end; } KspSlice;
