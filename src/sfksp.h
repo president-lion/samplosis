@@ -64,6 +64,19 @@ enum {
   KSP_EP_FL_MIX, KSP_EP_FL_DAMPING,
   KSP_EP_PH_MIX, KSP_EP_PH_CENTER, KSP_EP_PH_NOTCHES, KSP_EP_PH_SPREAD,
   KSP_EP_LIM_THRESHOLD,
+  KSP_EP_SEQ_LMF_GAIN, KSP_EP_SEQ_LMF_FREQ, KSP_EP_SEQ_LMF_Q,
+  KSP_EP_SEQ_HMF_GAIN, KSP_EP_SEQ_HMF_FREQ, KSP_EP_SEQ_HMF_Q,
+  KSP_EP_SEQ_LF_BELL, KSP_EP_SEQ_HF_BELL,
+  KSP_EP_FILTER_TYPE, KSP_EP_ATTACK_CURVE, KSP_EP_RELEASE_TRIGGER,
+  KSP_EP_SPEED, KSP_EP_FREQUENCY, KSP_EP_LOFI_BITS, KSP_EP_DRIVE,
+  KSP_EP_SHAPE, KSP_EP_SHAPE_TYPE,
+  KSP_EP_AMP_BASS, KSP_EP_AMP_MID, KSP_EP_AMP_TREBLE, KSP_EP_AMP_PRESENCE,
+  KSP_EP_AMP_DRIVE, KSP_EP_AMP_GAIN, KSP_EP_AMP_MASTER, KSP_EP_AMP_MIX,
+  KSP_EP_AMP_MONO, KSP_EP_AMP_NOISE, KSP_EP_AMP_NOISECOLOR,
+  KSP_EP_AMP_TREMDEPTH, KSP_EP_AMP_TREMSPEED, KSP_EP_AMP_CAB_SIZE,
+  KSP_EP_AMP_CAB_AIR, KSP_EP_AMP_TONE, KSP_EP_AMP_FILTER,
+  KSP_EP_AMP_SHAPE, KSP_EP_AMP_SHAPE_TYPE,
+  KSP_EP_TR_ATTACK, KSP_EP_TR_SUSTAIN, KSP_EP_TR_INPUT, KSP_EP_TR_SMOOTH,
   KSP_EP_OTHER = 4000
 };
 /* effect type values (the ones scripts compare and set; 0 is an empty slot) */
@@ -286,6 +299,7 @@ SMP_API void ksp_font_free(KspFont *kf);
 int ksp_font_apply_preset(KspFont *kf, int preset, int slot, KspState *st);
 int ksp_font_is_scripted(const KspFont *kf, int preset);
 const KspPart *ksp_font_preset_part(const KspFont *kf, int preset);
+int ksp_const_defined(const char *name);   /* a built-in KSP constant name the VM understands */
 
 /* test hooks (used by the test suite) */
 SMP_API void *smp_ksp_compile(const char *source, char *err, int cap);

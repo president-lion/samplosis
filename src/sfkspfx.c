@@ -60,6 +60,17 @@ enum {
   P_COMP_THRESH, P_COMP_RATIO, P_COMP_ATTACK, P_COMP_RELEASE, P_COMP_MAKEUP, P_COMP_MIX,
   P_COMP_LINK, P_COMP_TYPE, P_COMP_INPUT, P_COMP_HQ,
   P_LIM_THRESH,
+  P_SEQ_LF_G, P_SEQ_LF_F, P_SEQ_LF_Q, P_SEQ_LF_BELL,
+  P_SEQ_LMF_G, P_SEQ_LMF_F, P_SEQ_LMF_Q,
+  P_SEQ_HMF_G, P_SEQ_HMF_F, P_SEQ_HMF_Q,
+  P_SEQ_HF_G, P_SEQ_HF_F, P_SEQ_HF_Q, P_SEQ_HF_BELL,
+  P_LOFI_BITS, P_LOFI_FREQ, P_DRIVE, P_SHAPE, P_SHAPE_TYPE,
+  P_AMP_BASS, P_AMP_MID, P_AMP_TREBLE, P_AMP_PRESENCE,
+  P_AMP_DRIVE, P_AMP_GAIN, P_AMP_MASTER, P_AMP_MIX,
+  P_AMP_MONO, P_AMP_NOISE, P_AMP_NOISECOLOR,
+  P_AMP_TREMDEPTH, P_AMP_TREMSPEED, P_AMP_CAB_SIZE,
+  P_AMP_CAB_AIR, P_AMP_TONE, P_AMP_FILTER, P_AMP_SHAPE, P_AMP_SHAPE_TYPE,
+  P_TR_ATTACK, P_TR_SUSTAIN, P_TR_INPUT, P_TR_SMOOTH,
   P_N
 };
 
@@ -77,8 +88,9 @@ typedef struct {
   /* filter */
   int f_kind;
   double b0, b1, b2, a1, a2, z1[2], z2[2], y1[2];
-  /* 3-band EQ */
+  /* 3-band and 4-band (SEQ) EQ */
   double eq_z1[2][3], eq_z2[2][3];
+  double seq_z1[2][4], seq_z2[2][4];
   /* limiter/compressor and tape saturation state */
   double lim_gain[2];
   double tp_lp[2], tp_out_lp[2];
@@ -93,6 +105,10 @@ typedef struct {
   int running;
   /* phaser all-pass state */
   float ph_z[2][4], ph_fb[2];
+  double lofi_phase;
+  /* guitar amp / transient shaper state */
+  double amp_lp[2], amp_hp[2], amp_mid[2];
+  double tr_fast[2], tr_slow[2];
   /* reverb */
   KfxComb comb[2][KFX_NCOMB];
   KfxAp ap[2][KFX_NAP];
@@ -152,7 +168,7 @@ static void slot_defaults(KFxSlot *s) {
   s->p[P_FL_FEEDBACK] = 0.0; s->p[P_FL_COLOR] = 500000.0;
   s->p[P_PH_DEPTH] = 500000.0; s->p[P_PH_SPEED] = 300000.0; s->p[P_PH_PHASE] = 500000.0;
   s->p[P_PH_FEEDBACK] = 0.0;
-  s->p[P_GN_GAIN] = 500000.0; s->p[P_FILTER_GAIN] = 0.0;
+  s->p[P_GN_GAIN] = 500000.0; s->p[P_FILTER_GAIN] = 500000.0;
   s->p[P_PHASE_INVERT] = 0.0; s->p[P_LR_SWAP] = 0.0;
   s->p[P_EQ_G1] = s->p[P_EQ_G2] = s->p[P_EQ_G3] = 500000.0;
   s->p[P_EQ_F1] = s->p[P_EQ_F2] = s->p[P_EQ_F3] = 500000.0;
@@ -175,6 +191,21 @@ static void slot_defaults(KFxSlot *s) {
   s->p[P_COMP_ATTACK] = 100000.0; s->p[P_COMP_RELEASE] = 200000.0;
   s->p[P_COMP_MAKEUP] = 500000.0; s->p[P_COMP_MIX] = 1000000.0; s->p[P_COMP_LINK] = 1.0;
   s->p[P_COMP_TYPE] = 0.0; s->p[P_COMP_INPUT] = 500000.0; s->p[P_COMP_HQ] = 0.0;
+  s->p[P_SEQ_LF_G] = s->p[P_SEQ_LMF_G] = s->p[P_SEQ_HMF_G] = s->p[P_SEQ_HF_G] = 500000.0;
+  s->p[P_SEQ_LF_F] = s->p[P_SEQ_LMF_F] = s->p[P_SEQ_HMF_F] = s->p[P_SEQ_HF_F] = 500000.0;
+  s->p[P_SEQ_LF_Q] = s->p[P_SEQ_LMF_Q] = s->p[P_SEQ_HMF_Q] = s->p[P_SEQ_HF_Q] = 500000.0;
+  s->p[P_SEQ_LF_BELL] = s->p[P_SEQ_HF_BELL] = 0.0;
+  s->p[P_LOFI_BITS] = 500000.0; s->p[P_LOFI_FREQ] = 500000.0;
+  s->p[P_DRIVE] = 500000.0; s->p[P_SHAPE] = 500000.0; s->p[P_SHAPE_TYPE] = 0.0;
+  s->p[P_AMP_BASS] = s->p[P_AMP_MID] = s->p[P_AMP_TREBLE] = s->p[P_AMP_PRESENCE] = 500000.0;
+  s->p[P_AMP_DRIVE] = s->p[P_AMP_GAIN] = s->p[P_AMP_MASTER] = 500000.0;
+  s->p[P_AMP_MIX] = 1000000.0; s->p[P_AMP_MONO] = 0.0;
+  s->p[P_AMP_NOISE] = s->p[P_AMP_NOISECOLOR] = 0.0;
+  s->p[P_AMP_TREMDEPTH] = 0.0; s->p[P_AMP_TREMSPEED] = 300000.0;
+  s->p[P_AMP_CAB_SIZE] = s->p[P_AMP_CAB_AIR] = 500000.0;
+  s->p[P_AMP_TONE] = s->p[P_AMP_FILTER] = s->p[P_AMP_SHAPE] = 500000.0;
+  s->p[P_AMP_SHAPE_TYPE] = 0.0;
+  s->p[P_TR_ATTACK] = s->p[P_TR_SUSTAIN] = s->p[P_TR_INPUT] = s->p[P_TR_SMOOTH] = 500000.0;
   s->dl_rng = 0x13579bdfu;
 }
 
@@ -261,6 +292,7 @@ static void slot_clear_state(KFxSlot *s) {
   int ch, k;
   s->z1[0] = s->z1[1] = s->z2[0] = s->z2[1] = s->y1[0] = s->y1[1] = 0;
   { int b; for (ch = 0; ch < 2; ch++) for (b = 0; b < 3; b++) s->eq_z1[ch][b] = s->eq_z2[ch][b] = 0; }
+  { int b; for (ch = 0; ch < 2; ch++) for (b = 0; b < 4; b++) s->seq_z1[ch][b] = s->seq_z2[ch][b] = 0; }
   s->lim_gain[0] = s->lim_gain[1] = 1.0;
   s->tp_lp[0] = s->tp_lp[1] = 0.0;
   s->tp_out_lp[0] = s->tp_out_lp[1] = 0.0;
@@ -274,7 +306,9 @@ static void slot_clear_state(KFxSlot *s) {
   s->rev_lp[0] = s->rev_lp[1] = s->rev_hp[0] = s->rev_hp[1] = 0;
   s->rev_er_lp[0] = s->rev_er_lp[1] = s->rev_er_hp[0] = s->rev_er_hp[1] = 0;
   s->rev_phase = 0; s->rev_rphase = 0;
-  s->lfo_phase = 0; s->running = 0; s->dw = 0; s->prei = 0; s->dl_rng = 0x13579bdfu;
+  s->lfo_phase = 0; s->lofi_phase = 0; s->running = 0; s->dw = 0; s->prei = 0; s->dl_rng = 0x13579bdfu;
+  s->amp_lp[0] = s->amp_lp[1] = 0; s->amp_hp[0] = s->amp_hp[1] = 0; s->amp_mid[0] = s->amp_mid[1] = 0;
+  s->tr_fast[0] = s->tr_fast[1] = 0; s->tr_slow[0] = s->tr_slow[1] = 0;
   slot_ir_clear(s);
   for (ch = 0; ch < 2; ch++) {
     if (s->dl[ch]) memset(s->dl[ch], 0, sizeof(float) * (size_t)s->dlen);
@@ -344,142 +378,192 @@ int kspfx_type(const KspFx *fx, int slot) {
   return fx->s[slot].type;
 }
 
+static int kspfx_par_index(int par) {
+  switch (par) {
+    case KSP_EP_CUTOFF: return P_CUTOFF;
+    case KSP_EP_RESONANCE: return P_RESONANCE;
+    case KSP_EP_EFFECT_SUBTYPE: case KSP_EP_FILTER_TYPE: return P_SUBTYPE;
+    case KSP_EP_STEREO: return P_STEREO;
+    case KSP_EP_SEND_DRY_LEVEL: return P_DRY;
+    case KSP_EP_SEND_OUTPUT_GAIN: return P_GAIN;
+    case KSP_EP_INSERT_OUTPUT_GAIN: return P_OUT_GAIN;
+    case KSP_EP_SENDLEVEL0: return P_SEND0;
+    case KSP_EP_SENDLEVEL0 + 1: return P_SEND1;
+    case KSP_EP_SENDLEVEL0 + 2: return P_SEND2;
+    case KSP_EP_SENDLEVEL0 + 3: return P_SEND3;
+    case KSP_EP_SENDLEVEL0 + 4: return P_SEND4;
+    case KSP_EP_SENDLEVEL0 + 5: return P_SEND5;
+    case KSP_EP_SENDLEVEL0 + 6: return P_SEND6;
+    case KSP_EP_SENDLEVEL0 + 7: return P_SEND7;
+    case KSP_EP_GN_GAIN: return P_GN_GAIN;
+    case KSP_EP_FILTER_GAIN: return P_FILTER_GAIN;
+    case KSP_EP_PHASE_INVERT: return P_PHASE_INVERT;
+    case KSP_EP_LR_SWAP: return P_LR_SWAP;
+    case KSP_EP_GAIN1: return P_EQ_G1;
+    case KSP_EP_GAIN2: return P_EQ_G2;
+    case KSP_EP_GAIN3: return P_EQ_G3;
+    case KSP_EP_FREQ1: return P_EQ_F1;
+    case KSP_EP_FREQ2: return P_EQ_F2;
+    case KSP_EP_FREQ3: return P_EQ_F3;
+    case KSP_EP_BW1: return P_EQ_BW1;
+    case KSP_EP_BW2: return P_EQ_BW2;
+    case KSP_EP_BW3: return P_EQ_BW3;
+    case KSP_EP_SEQ_LF_GAIN: return P_SEQ_LF_G;
+    case KSP_EP_SEQ_LF_FREQ: return P_SEQ_LF_F;
+    case KSP_EP_SEQ_LMF_GAIN: return P_SEQ_LMF_G;
+    case KSP_EP_SEQ_LMF_FREQ: return P_SEQ_LMF_F;
+    case KSP_EP_SEQ_LMF_Q: return P_SEQ_LMF_Q;
+    case KSP_EP_SEQ_HMF_GAIN: return P_SEQ_HMF_G;
+    case KSP_EP_SEQ_HMF_FREQ: return P_SEQ_HMF_F;
+    case KSP_EP_SEQ_HMF_Q: return P_SEQ_HMF_Q;
+    case KSP_EP_SEQ_HF_GAIN: return P_SEQ_HF_G;
+    case KSP_EP_SEQ_HF_FREQ: return P_SEQ_HF_F;
+    case KSP_EP_SEQ_LF_BELL: return P_SEQ_LF_BELL;
+    case KSP_EP_SEQ_HF_BELL: return P_SEQ_HF_BELL;
+    case KSP_EP_TP_GAIN: return P_TP_GAIN;
+    case KSP_EP_TP_WARMTH: return P_TP_WARMTH;
+    case KSP_EP_TP_QUALITY: return P_TP_QUALITY;
+    case KSP_EP_TP_HF: return P_TP_HF;
+    case KSP_EP_LIM_IN_GAIN: return P_LIM_IN;
+    case KSP_EP_LIM_RELEASE: return P_LIM_REL;
+    case KSP_EP_RDL_TYPE: return P_RDL_TYPE;
+    case KSP_EP_RDL_TIME: return P_RDL_TIME;
+    case KSP_EP_RDL_TIME_UNIT: return P_RDL_TIME_UNIT;
+    case KSP_EP_RDL_FEEDBACK: return P_RDL_FEEDBACK;
+    case KSP_EP_RDL_LOWCUT: return P_RDL_LOWCUT;
+    case KSP_EP_RDL_HIGHCUT: return P_RDL_HIGHCUT;
+    case KSP_EP_RDL_PINGPONG: return P_RDL_PINGPONG;
+    case KSP_EP_RDL_STEREO: return P_RDL_STEREO;
+    case KSP_EP_RDL_DEPTH: return P_RDL_DEPTH;
+    case KSP_EP_RDL_RATE: return P_RDL_RATE;
+    case KSP_EP_RDL_SATURATION: return P_RDL_SATURATION;
+    case KSP_EP_RDL_MODULATION: return P_RDL_MOD;
+    case KSP_EP_RDL_PAN: return P_RDL_PAN;
+    case KSP_EP_RDL_WIDTH: return P_RDL_WIDTH;
+    case KSP_EP_RDL_LR_OFFSET: return P_RDL_LR_OFFSET;
+    case KSP_EP_RDL_FEEL: return P_RDL_FEEL;
+    case KSP_EP_RDL_ACCENT: return P_RDL_ACCENT;
+    case KSP_EP_RDL_TAPEAGE: return P_RDL_TAPEAGE;
+    case KSP_EP_RDL_BBDTYPE: return P_RDL_BBDTYPE;
+    case KSP_EP_RDL_FLUTTER: return P_RDL_FLUTTER;
+    case KSP_EP_RDL_NOISE: return P_RDL_NOISE;
+    case KSP_EP_RDL_DENSE: return P_RDL_DENSE;
+    case KSP_EP_RDL_QUALITY: return P_RDL_QUALITY;
+    case KSP_EP_RDL_PINGPONG_FLIP: return P_RDL_PINGPONG_FLIP;
+    case KSP_EP_IRC_PREDELAY: return P_IRC_PREDELAY;
+    case KSP_EP_IRC_LEN_ER: return P_IRC_LEN_ER;
+    case KSP_EP_IRC_LP_ER: return P_IRC_LP_ER;
+    case KSP_EP_IRC_HP_ER: return P_IRC_HP_ER;
+    case KSP_EP_IRC_LEN_LR: return P_IRC_LEN_LR;
+    case KSP_EP_IRC_LP_LR: return P_IRC_LP_LR;
+    case KSP_EP_IRC_HP_LR: return P_IRC_HP_LR;
+    case KSP_EP_RV2_TIME: return P_RV2_TIME;
+    case KSP_EP_RV2_SIZE: return P_RV2_SIZE;
+    case KSP_EP_RV2_DAMPING: return P_RV2_DAMPING;
+    case KSP_EP_RV2_PREDELAY: return P_RV2_PREDELAY;
+    case KSP_EP_RV2_HIGHCUT: return P_RV2_HIGHCUT;
+    case KSP_EP_RV2_LOWSHELF: return P_RV2_LOWSHELF;
+    case KSP_EP_RV2_STEREO: return P_RV2_STEREO;
+    case KSP_EP_DL_TIME: return P_DL_TIME;
+    case KSP_EP_DL_TIME_UNIT: return P_DL_TIME_UNIT;
+    case KSP_EP_DL_DAMPING: return P_DL_DAMPING;
+    case KSP_EP_DL_FEEDBACK: return P_DL_FEEDBACK;
+    case KSP_EP_CH_DEPTH: return P_CH_DEPTH;
+    case KSP_EP_CH_SPEED: return P_CH_SPEED;
+    case KSP_EP_CH_PHASE: return P_CH_PHASE;
+    case KSP_EP_CH_SPEED_UNIT: return P_CH_SPEED_UNIT;
+    case KSP_EP_CH_FEEDBACK: return P_CH_FEEDBACK;
+    case KSP_EP_CH_MIX: return P_CH_MIX;
+    case KSP_EP_CH_DELAY: return P_CH_DELAY;
+    case KSP_EP_CH_WIDTH: return P_CH_WIDTH;
+    case KSP_EP_CH_MODE: return P_CH_MODE;
+    case KSP_EP_CH_VOICES: return P_CH_VOICES;
+    case KSP_EP_CH_SCATTER: return P_CH_SCATTER;
+    case KSP_EP_CH_INVERT: return P_CH_INVERT;
+    case KSP_EP_FL_DEPTH: return P_FL_DEPTH;
+    case KSP_EP_FL_SPEED: return P_FL_SPEED;
+    case KSP_EP_FL_SPEED_UNIT: return P_FL_SPEED_UNIT;
+    case KSP_EP_FL_PHASE: return P_FL_PHASE;
+    case KSP_EP_FL_FEEDBACK: return P_FL_FEEDBACK;
+    case KSP_EP_FL_COLOR: return P_FL_COLOR;
+    case KSP_EP_FL_MIX: return P_FL_MIX;
+    case KSP_EP_FL_DAMPING: return P_FL_DAMPING;
+    case KSP_EP_PH_DEPTH: return P_PH_DEPTH;
+    case KSP_EP_PH_SPEED: return P_PH_SPEED;
+    case KSP_EP_PH_SPEED_UNIT: return P_PH_SPEED_UNIT;
+    case KSP_EP_PH_PHASE: return P_PH_PHASE;
+    case KSP_EP_PH_FEEDBACK: return P_PH_FEEDBACK;
+    case KSP_EP_PH_MIX: return P_PH_MIX;
+    case KSP_EP_PH_CENTER: return P_PH_CENTER;
+    case KSP_EP_PH_NOTCHES: return P_PH_NOTCHES;
+    case KSP_EP_PH_SPREAD: return P_PH_SPREAD;
+    case KSP_EP_COMP_THRESHOLD: return P_COMP_THRESH;
+    case KSP_EP_COMP_RATIO: return P_COMP_RATIO;
+    case KSP_EP_COMP_ATTACK: return P_COMP_ATTACK;
+    case KSP_EP_COMP_RELEASE: return P_COMP_RELEASE;
+    case KSP_EP_COMP_MAKEUP: return P_COMP_MAKEUP;
+    case KSP_EP_COMP_MIX: return P_COMP_MIX;
+    case KSP_EP_COMP_LINK: return P_COMP_LINK;
+    case KSP_EP_COMP_TYPE: return P_COMP_TYPE;
+    case KSP_EP_COMP_INPUT: return P_COMP_INPUT;
+    case KSP_EP_COMP_HQ: return P_COMP_HQ;
+    case KSP_EP_LIM_THRESHOLD: return P_LIM_THRESH;
+    case KSP_EP_RV2_TYPE: return P_RV2_TYPE;
+    case KSP_EP_RV2_MOD: return P_RV2_MOD;
+    case KSP_EP_RV2_DIFF: return P_RV2_DIFF;
+    case KSP_EP_RV_COLOUR: return P_RV_COLOUR;
+    case KSP_EP_RV_STEREO: return P_RV_STEREO;
+    case KSP_EP_IRC_ER_LR_BOUNDARY: return P_IRC_BOUNDARY;
+    case KSP_EP_IRC_AUTO_GAIN: return P_IRC_AUTOGAIN;
+    case KSP_EP_IRC_REVERSE: return P_IRC_REVERSE;
+    case KSP_EP_LOFI_BITS: return P_LOFI_BITS;
+    case KSP_EP_FREQUENCY: return P_LOFI_FREQ;
+    case KSP_EP_DRIVE: return P_DRIVE;
+    case KSP_EP_SHAPE: return P_SHAPE;
+    case KSP_EP_SHAPE_TYPE: return P_SHAPE_TYPE;
+    case KSP_EP_AMP_BASS: return P_AMP_BASS;
+    case KSP_EP_AMP_MID: return P_AMP_MID;
+    case KSP_EP_AMP_TREBLE: return P_AMP_TREBLE;
+    case KSP_EP_AMP_PRESENCE: return P_AMP_PRESENCE;
+    case KSP_EP_AMP_DRIVE: return P_AMP_DRIVE;
+    case KSP_EP_AMP_GAIN: return P_AMP_GAIN;
+    case KSP_EP_AMP_MASTER: return P_AMP_MASTER;
+    case KSP_EP_AMP_MIX: return P_AMP_MIX;
+    case KSP_EP_AMP_MONO: return P_AMP_MONO;
+    case KSP_EP_AMP_NOISE: return P_AMP_NOISE;
+    case KSP_EP_AMP_NOISECOLOR: return P_AMP_NOISECOLOR;
+    case KSP_EP_AMP_TREMDEPTH: return P_AMP_TREMDEPTH;
+    case KSP_EP_AMP_TREMSPEED: return P_AMP_TREMSPEED;
+    case KSP_EP_AMP_CAB_SIZE: return P_AMP_CAB_SIZE;
+    case KSP_EP_AMP_CAB_AIR: return P_AMP_CAB_AIR;
+    case KSP_EP_AMP_TONE: return P_AMP_TONE;
+    case KSP_EP_AMP_FILTER: return P_AMP_FILTER;
+    case KSP_EP_AMP_SHAPE: return P_AMP_SHAPE;
+    case KSP_EP_AMP_SHAPE_TYPE: return P_AMP_SHAPE_TYPE;
+    case KSP_EP_TR_ATTACK: return P_TR_ATTACK;
+    case KSP_EP_TR_SUSTAIN: return P_TR_SUSTAIN;
+    case KSP_EP_TR_INPUT: return P_TR_INPUT;
+    case KSP_EP_TR_SMOOTH: return P_TR_SMOOTH;
+    default: return -1;
+  }
+}
 void kspfx_set_param(KspFx *fx, int slot, int par, double value) {
   KFxSlot *s;
+  int pi;
   if (!fx || slot < 0 || slot >= 8) return;
   if (value != value) return;
   s = &fx->s[slot];
-  switch (par) {
-    case KSP_EP_CUTOFF: s->p[P_CUTOFF] = value; break;
-    case KSP_EP_RESONANCE: s->p[P_RESONANCE] = value; break;
-    case KSP_EP_EFFECT_SUBTYPE: s->p[P_SUBTYPE] = value; break;
-    case KSP_EP_STEREO: s->p[P_STEREO] = value; break;
-    case KSP_EP_SEND_DRY_LEVEL: s->p[P_DRY] = value; break;
-    case KSP_EP_SEND_OUTPUT_GAIN: s->p[P_GAIN] = value; break;
-    case KSP_EP_INSERT_OUTPUT_GAIN: s->p[P_OUT_GAIN] = value; break;
-    case KSP_EP_SENDLEVEL0: s->p[P_SEND0] = value; break;
-    case KSP_EP_SENDLEVEL0 + 1: s->p[P_SEND1] = value; break;
-    case KSP_EP_SENDLEVEL0 + 2: s->p[P_SEND2] = value; break;
-    case KSP_EP_SENDLEVEL0 + 3: s->p[P_SEND3] = value; break;
-    case KSP_EP_SENDLEVEL0 + 4: s->p[P_SEND4] = value; break;
-    case KSP_EP_SENDLEVEL0 + 5: s->p[P_SEND5] = value; break;
-    case KSP_EP_SENDLEVEL0 + 6: s->p[P_SEND6] = value; break;
-    case KSP_EP_SENDLEVEL0 + 7: s->p[P_SEND7] = value; break;
-    case KSP_EP_GN_GAIN: s->p[P_GN_GAIN] = value; break;
-    case KSP_EP_FILTER_GAIN: s->p[P_FILTER_GAIN] = value; break;
-    case KSP_EP_PHASE_INVERT: s->p[P_PHASE_INVERT] = value; break;
-    case KSP_EP_LR_SWAP: s->p[P_LR_SWAP] = value; break;
-    case KSP_EP_GAIN1: s->p[P_EQ_G1] = value; break;
-    case KSP_EP_GAIN2: s->p[P_EQ_G2] = value; break;
-    case KSP_EP_GAIN3: s->p[P_EQ_G3] = value; break;
-    case KSP_EP_FREQ1: s->p[P_EQ_F1] = value; break;
-    case KSP_EP_FREQ2: s->p[P_EQ_F2] = value; break;
-    case KSP_EP_FREQ3: s->p[P_EQ_F3] = value; break;
-    case KSP_EP_BW1: s->p[P_EQ_BW1] = value; break;
-    case KSP_EP_BW2: s->p[P_EQ_BW2] = value; break;
-    case KSP_EP_BW3: s->p[P_EQ_BW3] = value; break;
-    case KSP_EP_SEQ_LF_GAIN: s->p[P_EQ_G1] = value; break;
-    case KSP_EP_SEQ_HF_GAIN: s->p[P_EQ_G3] = value; break;
-    case KSP_EP_SEQ_LF_FREQ: s->p[P_EQ_F1] = value; break;
-    case KSP_EP_SEQ_HF_FREQ: s->p[P_EQ_F3] = value; break;
-    case KSP_EP_TP_GAIN: s->p[P_TP_GAIN] = value; break;
-    case KSP_EP_TP_WARMTH: s->p[P_TP_WARMTH] = value; break;
-    case KSP_EP_TP_QUALITY: s->p[P_TP_QUALITY] = value; break;
-    case KSP_EP_TP_HF: s->p[P_TP_HF] = value; break;
-    case KSP_EP_LIM_IN_GAIN: s->p[P_LIM_IN] = value; break;
-    case KSP_EP_LIM_RELEASE: s->p[P_LIM_REL] = value; break;
-    case KSP_EP_RDL_TYPE: s->p[P_RDL_TYPE] = value; break;
-    case KSP_EP_RDL_TIME: s->p[P_RDL_TIME] = value; break;
-    case KSP_EP_RDL_TIME_UNIT: s->p[P_RDL_TIME_UNIT] = value; break;
-    case KSP_EP_RDL_FEEDBACK: s->p[P_RDL_FEEDBACK] = value; break;
-    case KSP_EP_RDL_LOWCUT: s->p[P_RDL_LOWCUT] = value; break;
-    case KSP_EP_RDL_HIGHCUT: s->p[P_RDL_HIGHCUT] = value; break;
-    case KSP_EP_RDL_PINGPONG: s->p[P_RDL_PINGPONG] = value; break;
-    case KSP_EP_RDL_STEREO: s->p[P_RDL_STEREO] = value; break;
-    case KSP_EP_RDL_DEPTH: s->p[P_RDL_DEPTH] = value; break;
-    case KSP_EP_RDL_RATE: s->p[P_RDL_RATE] = value; break;
-    case KSP_EP_RDL_SATURATION: s->p[P_RDL_SATURATION] = value; break;
-    case KSP_EP_RDL_MODULATION: s->p[P_RDL_MOD] = value; break;
-    case KSP_EP_RDL_PAN: s->p[P_RDL_PAN] = value; break;
-    case KSP_EP_RDL_WIDTH: s->p[P_RDL_WIDTH] = value; break;
-    case KSP_EP_RDL_LR_OFFSET: s->p[P_RDL_LR_OFFSET] = value; break;
-    case KSP_EP_RDL_FEEL: s->p[P_RDL_FEEL] = value; break;
-    case KSP_EP_RDL_ACCENT: s->p[P_RDL_ACCENT] = value; break;
-    case KSP_EP_RDL_TAPEAGE: s->p[P_RDL_TAPEAGE] = value; break;
-    case KSP_EP_RDL_BBDTYPE: s->p[P_RDL_BBDTYPE] = value; break;
-    case KSP_EP_RDL_FLUTTER: s->p[P_RDL_FLUTTER] = value; break;
-    case KSP_EP_RDL_NOISE: s->p[P_RDL_NOISE] = value; break;
-    case KSP_EP_RDL_DENSE: s->p[P_RDL_DENSE] = value; break;
-    case KSP_EP_RDL_QUALITY: s->p[P_RDL_QUALITY] = value; break;
-    case KSP_EP_RDL_PINGPONG_FLIP: s->p[P_RDL_PINGPONG_FLIP] = value; break;
-    case KSP_EP_IRC_PREDELAY: s->p[P_IRC_PREDELAY] = value; break;
-    case KSP_EP_IRC_LEN_ER: s->p[P_IRC_LEN_ER] = value; break;
-    case KSP_EP_IRC_LP_ER: s->p[P_IRC_LP_ER] = value; break;
-    case KSP_EP_IRC_HP_ER: s->p[P_IRC_HP_ER] = value; break;
-    case KSP_EP_IRC_LEN_LR: s->p[P_IRC_LEN_LR] = value; break;
-    case KSP_EP_IRC_LP_LR: s->p[P_IRC_LP_LR] = value; break;
-    case KSP_EP_IRC_HP_LR: s->p[P_IRC_HP_LR] = value; break;
-    case KSP_EP_RV2_TIME: s->p[P_RV2_TIME] = value; break;
-    case KSP_EP_RV2_SIZE: s->p[P_RV2_SIZE] = value; break;
-    case KSP_EP_RV2_DAMPING: s->p[P_RV2_DAMPING] = value; break;
-    case KSP_EP_RV2_PREDELAY: s->p[P_RV2_PREDELAY] = value; break;
-    case KSP_EP_RV2_HIGHCUT: s->p[P_RV2_HIGHCUT] = value; break;
-    case KSP_EP_RV2_LOWSHELF: s->p[P_RV2_LOWSHELF] = value; break;
-    case KSP_EP_RV2_STEREO: s->p[P_RV2_STEREO] = value; break;
-    case KSP_EP_DL_TIME: s->p[P_DL_TIME] = value; break;
-    case KSP_EP_DL_TIME_UNIT: s->p[P_DL_TIME_UNIT] = value; break;
-    case KSP_EP_DL_DAMPING: s->p[P_DL_DAMPING] = value; break;
-    case KSP_EP_DL_FEEDBACK: s->p[P_DL_FEEDBACK] = value; break;
-    case KSP_EP_CH_DEPTH: s->p[P_CH_DEPTH] = value; break;
-    case KSP_EP_CH_SPEED: s->p[P_CH_SPEED] = value; break;
-    case KSP_EP_CH_PHASE: s->p[P_CH_PHASE] = value; break;
-    case KSP_EP_CH_SPEED_UNIT: s->p[P_CH_SPEED_UNIT] = value; break;
-    case KSP_EP_CH_FEEDBACK: s->p[P_CH_FEEDBACK] = value; break;
-    case KSP_EP_CH_MIX: s->p[P_CH_MIX] = value; break;
-    case KSP_EP_CH_DELAY: s->p[P_CH_DELAY] = value; break;
-    case KSP_EP_CH_WIDTH: s->p[P_CH_WIDTH] = value; break;
-    case KSP_EP_CH_MODE: s->p[P_CH_MODE] = value; break;
-    case KSP_EP_CH_VOICES: s->p[P_CH_VOICES] = value; break;
-    case KSP_EP_CH_SCATTER: s->p[P_CH_SCATTER] = value; break;
-    case KSP_EP_CH_INVERT: s->p[P_CH_INVERT] = value; break;
-    case KSP_EP_FL_DEPTH: s->p[P_FL_DEPTH] = value; break;
-    case KSP_EP_FL_SPEED: s->p[P_FL_SPEED] = value; break;
-    case KSP_EP_FL_SPEED_UNIT: s->p[P_FL_SPEED_UNIT] = value; break;
-    case KSP_EP_FL_PHASE: s->p[P_FL_PHASE] = value; break;
-    case KSP_EP_FL_FEEDBACK: s->p[P_FL_FEEDBACK] = value; break;
-    case KSP_EP_FL_COLOR: s->p[P_FL_COLOR] = value; break;
-    case KSP_EP_FL_MIX: s->p[P_FL_MIX] = value; break;
-    case KSP_EP_FL_DAMPING: s->p[P_FL_DAMPING] = value; break;
-    case KSP_EP_PH_DEPTH: s->p[P_PH_DEPTH] = value; break;
-    case KSP_EP_PH_SPEED: s->p[P_PH_SPEED] = value; break;
-    case KSP_EP_PH_SPEED_UNIT: s->p[P_PH_SPEED_UNIT] = value; break;
-    case KSP_EP_PH_PHASE: s->p[P_PH_PHASE] = value; break;
-    case KSP_EP_PH_FEEDBACK: s->p[P_PH_FEEDBACK] = value; break;
-    case KSP_EP_PH_MIX: s->p[P_PH_MIX] = value; break;
-    case KSP_EP_PH_CENTER: s->p[P_PH_CENTER] = value; break;
-    case KSP_EP_PH_NOTCHES: s->p[P_PH_NOTCHES] = value; break;
-    case KSP_EP_PH_SPREAD: s->p[P_PH_SPREAD] = value; break;
-    case KSP_EP_COMP_THRESHOLD: s->p[P_COMP_THRESH] = value; break;
-    case KSP_EP_COMP_RATIO: s->p[P_COMP_RATIO] = value; break;
-    case KSP_EP_COMP_ATTACK: s->p[P_COMP_ATTACK] = value; break;
-    case KSP_EP_COMP_RELEASE: s->p[P_COMP_RELEASE] = value; break;
-    case KSP_EP_COMP_MAKEUP: s->p[P_COMP_MAKEUP] = value; break;
-    case KSP_EP_COMP_MIX: s->p[P_COMP_MIX] = value; break;
-    case KSP_EP_COMP_LINK: s->p[P_COMP_LINK] = value; break;
-    case KSP_EP_COMP_TYPE: s->p[P_COMP_TYPE] = value; break;
-    case KSP_EP_COMP_INPUT: s->p[P_COMP_INPUT] = value; break;
-    case KSP_EP_COMP_HQ: s->p[P_COMP_HQ] = value; break;
-    case KSP_EP_LIM_THRESHOLD: s->p[P_LIM_THRESH] = value; break;
-    case KSP_EP_RV2_TYPE: s->p[P_RV2_TYPE] = value; break;
-    case KSP_EP_RV2_MOD: s->p[P_RV2_MOD] = value; break;
-    case KSP_EP_RV2_DIFF: s->p[P_RV2_DIFF] = value; break;
-    case KSP_EP_RV_COLOUR: s->p[P_RV_COLOUR] = value; break;
-    case KSP_EP_RV_STEREO: s->p[P_RV_STEREO] = value; break;
-    case KSP_EP_IRC_ER_LR_BOUNDARY: s->p[P_IRC_BOUNDARY] = value; break;
-    case KSP_EP_IRC_AUTO_GAIN: s->p[P_IRC_AUTOGAIN] = value; break;
-    case KSP_EP_IRC_REVERSE: s->p[P_IRC_REVERSE] = value; break;
-    default: break;
-  }
+  pi = kspfx_par_index(par);
+  if (pi >= 0) s->p[pi] = value;
+}
+double kspfx_get_param(const KspFx *fx, int slot, int par) {
+  int pi;
+  if (!fx || slot < 0 || slot >= 8) return 0.0;
+  pi = kspfx_par_index(par);
+  return pi >= 0 ? fx->s[slot].p[pi] : 0.0;
+}
+int kspfx_bypass(const KspFx *fx, int slot) {
+  return fx && slot >= 0 && slot < 8 ? fx->s[slot].bypass : 0;
 }
 
 /* ---- convolution impulse responses (IRC slots loaded with load_ir_sample) ---- */
@@ -655,6 +739,8 @@ static int filter_kind(double sub) {
   if (v == 15) return 2;   /* HP4 (2-pole approximation) */
   if (v == 12 || v == 14) return 1;  /* LP2 / LP4 */
   if (v == 0) return 1;
+  if (v == 17 || v == 18 || v == 19) return 4;  /* SV_BP1/2/4 */
+  if (v == 20 || v == 21 || v == 22) return 3;  /* SV_BR1/2/4 */
   /* named Kontakt legacy values some scripts may use: 0..9 are LP/HP/BP/BR families */
   if (v == 2 || v == 3) return 4;    /* BP variants */
   if (v == 8 || v == 9) return 3;    /* notch */
@@ -689,14 +775,14 @@ static void filter_coeffs(KFxSlot *s, double rate) {
 }
 
 static void filter_run(KFxSlot *s, float *l, float *r, int n, double rate) {
-  int ch, i;
+  int ch, i, wire = 0;
   double fc;
   filter_coeffs(s, rate);
-  if (s->f_kind == 1) { /* lowpass at the top is a wire */
+  if (s->f_kind == 1) { /* lowpass at the top is a wire (filter gain still applies) */
     fc = 20.0 * pow(1000.0, kclamp(s->p[P_CUTOFF], 0, 1000000) / 1000000.0);
-    if (fc >= 0.45 * rate - 1e-6 && s->p[P_RESONANCE] <= 0) return;
+    if (fc >= 0.45 * rate - 1e-6 && s->p[P_RESONANCE] <= 0) wire = 1;
   }
-  for (ch = 0; ch < 2; ch++) {
+  for (ch = 0; ch < 2 && !wire; ch++) {
     float *x = ch ? r : l;
     if (s->f_kind == 5 || s->f_kind == 6) {
       double y = s->y1[ch];
@@ -716,6 +802,15 @@ static void filter_run(KFxSlot *s, float *l, float *r, int n, double rate) {
       }
       s->z1[ch] = fabs(z1) < 1e-20 ? 0 : z1;
       s->z2[ch] = fabs(z2) < 1e-20 ? 0 : z2;
+    }
+  }
+  /* Filter gain is a dB trim around the neutral 500,000 value. */
+  {
+    double gdb = (kclamp(s->p[P_FILTER_GAIN], 0.0, 1000000.0) - 500000.0) / 500000.0 * 24.0;
+    if (fabs(gdb) > 1e-9) {
+      float fg = (float)pow(10.0, gdb / 20.0);
+      int i;
+      for (i = 0; i < n; i++) { l[i] *= fg; r[i] *= fg; }
     }
   }
 }
@@ -1469,6 +1564,130 @@ static void eq3_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   }
 }
 
+/* 4-band SEQ EQ (LF / LMF / HMF / HF with bell switches) used by SOLID GEQ slots alongside the 3-band controls. */
+static void seqeq_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double c[4][5], db[4], hz[4], bw[4];
+  int b, ch, i, any = 0;
+  static const int gp[4] = {P_SEQ_LF_G, P_SEQ_LMF_G, P_SEQ_HMF_G, P_SEQ_HF_G};
+  static const int fp[4] = {P_SEQ_LF_F, P_SEQ_LMF_F, P_SEQ_HMF_F, P_SEQ_HF_F};
+  static const int qp[4] = {P_SEQ_LF_Q, P_SEQ_LMF_Q, P_SEQ_HMF_Q, P_SEQ_HF_Q};
+  for (b = 0; b < 4; b++) {
+    db[b] = eq_gain_db(s->p[gp[b]]);
+    hz[b] = eq_freq_hz(s->p[fp[b]]);
+    bw[b] = eq_bw_oct(s->p[qp[b]]);
+    eq_band_coeffs(hz[b], bw[b], db[b], rate, c[b]);
+    if (fabs(db[b]) > 1e-9) any = 1;
+  }
+  if (!any) return;
+  for (ch = 0; ch < 2; ch++) {
+    float *x = ch ? r : l;
+    double z1[4], z2[4];
+    for (b = 0; b < 4; b++) { z1[b] = s->seq_z1[ch][b]; z2[b] = s->seq_z2[ch][b]; }
+    for (i = 0; i < n; i++) {
+      double y = x[i];
+      for (b = 0; b < 4; b++) {
+        double o;
+        if (fabs(db[b]) < 1e-9) continue;
+        o = c[b][0] * y + z1[b];
+        z1[b] = c[b][1] * y - c[b][3] * o + z2[b];
+        z2[b] = c[b][2] * y - c[b][4] * o;
+        y = o;
+      }
+      x[i] = (float)y;
+    }
+    for (b = 0; b < 4; b++) {
+      s->seq_z1[ch][b] = fabs(z1[b]) < 1e-20 ? 0 : z1[b];
+      s->seq_z2[ch][b] = fabs(z2[b]) < 1e-20 ? 0 : z2[b];
+    }
+  }
+}
+
+/* Lo-Fi: bit-depth reduction and sample-and-hold rate reduction. */
+static void lofi_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double bits = 1.0 + 15.0 * kclamp(s->p[P_LOFI_BITS] / 1000000.0, 0.0, 1.0);
+  double q = pow(2.0, bits - 1.0);
+  double step = 0.02 + 0.98 * kclamp(s->p[P_LOFI_FREQ] / 1000000.0, 0.0, 1.0);
+  int i;
+  for (i = 0; i < n; i++) {
+    double a = l[i], b = r[i];
+    s->lofi_phase += step;
+    if (s->lofi_phase >= 1.0) {
+      s->lofi_phase -= floor(s->lofi_phase);
+      s->z1[0] = floor(a * q + (a >= 0 ? 0.5 : -0.5)) / q;
+      s->y1[0] = floor(b * q + (b >= 0 ? 0.5 : -0.5)) / q;
+    }
+    l[i] = (float)s->z1[0]; r[i] = (float)s->y1[0];
+  }
+}
+
+/* Guitar amp/cabinet family approximation: shared drive, tone and mix controls. */
+static void amp_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double drive = pow(10.0, eq_norm_db(s->p[P_AMP_DRIVE], 24.0) / 20.0);
+  double gain = pow(10.0, eq_norm_db(s->p[P_AMP_GAIN], 18.0) / 20.0);
+  double master = pow(10.0, eq_norm_db(s->p[P_AMP_MASTER], 18.0) / 20.0);
+  double gb = pow(10.0, eq_norm_db(s->p[P_AMP_BASS], 18.0) / 20.0);
+  double gm = pow(10.0, eq_norm_db(s->p[P_AMP_MID], 18.0) / 20.0);
+  double gt = pow(10.0, eq_norm_db(s->p[P_AMP_TREBLE], 18.0) / 20.0);
+  double gp = pow(10.0, eq_norm_db(s->p[P_AMP_PRESENCE], 18.0) / 20.0);
+  double pro = 1.0 - kclamp(s->p[P_AMP_MIX] / 1000000.0, 0.0, 1.0);
+  double lo_c = 1.0 - exp(-2.0 * KFX_PI * 260.0 / rate);
+  double hi_c = 1.0 - exp(-2.0 * KFX_PI * 4200.0 / rate);
+  double air_c = 1.0 - exp(-2.0 * KFX_PI * 8000.0 / rate);
+  double cab_lp = 1.0 - exp(-2.0 * KFX_PI * (2200.0 + 6000.0 * kclamp(s->p[P_AMP_CAB_SIZE] / 1000000.0, 0, 1)) / rate);
+  double mix = kclamp(s->p[P_AMP_MIX] / 1000000.0, 0.0, 1.0);
+  int mono = s->p[P_AMP_MONO] > 0.5, i, ch;
+  double shape = 0.25 + 2.5 * kclamp(s->p[P_AMP_SHAPE] / 1000000.0, 0.0, 1.0);
+  for (i = 0; i < n; i++) {
+    double dryl = l[i], dryr = r[i];
+    double a = dryl * drive * gain * shape, b = dryr * drive * gain * shape;
+    if (mono) { double m = (a + b) * 0.5; a = b = m; }
+    a = tanh(a); b = tanh(b);
+    for (ch = 0; ch < 2; ch++) {
+      double x = ch ? b : a;
+      double ylo, yhp, ymid, yair, y;
+      s->amp_lp[ch] += lo_c * (x - s->amp_lp[ch]);
+      s->amp_hp[ch] += hi_c * (x - s->amp_hp[ch]);
+      s->amp_mid[ch] += air_c * (x - s->amp_mid[ch]);
+      ylo = s->amp_lp[ch];
+      yhp = x - s->amp_hp[ch];
+      ymid = s->amp_hp[ch] - s->amp_lp[ch];
+      yair = x - s->amp_mid[ch];
+      y = ylo * gb + ymid * gm + yhp * gt + yair * (gp - 1.0) * 0.5;
+      y *= master;
+      y = y * (1.0 - kclamp(0.9 * cab_lp, 0.0, 0.9)) + (ch ? b : a) * kclamp(0.9 * cab_lp, 0.0, 0.9);
+      if (ch == 0) l[i] = (float)(dryl * pro + y * mix);
+      else r[i] = (float)(dryr * pro + y * mix);
+    }
+  }
+}
+
+/* Transient Master approximation: fast/slow envelope difference drives attack shaping, slow envelope sustain. */
+static void transient_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double in = pow(10.0, eq_norm_db(s->p[P_TR_INPUT], 24.0) / 20.0);
+  double att = (s->p[P_TR_ATTACK] - 500000.0) / 500000.0;
+  double sus = (s->p[P_TR_SUSTAIN] - 500000.0) / 500000.0;
+  double fast_c = 1.0 - exp(-2.0 * KFX_PI * 60.0 / rate);
+  double slow_c = 1.0 - exp(-2.0 * KFX_PI * 8.0 / rate);
+  int i;
+  for (i = 0; i < n; i++) {
+    double a = l[i] * in, b = r[i] * in, outl, outr;
+    double fa = fabs(a), fb = fabs(b), tr;
+    s->tr_fast[0] += fast_c * (fa - s->tr_fast[0]);
+    s->tr_fast[1] += fast_c * (fb - s->tr_fast[1]);
+    s->tr_slow[0] += slow_c * (s->tr_fast[0] - s->tr_slow[0]);
+    s->tr_slow[1] += slow_c * (s->tr_fast[1] - s->tr_slow[1]);
+    tr = (s->tr_fast[0] - s->tr_slow[0]) * 2.5;
+    if (tr < -0.9) tr = -0.9; else if (tr > 2.0) tr = 2.0;
+    outl = a * (1.0 + att * tr) * (1.0 + sus * kclamp(s->tr_slow[0] * 1.5, 0.0, 0.6));
+    tr = (s->tr_fast[1] - s->tr_slow[1]) * 2.5;
+    if (tr < -0.9) tr = -0.9; else if (tr > 2.0) tr = 2.0;
+    outr = b * (1.0 + att * tr) * (1.0 + sus * kclamp(s->tr_slow[1] * 1.5, 0.0, 0.6));
+    if (outl > 4.0) outl = 4.0; else if (outl < -4.0) outl = -4.0;
+    if (outr > 4.0) outr = 4.0; else if (outr < -4.0) outr = -4.0;
+    l[i] = (float)outl; r[i] = (float)outr;
+  }
+}
+
 /* ---- chain ---- */
 
 static void kfx_run_slot(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
@@ -1485,12 +1704,15 @@ static void kfx_run_slot(KFxSlot *s, float *l, float *r, int n, double bpm, doub
     case KSP_EFX_PHASER: phaser_run(s, l, r, n, bpm, rate); break;
     case KSP_EFX_GAINER: gainer_run(s, l, r, n); break;
     case KSP_EFX_INVERTER: inverter_run(s, l, r, n); break;
-    case KSP_EFX_SOLID_GEQ: eq3_run(s, l, r, n, rate); break;
+    case KSP_EFX_SOLID_GEQ: eq3_run(s, l, r, n, rate); seqeq_run(s, l, r, n, rate); break;
     case KSP_EFX_PLATEREVERB: case KSP_EFX_RAUM: reverb_run(s, l, r, n, rate, 0); break;
     case KSP_EFX_TAPE_SAT: tape_run(s, l, r, n, rate); break;
     case KSP_EFX_COMPRESSOR: compressor_run(s, l, r, n, rate); break;
     case KSP_EFX_LIMITER: limiter_run(s, l, r, n, rate, 0); break;
     case KSP_EFX_LIMITER_TC: limiter_run(s, l, r, n, rate, 1); break;
+    case KSP_EFX_LOFI: lofi_run(s, l, r, n, rate); break;
+    case KSP_EFX_TRANS_MASTER: transient_run(s, l, r, n, rate); break;
+    case KSP_EFX_OTHER: amp_run(s, l, r, n, rate); break;
     case KSP_EFX_DISTORTION: case KSP_EFX_DSTORTION: case KSP_EFX_SKREAMER:
       tape_run(s, l, r, n, rate); break;
     default: break;

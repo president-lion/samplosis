@@ -1691,6 +1691,170 @@ def test_scripted_legacy_send_modulation_effects(lib, tmp_path):
         assert float(np.max(np.abs(x.mean(axis=1) - dry.mean(axis=1)))) > 0.01, name
 
 
+def test_scripted_insert_effect_defaults_autoactivation_and_send_type(lib, tmp_path):
+    """Insert slots activate compressor parameters without an explicit EFFECT_TYPE, read real effect defaults,
+    and can infer/read/write send effect types."""
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $t := 0
+  declare $st := -1
+  $t := get_engine_par($ENGINE_PAR_SCOMP_THRESHOLD, -1, 3, $NI_INSERT_BUS)
+  if ($t = 500000)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_SCOMP_THRESHOLD, 250000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SCOMP_RATIO, 900000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SCOMP_ATTACK, 10000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SCOMP_RELEASE, 100000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SCOMP_MAKEUP, 650000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SCOMP_MIX, 1000000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RDL_TIME, 100000, -1, 0, $NI_SEND_BUS)
+  $st := get_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, -1, 0, $NI_SEND_BUS)
+  if ($st = $EFFECT_TYPE_REPLIKA)
+    $ok := $ok + 1
+  end if
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_CHORUS, -1, 1, $NI_SEND_BUS)
+  $st := get_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, -1, 1, $NI_SEND_BUS)
+  if ($st = $EFFECT_TYPE_CHORUS)
+    $ok := $ok + 1
+  end if
+  if ($ok = 3)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 200000)
+  end if
+end on
+"""
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "CompDry", PLAIN_PLAY_SCRIPT),
+                  0, tmp_path, "comp_dry", secs=0.22, events="midi 144 60 100 0\n")
+    comp = _render(lib, _simple_scripted_nki(tmp_path, "CompAuto", script),
+                   0, tmp_path, "comp_auto", secs=0.22, events="midi 144 60 100 0\n")
+    assert _rms(comp) > 0.005
+    assert float(np.mean(np.abs(comp.mean(axis=1) - dry.mean(axis=1)))) > 0.003
+
+
+def test_scripted_filter_gain_seq_eq_and_lofi_inserts(lib, tmp_path):
+    """Filter cutoff/gain, 4-band SEQ EQ and Lo-Fi parameters activate and audibly change insert effects."""
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "FxAutoDry", PLAIN_PLAY_SCRIPT),
+                  0, tmp_path, "fxauto_dry", secs=0.22, events="midi 144 60 100 0\n")
+    dry_rms = _rms(dry)
+
+    def run(tag, body):
+        script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+%s
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 200000)
+end on
+""" % body
+        return _render(lib, _simple_scripted_nki(tmp_path, tag, script), 0, tmp_path, tag.lower(),
+                       secs=0.22, events="midi 144 60 100 0\n")
+
+    lp = run("AutoLP", "  set_engine_par($ENGINE_PAR_CUTOFF, 150000, -1, 0, $NI_INSERT_BUS)")
+    assert _rms(lp) < dry_rms * 0.35
+    gain = run("FilterGain", "  set_engine_par($ENGINE_PAR_FILTER_GAIN, 750000, -1, 0, $NI_INSERT_BUS)")
+    assert _rms(gain) > dry_rms * 2.0
+    seq = run("SeqEq", "  set_engine_par($ENGINE_PAR_SEQ_LMF_FREQ, 450000, -1, 0, $NI_INSERT_BUS)\n"
+                       "  set_engine_par($ENGINE_PAR_SEQ_LMF_GAIN, 750000, -1, 0, $NI_INSERT_BUS)\n"
+                       "  set_engine_par($ENGINE_PAR_SEQ_LMF_Q, 500000, -1, 0, $NI_INSERT_BUS)")
+    assert _rms(seq) > dry_rms * 1.5
+    lofi = run("LoFi", "  set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_LOFI, -1, 0, $NI_INSERT_BUS)\n"
+                       "  set_engine_par($ENGINE_PAR_BITS, 400000, -1, 0, $NI_INSERT_BUS)\n"
+                       "  set_engine_par($ENGINE_PAR_FREQUENCY, 200000, -1, 0, $NI_INSERT_BUS)")
+    assert float(np.mean(np.abs(lofi - dry))) > 0.005
+
+
+def test_scripted_amp_and_transient_master_effects(lib, tmp_path):
+    """Guitar amp/cabinet family parameters and Transient Master effects are audible on insert slots."""
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "AmpDry", PLAIN_PLAY_SCRIPT),
+                  0, tmp_path, "amp_dry", secs=0.25, events="midi 144 60 100 0\n")
+
+    def run(tag, body):
+        script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+%s
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 250000)
+end on
+""" % body
+        return _render(lib, _simple_scripted_nki(tmp_path, tag, script), 0, tmp_path, tag.lower(),
+                       secs=0.25, events="midi 144 60 100 0\n")
+
+    amp = run("AmpAuto", "  set_engine_par($ENGINE_PAR_DS_DRIVE, 900000, -1, 0, $NI_INSERT_BUS)\n"
+                         "  set_engine_par($ENGINE_PAR_DS_BASS, 750000, -1, 0, $NI_INSERT_BUS)\n"
+                         "  set_engine_par($ENGINE_PAR_DS_TREBLE, 250000, -1, 0, $NI_INSERT_BUS)")
+    assert float(np.mean(np.abs(amp - dry))) > 0.01
+    trans = run("Transient", "  set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TRANS_MASTER, -1, 0, $NI_INSERT_BUS)\n"
+                             "  set_engine_par($ENGINE_PAR_TR_ATTACK, 900000, -1, 0, $NI_INSERT_BUS)\n"
+                             "  set_engine_par($ENGINE_PAR_TR_SUSTAIN, 850000, -1, 0, $NI_INSERT_BUS)")
+    assert float(np.mean(np.abs(trans - dry))) > 0.005
+
+
+def test_scripted_velocity_modulator_intensity(lib, tmp_path):
+    """find_mod('VEL_VOLUME') and MOD_TARGET_INTENSITY scale group velocity response."""
+    def script(body):
+        return """{ Compiled on test }
+on init
+  declare $m := -1
+  $m := find_mod(0, "VEL_VOLUME")
+end on
+on note
+  ignore_event($EVENT_ID)
+%s
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 200000)
+end on
+""" % body
+
+    def render(nki, tag, vel):
+        return _rms(_render(lib, nki, 0, tmp_path, tag, secs=0.22,
+                            events="midi 144 60 %d 0\n" % vel))
+    flat = _simple_scripted_nki(tmp_path, "VelFlat", script(""))
+    shaped = _simple_scripted_nki(tmp_path, "VelShaped", script(
+        "  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 1000000, 0, $m, -1)"))
+    a = render(flat, "vel_flat_30", 30)
+    b = render(flat, "vel_flat_100", 100)
+    c = render(shaped, "vel_shaped_30", 30)
+    d = render(shaped, "vel_shaped_100", 100)
+    assert a > 0.005 and b > 0.005 and d > 0.005
+    assert 0.5 < a / b < 2.0
+    assert c / d < 0.3
+
+
+def test_scripted_effect_params_report_supported(lib, tmp_path):
+    """Engine parameters and effect types handled by the runtime no longer appear as ignored KSP effects."""
+    script = """{ Compiled on test }
+on init
+  declare $x := 0
+  $x := get_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 0, find_mod(0, "VEL_VOLUME"), -1)
+  $x := get_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 0, find_mod(0, "PB_PITCH"), -1)
+  set_engine_par($ENGINE_PAR_SENDLEVEL_0, 500000, 0, 5, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SCOMP_THRESHOLD, 500000, -1, 3, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_FILTER_GAIN, 500000, -1, 6, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_FILTER_TYPEA, $FILTER_TYPE_SV_BP2, -1, 6, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEQ_LMF_GAIN, 500000, -1, 0, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEQ_HF_BELL, 1, -1, 0, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_RV_SIZE, 500000, -1, 4, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_BITS, 500000, -1, 2, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_FREQUENCY, 500000, -1, 2, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_LOFI, -1, 2, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_CABINET, -1, 1, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_CT_FILTER, 500000, -1, 1, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE, $EFFECT_TYPE_TRANS_MASTER, -1, 5, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_TR_ATTACK, 500000, -1, 5, $NI_INSERT_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, $EFFECT_TYPE_SEND_LEVELS, -1, 0, $NI_SEND_BUS)
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "SupportedFx", script)
+    f, err = sf_open(lib, nki)
+    assert f, err
+    try:
+        assert ignored(lib, f) == (0, "")
+    finally:
+        lib.smp_sf_close(f)
+
+
 def test_scripted_fx_parameters_do_not_enable_default_delay_or_reverb(lib, tmp_path):
     """Touching delay or reverb parameters without setting an effect type leaves the instrument dry: insert slots
     start empty, and send effects stay silent until a script sets their output gain."""

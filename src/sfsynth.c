@@ -230,7 +230,8 @@ typedef struct { int par, group, slot, bus; double val; } EpEntry;
 enum {
   KSPMOD_GLOBAL_ADSR = 1, KSPMOD_VOL_ENV_TABLE, KSPMOD_TABLE_VOL, KSPMOD_ENV_AHDSR,
   KSPMOD_CV_PAN, KSPMOD_CV_PITCH, KSPMOD_LFO_SINE, KSPMOD_XY_HPF, KSPMOD_XY_LPF,
-  KSPMOD_TABLE_PAN, KSPMOD_TABLE_CUTOFF, KSPMOD_TABLE_LFO
+  KSPMOD_TABLE_PAN, KSPMOD_TABLE_CUTOFF, KSPMOD_TABLE_LFO,
+  KSPMOD_VEL_VOLUME, KSPMOD_PB_PITCH
 };
 
 typedef struct { char *name; int size, is_str; int *vals; char *sval; } PgsKey;
@@ -255,6 +256,8 @@ struct ScriptCtx {
   float *group_att, *group_hold, *group_dec, *group_sus, *group_rel;
   float *group_lfo_freq, *group_lfo_depth;
   uint8_t *group_lfo_bypass;
+  float *group_vel_int;           /* velocity->volume modulator intensity 0..1, -1 until set */
+  float *group_pb_range;          /* pitch-bend->pitch modulator intensity (stored) */
   /* per-group insert slots (8 slots per group) and the stereo modeller width per group */
   uint8_t *gslot_type, *gslot_sub, *gslot_bypass;
   float *gslot_fc, *gslot_q;
@@ -897,8 +900,17 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     t->script_base_gain = r->cond.gain;
     t->script_lfo_applied = script_lfo_factor(sc, g);
     t->script_cc_factor = (float)script_cc_gain(sc, g);
-    t->dyn.cond.gain = (float)((double)r->cond.gain * gg * ev->vol_gain * script_mod_gain(sc, g) *
-                               t->script_lfo_applied * t->script_cc_factor);
+    {
+      double velgain = 1.0;
+      if (sc->group_vel_int && sc->group_vel_int[g] >= 0) {
+        double amt = sc->group_vel_int[g];
+        double v = ev->vel / 127.0;
+        if (amt > 1) amt = 1;
+        velgain = 1.0 - amt * (1.0 - v * v);
+      }
+      t->dyn.cond.gain = (float)((double)r->cond.gain * gg * ev->vol_gain * script_mod_gain(sc, g) *
+                                 t->script_lfo_applied * t->script_cc_factor * velgain);
+    }
     if (sc->group_att[g] >= 0) t->dyn.gen[G_ATTACK_VOLENV] = (int16_t)ksp_env_tc(sc->group_att[g], 15000.0);
     if (sc->group_hold[g] >= 0) t->dyn.gen[G_HOLD_VOLENV] = (int16_t)ksp_env_tc(sc->group_hold[g], 15000.0);
     if (sc->group_dec[g] >= 0) t->dyn.gen[G_DECAY_VOLENV] = (int16_t)ksp_env_tc(sc->group_dec[g], 15000.0);
@@ -1643,7 +1655,30 @@ static float cvpitch_value(const ScriptCtx *sc, int group) {
 }
 static int script_group_slot_par(int par) {
   return par == KSP_EP_EFFECT_TYPE || par == KSP_EP_EFFECT_SUBTYPE || par == KSP_EP_EFFECT_BYPASS ||
-         par == KSP_EP_CUTOFF || par == KSP_EP_RESONANCE || par == KSP_EP_STEREO;
+         par == KSP_EP_CUTOFF || par == KSP_EP_RESONANCE || par == KSP_EP_STEREO ||
+         par == KSP_EP_FILTER_TYPE;
+}
+static int script_seq_eq_par(int par) {
+  return par == KSP_EP_SEQ_LF_GAIN || par == KSP_EP_SEQ_HF_GAIN || par == KSP_EP_SEQ_LF_FREQ ||
+         par == KSP_EP_SEQ_HF_FREQ || par == KSP_EP_SEQ_LMF_GAIN || par == KSP_EP_SEQ_LMF_FREQ ||
+         par == KSP_EP_SEQ_LMF_Q || par == KSP_EP_SEQ_HMF_GAIN || par == KSP_EP_SEQ_HMF_FREQ ||
+         par == KSP_EP_SEQ_HMF_Q || par == KSP_EP_SEQ_LF_BELL || par == KSP_EP_SEQ_HF_BELL;
+}
+/* Effect families whose parameters identify the effect when a slot has no explicit EFFECT_TYPE yet.
+   Delay/reverb are deliberately not inferred on insert/main slots: parameters alone must not enable them. */
+static int effect_kind_for_param(int par) {
+  if (par >= KSP_EP_COMP_THRESHOLD && par <= KSP_EP_COMP_HQ) return KSP_EFX_COMPRESSOR;
+  if (par == KSP_EP_LIM_IN_GAIN || par == KSP_EP_LIM_RELEASE || par == KSP_EP_LIM_THRESHOLD)
+    return KSP_EFX_LIMITER;
+  if (par >= KSP_EP_TP_GAIN && par <= KSP_EP_TP_HF) return KSP_EFX_TAPE_SAT;
+  if (par == KSP_EP_CUTOFF || par == KSP_EP_RESONANCE || par == KSP_EP_FILTER_GAIN ||
+      par == KSP_EP_FILTER_TYPE)
+    return KSP_EFX_FILTER;
+  if ((par >= KSP_EP_GAIN1 && par <= KSP_EP_BW3) || script_seq_eq_par(par)) return KSP_EFX_SOLID_GEQ;
+  if (par == KSP_EP_LOFI_BITS || par == KSP_EP_FREQUENCY) return KSP_EFX_LOFI;
+  if (par >= KSP_EP_AMP_BASS && par <= KSP_EP_AMP_SHAPE_TYPE) return KSP_EFX_OTHER;
+  if (par >= KSP_EP_TR_ATTACK && par <= KSP_EP_TR_SMOOTH) return KSP_EFX_TRANS_MASTER;
+  return 0;
 }
 /* which effect kind a send-bus slot takes from a parameter's name (0: not a send effect parameter) */
 static int send_effect_kind(int par, int slot) {
@@ -1680,8 +1715,9 @@ static int script_bus_index(int bus) {
   return bus >= KSP_NI_BUS_OFFSET && bus < KSP_NI_BUS_OFFSET + 16 ? bus - KSP_NI_BUS_OFFSET : -1;
 }
 static void script_fx_set_param(ScriptCtx *sc, KspFx *fx, int slot, int par, double value) {
+  int want;
   if (!fx || slot < 0 || slot >= 8) return;
-  if (par == KSP_EP_EFFECT_TYPE) {
+  if (par == KSP_EP_EFFECT_TYPE || par == KSP_EP_SEND_TYPE) {
     int t = (int)(value >= 0 ? value + 0.5 : value - 0.5);
     if (t == KSP_EFX_SEND_LEVELS) sc->explicit_sends = 1;
     kspfx_set_type(fx, slot, t);
@@ -1697,10 +1733,10 @@ static void script_fx_set_param(ScriptCtx *sc, KspFx *fx, int slot, int par, dou
     kspfx_set_param(fx, slot, par, value);
     return;
   }
-  if (((par >= KSP_EP_GAIN1 && par <= KSP_EP_BW3) || par == KSP_EP_SEQ_LF_GAIN ||
-       par == KSP_EP_SEQ_HF_GAIN || par == KSP_EP_SEQ_LF_FREQ || par == KSP_EP_SEQ_HF_FREQ) &&
-      kspfx_type(fx, slot) == KSP_EFX_NONE)
-    kspfx_set_type(fx, slot, KSP_EFX_SOLID_GEQ);
+  if (kspfx_type(fx, slot) == KSP_EFX_NONE) {
+    want = effect_kind_for_param(par);
+    if (want) kspfx_set_type(fx, slot, want);
+  }
   kspfx_set_param(fx, slot, par, value);
 }
 static void host_set_engine_par(void *ctx, int par, double value, int group, int slot, int bus) {
@@ -1747,11 +1783,12 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
        them output gain, so a library never gets default reverb or delay on its own. */
     if ((bus == KSP_NI_SEND_BUS || bus < 0) && slot >= 0 && slot < 8 && sc->sfx) {
       int want = send_effect_kind(par, slot);
-      if (par == KSP_EP_EFFECT_TYPE) {
+      if (par == KSP_EP_EFFECT_TYPE || par == KSP_EP_SEND_TYPE) {
         int t = (int)(value >= 0 ? value + 0.5 : value - 0.5);
         kspfx_set_type(sc->sfx, slot, t);
         return;
       }
+      if (!want) want = effect_kind_for_param(par);
       if (!want) {
         if (par == KSP_EP_CUTOFF) sc->global_fc = (float)value;
         else if (par == KSP_EP_RESONANCE) sc->global_q = (float)value;
@@ -1836,7 +1873,7 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
       if (t == KSP_EFX_SEND_LEVELS) sc->explicit_sends = 1;
       if (t == KSP_EFX_FILTER && sc->gslot_sub[idx] == 0) sc->gslot_sub[idx] = 12;
       script_update_group_filter(sc, group);
-    } else if (par == KSP_EP_EFFECT_SUBTYPE) {
+    } else if (par == KSP_EP_EFFECT_SUBTYPE || par == KSP_EP_FILTER_TYPE) {
       sc->gslot_sub[idx] = (uint8_t)(int)(value >= 0 ? value + 0.5 : value - 0.5);
       script_update_group_filter(sc, group);
     } else if (par == KSP_EP_EFFECT_BYPASS) {
@@ -1859,6 +1896,8 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
   if (par == KSP_EP_MOD_INTENSITY) {
     float amt = (float)(value / 1000000.0);
     if (amt < 0) amt = 0; if (amt > 1) amt = 1;
+    if (slot == KSPMOD_VEL_VOLUME) { if (sc->group_vel_int) sc->group_vel_int[group] = amt; return; }
+    if (slot == KSPMOD_PB_PITCH) { if (sc->group_pb_range) sc->group_pb_range[group] = amt; return; }
     if (slot == KSPMOD_GLOBAL_ADSR) sc->group_mod_adsr[group] = amt;
     else if (slot == KSPMOD_VOL_ENV_TABLE) sc->group_mod_venv[group] = amt;
     else if (slot == KSPMOD_TABLE_VOL) sc->group_mod_tvol[group] = amt;
@@ -1965,6 +2004,17 @@ static double host_get_engine_par(void *ctx, int par, int group, int slot, int b
     return 0;
   }
   if (group < 0) {
+    if (slot >= 0 && slot < 8) {
+      KspFx *fx = NULL;
+      if (bus == KSP_NI_INSERT_BUS) fx = sc->kfx;
+      else if (bus == KSP_NI_MAIN_BUS) fx = sc->mfx;
+      else if (bus == KSP_NI_SEND_BUS || bus < 0) fx = sc->sfx;
+      if (fx) {
+        if (par == KSP_EP_EFFECT_TYPE || par == KSP_EP_SEND_TYPE) return kspfx_type(fx, slot);
+        if (par == KSP_EP_EFFECT_BYPASS || par == KSP_EP_SEND_BYPASS) return kspfx_bypass(fx, slot) ? 1.0 : 0.0;
+        return kspfx_get_param(fx, slot, par);
+      }
+    }
     if (par == KSP_EP_OUTPUT_CHANNEL) return -1.0;
     if (par == KSP_EP_VOLUME) return pow((double)sc->master_gain, 1.0 / 3.0) * 630000.0;
     if (par == KSP_EP_TUNE) return sc->master_tune / 36.0 * 500000.0 + 500000.0;
@@ -1978,6 +2028,10 @@ static double host_get_engine_par(void *ctx, int par, int group, int slot, int b
   }
   if (group >= sc->ngroups) return 0;
   if (par == KSP_EP_OUTPUT_CHANNEL) return sc->group_out ? sc->group_out[group] : -1.0;
+  if (par == KSP_EP_MOD_INTENSITY) {
+    if (slot == KSPMOD_VEL_VOLUME) return sc->group_vel_int ? sc->group_vel_int[group] * 1000000.0 : 0;
+    if (slot == KSPMOD_PB_PITCH) return sc->group_pb_range ? sc->group_pb_range[group] * 1000000.0 : 0;
+  }
   if (par == KSP_EP_PHASE_INVERT) return sc->group_phase_inv && sc->group_phase_inv[group] ? 1.0 : 0.0;
   if (par == KSP_EP_LR_SWAP) return sc->group_lr_swap && sc->group_lr_swap[group] ? 1.0 : 0.0;
   if (par == KSP_EP_VOLUME) return pow((double)sc->group_gain[group], 1.0 / 3.0) * 630000.0;
@@ -2114,6 +2168,8 @@ static int host_find_mod(void *ctx, int zone, const char *name) {
   if (!_stricmp(name, "TABLE_PAN")) return KSPMOD_TABLE_PAN;
   if (!_stricmp(name, "TABLE_CUTOFF")) return KSPMOD_TABLE_CUTOFF;
   if (!_stricmp(name, "TABLE_LFO")) return KSPMOD_TABLE_LFO;
+  if (!_stricmp(name, "VEL_VOLUME")) return KSPMOD_VEL_VOLUME;
+  if (!_stricmp(name, "PB_PITCH")) return KSPMOD_PB_PITCH;
   return -1;
 }
 static void host_set_controller(void *ctx, int dest, int value) {
@@ -2541,6 +2597,7 @@ static void script_ctx_dispose(ScriptCtx *sc) {
   free(sc->group_xy_lpf); free(sc->group_xy_hpf);
   free(sc->group_att); free(sc->group_hold); free(sc->group_dec); free(sc->group_sus); free(sc->group_rel);
   free(sc->group_lfo_freq); free(sc->group_lfo_depth); free(sc->group_lfo_bypass);
+  free(sc->group_vel_int); free(sc->group_pb_range);
   free(sc->gslot_type); free(sc->gslot_sub); free(sc->gslot_bypass); free(sc->gslot_fc); free(sc->gslot_q);
   free(sc->gslot_send); free(sc->group_out); free(sc->group_phase_inv); free(sc->group_lr_swap);
   free(sc->group_eq_gain); free(sc->group_eq_freq); free(sc->group_eq_bw); free(sc->group_eq_used);
@@ -2594,6 +2651,8 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->group_lfo_freq = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_lfo_freq);
   sc->group_lfo_depth = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_lfo_depth);
   sc->group_lfo_bypass = malloc((size_t)(sc->ngroups ? sc->ngroups : 1));
+  sc->group_vel_int = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_vel_int);
+  sc->group_pb_range = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_pb_range);
   sc->gslot_type = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
   sc->gslot_sub = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
   sc->gslot_bypass = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
@@ -2648,6 +2707,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
       !sc->group_xy_lpf || !sc->group_xy_hpf ||
       !sc->group_att || !sc->group_hold || !sc->group_dec || !sc->group_sus || !sc->group_rel ||
       !sc->group_lfo_freq || !sc->group_lfo_depth || !sc->group_lfo_bypass ||
+      !sc->group_vel_int || !sc->group_pb_range ||
       !sc->gslot_type || !sc->gslot_sub || !sc->gslot_bypass || !sc->gslot_fc || !sc->gslot_q ||
       !sc->gslot_send || !sc->group_out || !sc->group_phase_inv || !sc->group_lr_swap ||
       (kp->nzones > 0 && !sc->zone_ov) ||
@@ -2676,6 +2736,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
     }
     sc->group_att[i] = sc->group_hold[i] = sc->group_dec[i] = sc->group_sus[i] = sc->group_rel[i] = -1;
     sc->group_lfo_freq[i] = 4.59826f; sc->group_lfo_depth[i] = 0; sc->group_lfo_bypass[i] = 1;
+    sc->group_vel_int[i] = -1;
     for (j = 0; j < 8; j++) {
       sc->gslot_fc[i * 8 + j] = 1000000.0f; sc->gslot_q[i * 8 + j] = 0;
     }

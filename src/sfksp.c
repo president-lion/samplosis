@@ -354,6 +354,9 @@ static const NamedConst g_consts[] = {
   {"$ENGINE_PAR_RV_PREDELAY", KSP_EP_RV2_PREDELAY}, {"$ENGINE_PAR_RV_SIZE", KSP_EP_RV2_SIZE},
   {"$ENGINE_PAR_RV_DAMPING", KSP_EP_RV2_DAMPING}, {"$ENGINE_PAR_RV_HIGHCUT", KSP_EP_RV2_HIGHCUT},
   {"$ENGINE_PAR_RV_LOWSHELF", KSP_EP_RV2_LOWSHELF},
+  {"$ENGINE_PAR_PR_DECAY", KSP_EP_RV2_TIME}, {"$ENGINE_PAR_PR_PREDELAY", KSP_EP_RV2_PREDELAY},
+  {"$ENGINE_PAR_PR_LOWSHELF", KSP_EP_RV2_LOWSHELF}, {"$ENGINE_PAR_PR_STEREO", KSP_EP_RV2_STEREO},
+  {"$ENGINE_PAR_PR_HIDAMP", KSP_EP_RV2_DAMPING},
   {"$ENGINE_PAR_DL_TIME", KSP_EP_DL_TIME}, {"$ENGINE_PAR_DL_TIME_UNIT", KSP_EP_DL_TIME_UNIT},
   {"$ENGINE_PAR_DL_DAMPING", KSP_EP_DL_DAMPING}, {"$ENGINE_PAR_DL_PAN", KSP_EP_DL_PAN},
   {"$ENGINE_PAR_DL_FEEDBACK", KSP_EP_DL_FEEDBACK},
@@ -417,6 +420,16 @@ static const NamedConst g_consts[] = {
   {"$ENGINE_PAR_IRC_REVERSE", KSP_EP_IRC_REVERSE},
   {"$ENGINE_PAR_OUTPUT_CHANNEL", KSP_EP_OUTPUT_CHANNEL},
   {"$ENGINE_PAR_PHASE_INVERT", KSP_EP_PHASE_INVERT}, {"$ENGINE_PAR_LR_SWAP", KSP_EP_LR_SWAP},
+  {"$ENGINE_PAR_SEQ_LMF_GAIN", KSP_EP_SEQ_LMF_GAIN}, {"$ENGINE_PAR_SEQ_LMF_FREQ", KSP_EP_SEQ_LMF_FREQ},
+  {"$ENGINE_PAR_SEQ_LMF_Q", KSP_EP_SEQ_LMF_Q}, {"$ENGINE_PAR_SEQ_HMF_GAIN", KSP_EP_SEQ_HMF_GAIN},
+  {"$ENGINE_PAR_SEQ_HMF_FREQ", KSP_EP_SEQ_HMF_FREQ}, {"$ENGINE_PAR_SEQ_HMF_Q", KSP_EP_SEQ_HMF_Q},
+  {"$ENGINE_PAR_SEQ_LF_BELL", KSP_EP_SEQ_LF_BELL}, {"$ENGINE_PAR_SEQ_HF_BELL", KSP_EP_SEQ_HF_BELL},
+  {"$ENGINE_PAR_FILTER_TYPEA", KSP_EP_FILTER_TYPE}, {"$ENGINE_PAR_ATK_CURVE", KSP_EP_ATTACK_CURVE},
+  {"$ENGINE_PAR_RELEASE_TRIGGER", KSP_EP_RELEASE_TRIGGER},
+  {"$ENGINE_PAR_EXTMOD_INTENSITY", KSP_EP_MOD_INTENSITY}, {"$ENGINE_PAR_INTMOD_INTENSITY", KSP_EP_MOD_INTENSITY},
+  {"$ENGINE_PAR_SPEED", KSP_EP_SPEED}, {"$ENGINE_PAR_FREQUENCY", KSP_EP_FREQUENCY},
+  {"$ENGINE_PAR_BITS", KSP_EP_LOFI_BITS}, {"$ENGINE_PAR_DRIVE", KSP_EP_DRIVE},
+  {"$ENGINE_PAR_SHAPE", KSP_EP_SHAPE}, {"$ENGINE_PAR_SHAPE_TYPE", KSP_EP_SHAPE_TYPE},
   {"$NI_NOT_FOUND", -1}, {"$ALL_EVENTS", -1},
   {"$EVENT_STATUS_INACTIVE", 0}, {"$EVENT_STATUS_NOTE_QUEUE", 1},
   {"$EVENT_STATUS_MIDI_QUEUE", 2},
@@ -503,6 +516,7 @@ static const NamedConst g_consts[] = {
   {"$EFFECT_TYPE_CRYWAH", KSP_EFX_OTHER}, {"$EFFECT_TYPE_HOTSOLO", KSP_EFX_OTHER},
   {"$EFFECT_TYPE_JUMP", KSP_EFX_OTHER}, {"$EFFECT_TYPE_SHAPER", KSP_EFX_OTHER},
   {"$EFFECT_TYPE_TWANG", KSP_EFX_OTHER}, {"$EFFECT_TYPE_VAN", KSP_EFX_OTHER},
+  {"$EFFECT_TYPE_VAN51", KSP_EFX_OTHER},
   {"$ALL_GROUPS", -1},
   {"$NI_SEND_BUS", KSP_NI_SEND_BUS}, {"$NI_INSERT_BUS", KSP_NI_INSERT_BUS},
   {"$NI_MAIN_BUS", KSP_NI_MAIN_BUS}, {"$NI_BUS_OFFSET", KSP_NI_BUS_OFFSET},
@@ -541,11 +555,73 @@ static const NamedConst g_consts[] = {
   {"$FILTER_TYPE_SV_LP1", 10}, {"$FILTER_TYPE_SV_HP1", 11}, {"$FILTER_TYPE_SV_LP2", 12},
   {"$FILTER_TYPE_SV_HP2", 13}, {"$FILTER_TYPE_SV_LP4", 14}, {"$FILTER_TYPE_SV_HP4", 15},
   {"$FILTER_TYPE_EQ3BAND", 16},
+  {"$FILTER_TYPE_SV_BP1", 17}, {"$FILTER_TYPE_SV_BP2", 18}, {"$FILTER_TYPE_SV_BP4", 19},
+  {"$FILTER_TYPE_SV_BR1", 20}, {"$FILTER_TYPE_SV_BR2", 21}, {"$FILTER_TYPE_SV_BR4", 22},
   {NULL, 0}
 };
+/* Guitar amp, cabinet and transient-shaper parameters: their several models share a compact set of
+   generic controls in the runtime, so scripts can set/query them per effect slot with round-trip values. */
+static int ksp_amp_par_lookup(const char *name) {
+  static const struct { const char *n; int id; } pars[] = {
+    {"AC_BASS", KSP_EP_AMP_BASS}, {"AC_BRILLIANTVOLUME", KSP_EP_AMP_GAIN},
+    {"AC_MONO", KSP_EP_AMP_MONO}, {"AC_NORMALVOLUME", KSP_EP_AMP_GAIN},
+    {"AC_TONECUT", KSP_EP_AMP_TONE}, {"AC_TREBLE", KSP_EP_AMP_TREBLE},
+    {"AC_TREMOLODEPTH", KSP_EP_AMP_TREMDEPTH}, {"AC_TREMOLOSPEED", KSP_EP_AMP_TREMSPEED},
+    {"CABINET_TYPE", KSP_EP_AMP_SHAPE_TYPE}, {"CB_AIR", KSP_EP_AMP_CAB_AIR},
+    {"CB_BASS", KSP_EP_AMP_BASS}, {"CB_SIZE", KSP_EP_AMP_CAB_SIZE}, {"CB_TREBLE", KSP_EP_AMP_TREBLE},
+    {"CT_BALLS", KSP_EP_AMP_BASS}, {"CT_BASS", KSP_EP_AMP_BASS},
+    {"CT_DISTORTION", KSP_EP_AMP_DRIVE}, {"CT_FILTER", KSP_EP_AMP_FILTER},
+    {"CT_MONO", KSP_EP_AMP_MONO}, {"CT_TONE", KSP_EP_AMP_TONE},
+    {"CT_TREBLE", KSP_EP_AMP_TREBLE}, {"CT_VOLUME", KSP_EP_AMP_GAIN},
+    {"CW_MONO", KSP_EP_AMP_MONO}, {"CW_PEDAL", KSP_EP_AMP_SHAPE},
+    {"DS_BASS", KSP_EP_AMP_BASS}, {"DS_DRIVE", KSP_EP_AMP_DRIVE}, {"DS_MID", KSP_EP_AMP_MID},
+    {"DS_MONO", KSP_EP_AMP_MONO}, {"DS_TONE", KSP_EP_AMP_TONE},
+    {"DS_TREBLE", KSP_EP_AMP_TREBLE}, {"DS_VOLUME", KSP_EP_AMP_GAIN},
+    {"HS_BASS", KSP_EP_AMP_BASS}, {"HS_DEPTH", KSP_EP_AMP_DRIVE}, {"HS_MASTER", KSP_EP_AMP_MASTER},
+    {"HS_MID", KSP_EP_AMP_MID}, {"HS_MONO", KSP_EP_AMP_MONO},
+    {"HS_OVERDRIVE", KSP_EP_AMP_DRIVE}, {"HS_PRENORMAL", KSP_EP_AMP_GAIN},
+    {"HS_PREOVERDRIVE", KSP_EP_AMP_DRIVE}, {"HS_PRESENCE", KSP_EP_AMP_PRESENCE},
+    {"HS_TREBLE", KSP_EP_AMP_TREBLE}, {"JMP_BASS", KSP_EP_AMP_BASS},
+    {"JMP_HIGAIN", KSP_EP_AMP_DRIVE}, {"JMP_MASTER", KSP_EP_AMP_MASTER},
+    {"JMP_MID", KSP_EP_AMP_MID}, {"JMP_MONO", KSP_EP_AMP_MONO},
+    {"JMP_PREAMP", KSP_EP_AMP_DRIVE}, {"JMP_PRESENCE", KSP_EP_AMP_PRESENCE},
+    {"JMP_TREBLE", KSP_EP_AMP_TREBLE}, {"NOISECOLOR", KSP_EP_AMP_NOISECOLOR},
+    {"NOISELEVEL", KSP_EP_AMP_NOISE},
+    {"SK_BASS", KSP_EP_AMP_BASS}, {"SK_BRIGHT", KSP_EP_AMP_TREBLE},
+    {"SK_DRIVE", KSP_EP_AMP_DRIVE}, {"SK_MIX", KSP_EP_AMP_MIX}, {"SK_TONE", KSP_EP_AMP_TONE},
+    {"TR_ATTACK", KSP_EP_TR_ATTACK}, {"TR_INPUT", KSP_EP_TR_INPUT},
+    {"TR_SMOOTH", KSP_EP_TR_SMOOTH}, {"TR_SUSTAIN", KSP_EP_TR_SUSTAIN},
+    {"TW_BASS", KSP_EP_AMP_BASS}, {"TW_BRIGHT", KSP_EP_AMP_TREBLE}, {"TW_MID", KSP_EP_AMP_MID},
+    {"TW_MONO", KSP_EP_AMP_MONO}, {"TW_TREBLE", KSP_EP_AMP_TREBLE}, {"TW_VOLUME", KSP_EP_AMP_GAIN},
+    {"V5_BASS", KSP_EP_AMP_BASS}, {"V5_BRIGHT", KSP_EP_AMP_TREBLE},
+    {"V5_CRUNCH", KSP_EP_AMP_DRIVE}, {"V5_HIGAIN", KSP_EP_AMP_DRIVE},
+    {"V5_LEADCHANNEL", KSP_EP_AMP_SHAPE_TYPE}, {"V5_MID", KSP_EP_AMP_MID},
+    {"V5_MONO", KSP_EP_AMP_MONO}, {"V5_POSTGAIN", KSP_EP_AMP_MASTER},
+    {"V5_PREGAINLEAD", KSP_EP_AMP_DRIVE}, {"V5_PREGAINRHYTHM", KSP_EP_AMP_DRIVE},
+    {"V5_PRESENCE", KSP_EP_AMP_PRESENCE}, {"V5_RESONANCE", KSP_EP_AMP_FILTER},
+    {"V5_TREBLE", KSP_EP_AMP_TREBLE}
+  };
+  size_t i, n;
+  if (!name || _strnicmp(name, "$ENGINE_PAR_", 12)) return -1;
+  name += 12;
+  for (i = 0; i < sizeof pars / sizeof pars[0]; i++)
+    if (!_stricmp(name, pars[i].n)) return pars[i].id;
+  (void)n;
+  return -1;
+}
+int ksp_const_defined(const char *name) {
+  int i;
+  if (!name) return 0;
+  for (i = 0; g_consts[i].name; i++) if (!_stricmp(g_consts[i].name, name)) return 1;
+  return ksp_amp_par_lookup(name) >= 0;
+}
 static int const_lookup(const char *name) {
   int i;
   for (i = 0; g_consts[i].name; i++) if (!_stricmp(g_consts[i].name, name)) return g_consts[i].val;
+  {
+    int amp = ksp_amp_par_lookup(name);
+    if (amp >= 0) return amp;
+  }
   /* stable arbitrary id for the many engine/UI enum constants that are only handed back to stubs */
   if (!_strnicmp(name, "$ENGINE_PAR_", 12)) return 40000 + (int)(strlen(name) * 37 + (unsigned char)name[12] * 3);
   if (!_strnicmp(name, "$CONTROL_PAR_", 13)) return 30000 + (int)(strlen(name) * 31 + (unsigned char)name[13] * 5);

@@ -13,7 +13,9 @@ void kspfx_clear(KspFx *fx);                              /* every tail and filt
 void kspfx_set_type(KspFx *fx, int slot, int type);       /* KSP_EFX_* */
 void kspfx_set_bypass(KspFx *fx, int slot, int bypass);
 int kspfx_type(const KspFx *fx, int slot);                /* KSP_EFX_NONE when empty */
+int kspfx_bypass(const KspFx *fx, int slot);
 void kspfx_set_param(KspFx *fx, int slot, int par, double value);  /* KSP_EP_* effect parameters */
+double kspfx_get_param(const KspFx *fx, int slot, int par);        /* stored value, or 0 for unknown */
 /* Load a convolution impulse response into an IRC slot (planar float samples, channel after channel). The slot
    should be KSP_EFX_IRC; its previous IR is replaced. Returns 0 on failure. */
 int kspfx_set_ir(KspFx *fx, int slot, const float *data, int chans, long frames, int src_rate);

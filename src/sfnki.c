@@ -425,55 +425,12 @@ static int nki_starts_with(const char *s, const char *p) {
   return !_strnicmp(s, p, n);
 }
 static int nki_is_supported_ep(const char *t) {
-  static const char *const names[] = {
-    "$ENGINE_PAR_VOLUME", "$ENGINE_PAR_PAN", "$ENGINE_PAR_STEREO_PAN", "$ENGINE_PAR_TUNE",
-    "$ENGINE_PAR_CUTOFF", "$ENGINE_PAR_RESONANCE", "$ENGINE_PAR_ATTACK", "$ENGINE_PAR_HOLD",
-    "$ENGINE_PAR_DECAY", "$ENGINE_PAR_SUSTAIN", "$ENGINE_PAR_RELEASE",
-    "$ENGINE_PAR_EFFECT_TYPE", "$ENGINE_PAR_EFFECT_SUBTYPE", "$ENGINE_PAR_EFFECT_BYPASS",
-    "$ENGINE_PAR_STEREO", "$ENGINE_PAR_SEND_EFFECT_DRY_LEVEL", "$ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN",
-    "$ENGINE_PAR_SEND_EFFECT_BYPASS", "$ENGINE_PAR_MOD_TARGET_INTENSITY",
-    "$ENGINE_PAR_INTMOD_BYPASS", "$ENGINE_PAR_INTMOD_FREQUENCY", "$ENGINE_PAR_INTMOD_FREQUENCY_UNIT",
-    "$ENGINE_PAR_RDL_TYPE", "$ENGINE_PAR_RDL_TIME", "$ENGINE_PAR_RDL_TIME_UNIT",
-    "$ENGINE_PAR_RDL_FEEDBACK", "$ENGINE_PAR_RDL_LOWCUT", "$ENGINE_PAR_RDL_HIGHCUT",
-    "$ENGINE_PAR_RDL_PINGPONG", "$ENGINE_PAR_RDL_STEREO", "$ENGINE_PAR_RDL_DEPTH",
-    "$ENGINE_PAR_RDL_RATE", "$ENGINE_PAR_RDL_SATURATION",
-    "$ENGINE_PAR_IRC_PREDELAY", "$ENGINE_PAR_IRC_LENGTH_RATIO_ER", "$ENGINE_PAR_IRC_FREQ_LOWPASS_ER",
-    "$ENGINE_PAR_IRC_FREQ_HIGHPASS_ER", "$ENGINE_PAR_IRC_LENGTH_RATIO_LR",
-    "$ENGINE_PAR_IRC_FREQ_LOWPASS_LR", "$ENGINE_PAR_IRC_FREQ_HIGHPASS_LR",
-    "$ENGINE_PAR_RV2_TIME", "$ENGINE_PAR_RV2_SIZE", "$ENGINE_PAR_RV2_DAMPING", "$ENGINE_PAR_RV2_PREDELAY",
-    "$ENGINE_PAR_RV2_HIGHCUT", "$ENGINE_PAR_RV2_LOWSHELF", "$ENGINE_PAR_RV2_STEREO",
-    "$ENGINE_PAR_RV2_TYPE", "$ENGINE_PAR_RV2_MOD", "$ENGINE_PAR_RV2_DIFF",
-    "$ENGINE_PAR_RV_COLOUR", "$ENGINE_PAR_RV_STEREO",
-    "$ENGINE_PAR_DL_TIME", "$ENGINE_PAR_DL_TIME_UNIT", "$ENGINE_PAR_DL_DAMPING", "$ENGINE_PAR_DL_PAN",
-    "$ENGINE_PAR_DL_FEEDBACK",
-    "$ENGINE_PAR_CH_DEPTH", "$ENGINE_PAR_CH_SPEED", "$ENGINE_PAR_CH_PHASE",
-    "$ENGINE_PAR_CH_SPEED_UNIT",
-    "$ENGINE_PAR_FL_DEPTH", "$ENGINE_PAR_FL_SPEED", "$ENGINE_PAR_FL_PHASE",
-    "$ENGINE_PAR_FL_FEEDBACK", "$ENGINE_PAR_FL_COLOR", "$ENGINE_PAR_FL_SPEED_UNIT",
-    "$ENGINE_PAR_PH_DEPTH", "$ENGINE_PAR_PH_SPEED", "$ENGINE_PAR_PH_PHASE",
-    "$ENGINE_PAR_PH_FEEDBACK", "$ENGINE_PAR_PH_SPEED_UNIT",
-    "$ENGINE_PAR_IRC_ER_LR_BOUNDARY", "$ENGINE_PAR_IRC_AUTO_GAIN", "$ENGINE_PAR_IRC_REVERSE",
-    "$ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN", "$ENGINE_PAR_GN_GAIN",
-    "$ENGINE_PAR_GAIN1", "$ENGINE_PAR_GAIN2", "$ENGINE_PAR_GAIN3",
-    "$ENGINE_PAR_FREQ1", "$ENGINE_PAR_FREQ2", "$ENGINE_PAR_FREQ3",
-    "$ENGINE_PAR_BW1", "$ENGINE_PAR_BW2", "$ENGINE_PAR_BW3",
-    "$ENGINE_PAR_SEQ_LF_GAIN", "$ENGINE_PAR_SEQ_HF_GAIN",
-    "$ENGINE_PAR_SEQ_LF_FREQ", "$ENGINE_PAR_SEQ_HF_FREQ",
-    "$ENGINE_PAR_TP_GAIN", "$ENGINE_PAR_TP_WARMTH", "$ENGINE_PAR_TP_QUALITY", "$ENGINE_PAR_TP_HF_ROLLOFF",
-    "$ENGINE_PAR_LIM_IN_GAIN", "$ENGINE_PAR_LIM_RELEASE",
-    "$ENGINE_PAR_PSYDL_FEEDBACK", "$ENGINE_PAR_PSYDL_TIME", "$ENGINE_PAR_PSYDL_TIME_UNIT",
-    "$ENGINE_PAR_CHORAL_AMOUNT", "$ENGINE_PAR_CHORAL_RATE", "$ENGINE_PAR_PHASIS_AMOUNT", "$ENGINE_PAR_PHASIS_RATE",
-    "$ENGINE_PAR_PHASE_INVERT", "$ENGINE_PAR_LR_SWAP",
-    "$MOD_TARGET_INVERT_SOURCE", NULL
-  };
-  int i;
-  for (i = 0; names[i]; i++) if (!_stricmp(t, names[i])) return 1;
-  return 0;
+  return ksp_const_defined(t);
 }
 static int nki_is_supported_findmod(const char *t) {
   static const char *const names[] = {
     "GLOBAL_ADSR", "VOL_ENV_TABLE", "TABLE_VOL", "ENV_AHDSR", "CV_PAN", "CV_PITCH", "LFO_SINE",
-    "XY_HPF", "XY_LPF", "TABLE_PAN", "TABLE_CUTOFF", "TABLE_LFO", NULL
+    "XY_HPF", "XY_LPF", "TABLE_PAN", "TABLE_CUTOFF", "TABLE_LFO", "VEL_VOLUME", "PB_PITCH", NULL
   };
   int i;
   for (i = 0; names[i]; i++) if (!_stricmp(t, names[i])) return 1;
@@ -509,19 +466,26 @@ static void nki_scan_script_support(const char *src, int *fx, int *filt, int *mo
             _stricmp(tok, "$EFFECT_TYPE_DELAY") && _stricmp(tok, "$EFFECT_TYPE_IRC") &&
             _stricmp(tok, "$EFFECT_TYPE_REVERB") && _stricmp(tok, "$EFFECT_TYPE_REVERB2") &&
             _stricmp(tok, "$EFFECT_TYPE_CHORUS") && _stricmp(tok, "$EFFECT_TYPE_FLANGER") &&
-            _stricmp(tok, "$EFFECT_TYPE_PHASER") && _stricmp(tok, "$EFFECT_TYPE_GAINER") &&
-            _stricmp(tok, "$EFFECT_TYPE_INVERTER") && _stricmp(tok, "$EFFECT_TYPE_SOLID_GEQ") &&
+            _stricmp(tok, "$EFFECT_TYPE_FLAIR") && _stricmp(tok, "$EFFECT_TYPE_PHASER") &&
+            _stricmp(tok, "$EFFECT_TYPE_GAINER") && _stricmp(tok, "$EFFECT_TYPE_INVERTER") &&
+            _stricmp(tok, "$EFFECT_TYPE_SEND_LEVELS") && _stricmp(tok, "$EFFECT_TYPE_SOLID_GEQ") &&
             _stricmp(tok, "$EFFECT_TYPE_PLATEREVERB") && _stricmp(tok, "$EFFECT_TYPE_RAUM") &&
             _stricmp(tok, "$EFFECT_TYPE_TAPE_SAT") && _stricmp(tok, "$EFFECT_TYPE_LIMITER") &&
-            _stricmp(tok, "$EFFECT_TYPE_COMPRESSOR") && _stricmp(tok, "$EFFECT_TYPE_PSYCHEDELAY") &&
-            _stricmp(tok, "$EFFECT_TYPE_CHORAL") && _stricmp(tok, "$EFFECT_TYPE_PHASIS"))
+            _stricmp(tok, "$EFFECT_TYPE_TRANSLIM") && _stricmp(tok, "$EFFECT_TYPE_LIMITER_TC") &&
+            _stricmp(tok, "$EFFECT_TYPE_COMPRESSOR") && _stricmp(tok, "$EFFECT_TYPE_FB_COMP") &&
+            _stricmp(tok, "$EFFECT_TYPE_BUS_COMP") && _stricmp(tok, "$EFFECT_TYPE_PSYCHEDELAY") &&
+            _stricmp(tok, "$EFFECT_TYPE_CHORAL") && _stricmp(tok, "$EFFECT_TYPE_PHASIS") &&
+            _stricmp(tok, "$EFFECT_TYPE_DISTORTION") && _stricmp(tok, "$EFFECT_TYPE_DSTORTION") &&
+            _stricmp(tok, "$EFFECT_TYPE_SKREAMER") && _stricmp(tok, "$EFFECT_TYPE_LOFI") &&
+            _stricmp(tok, "$EFFECT_TYPE_TRANS_MASTER") && _stricmp(tok, "$EFFECT_TYPE_CABINET") &&
+            _stricmp(tok, "$EFFECT_TYPE_ACBOX") && _stricmp(tok, "$EFFECT_TYPE_CAT") &&
+            _stricmp(tok, "$EFFECT_TYPE_CRYWAH") && _stricmp(tok, "$EFFECT_TYPE_HOTSOLO") &&
+            _stricmp(tok, "$EFFECT_TYPE_JUMP") && _stricmp(tok, "$EFFECT_TYPE_SHAPER") &&
+            _stricmp(tok, "$EFFECT_TYPE_TWANG") && _stricmp(tok, "$EFFECT_TYPE_VAN") &&
+            _stricmp(tok, "$EFFECT_TYPE_VAN51"))
           *fx = 1;
       } else if (nki_starts_with(tok, "$FILTER_TYPE_")) {
-        if (_stricmp(tok, "$FILTER_TYPE_SV_LP1") && _stricmp(tok, "$FILTER_TYPE_SV_HP1") &&
-            _stricmp(tok, "$FILTER_TYPE_SV_LP2") && _stricmp(tok, "$FILTER_TYPE_SV_HP2") &&
-            _stricmp(tok, "$FILTER_TYPE_SV_LP4") && _stricmp(tok, "$FILTER_TYPE_SV_HP4") &&
-            _stricmp(tok, "$FILTER_TYPE_EQ3BAND"))
-          *filt = 1;
+        if (!ksp_const_defined(tok)) *filt = 1;
       }
     } else if (!_strnicmp(p, "find_mod", 8)) {
       const char *q = p + 8;
