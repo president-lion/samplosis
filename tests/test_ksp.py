@@ -330,7 +330,7 @@ class _Host(ctypes.Structure):
             "set_event_mark", "delete_event_mark", "get_event_mark", "get_purge_state", "group_name",
             "pgs_exists", "get_folder", "resolve_array", "set_note_controller", "load_ir",
             "num_zones", "zone_get_par", "zone_set_par", "zone_sample", "find_zone",
-            "zone_get_loop", "zone_set_loop")]
+            "zone_get_loop", "zone_set_loop", "num_slices", "zone_slice_length", "zone_slice_loop")]
 
 
 def _callback(host, name, res, args, fn, keep):
@@ -3172,6 +3172,281 @@ end on
     finally:
         lib.smp_ksp_state_free(st)
         lib.smp_ksp_free(p)
+
+
+def _k5_slice_chunk(positions, zone_ver=0x9C):
+    body = b"\x00" + struct.pack("<H", 0x10) + b"\x00" + struct.pack("<i", -1)
+    body += struct.pack("<II", len(positions), positions[-1] if positions else 0)
+    for pos in positions:
+        if zone_ver > 0x93:
+            body += struct.pack("<ifi", pos, float(pos), 0)
+        else:
+            body += struct.pack("<ii", pos, 0)
+    return pchunk(0x35, body)
+
+
+def _k5_loops_chunk(loops):
+    """loops: list of (index, mode, start, length, count, alt, tuning, xfade)."""
+    mask = 0
+    for loop in loops:
+        mask |= 1 << loop[0]
+    body = struct.pack("<H", mask)
+    for i, (index, mode, start, length, count, alt, tuning, xfade) in enumerate(loops):
+        if i:
+            body += b"\x00"
+        body += struct.pack("<H", 0x60)
+        body += struct.pack("<iIII", mode, start, length, count)
+        body += bytes([1 if alt else 0]) + struct.pack("<fI", tuning, xfade)
+    return pchunk(0x39, body)
+
+
+def _zone_test_nki(tmp_path, name, script, wave=None, frame_count=None, groups_count=1):
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    n = frame_count or (RATE // 2)
+    write_wav(inst / "a.wav", sine(n, 440.0) if wave is None else wave)
+    groups = [(group_pub("G%d" % i), b"") for i in range(groups_count)]
+    return write_k5_nki(inst / (name + ".nki"), name=name, groups=groups,
+                        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                            num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=script)
+
+
+def _zone_override_script(body):
+    return """{ Compiled on test }
+on init
+  declare $z
+  $z := get_zone_id(0)
+  %s
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,300000)
+end on
+""" % body
+
+
+def test_ksp_zone_slices_and_loop_queries(lib, tmp_path):
+    """Modern K5 zone slice chunks expose slice start/length and slice-loop metadata through the KSP zone
+    functions, while zones without slices report none."""
+    n = RATE
+    loops = _k5_loops_chunk([(0, 1, RATE // 4, 3 * RATE // 4, 2, 0, 1.0, 100)])
+    slices = _k5_slice_chunk([0, RATE // 4, 3 * RATE // 4, RATE])
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $z
+  $z := get_zone_id(0)
+  if (num_slices_zone($z) = 3)
+    $ok := $ok + 1
+  end if
+  if (zone_slice_start($z,0) = 0 and zone_slice_start($z,1) = 250000 and zone_slice_start($z,2) = 750000)
+    $ok := $ok + 1
+  end if
+  if (zone_slice_length($z,0) = 250000 and zone_slice_length($z,1) = 500000 and zone_slice_length($z,2) = 250000)
+    $ok := $ok + 1
+  end if
+  if (get_loop_par($z,0,$LOOP_PAR_MODE) = 1 and get_loop_par($z,0,$LOOP_PAR_START) = %d and get_loop_par($z,0,$LOOP_PAR_LENGTH) = %d and get_loop_par($z,0,$LOOP_PAR_COUNT) = 2 and get_loop_par($z,0,$LOOP_PAR_XFADE) = 100)
+    $ok := $ok + 1
+  end if
+  if (zone_slice_idx_loop_start($z,0) = 1 and zone_slice_idx_loop_end($z,0) = 2 and zone_slice_loop_count($z,0) = 2)
+    $ok := $ok + 1
+  end if
+  if (num_slices_zone(get_zone_id(1)) = 0)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 6)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,60000)
+  end if
+end on
+""" % (RATE // 4, 3 * RATE // 4)
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    zones = [
+        (0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127, num_frames=n, filename_id=0),
+         loops + slices),
+        (0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127, num_frames=n, filename_id=0),
+         pchunk(0x39, loop_array(0))),
+    ]
+    nki = write_k5_nki(inst / "Slices.nki", name="Slices", groups=[(group_pub("G0"), b"")],
+                       zones=zones, files=["a.wav"], script=script)
+    x = _render(lib, nki, 0, tmp_path, "slices", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_k2_xml_zone_slices_and_loop_metadata(lib, tmp_path):
+    """Old K2 XML zones expose their slice table and loop metadata (count, crossfade, tuning, alternating)
+    through the same zone query functions as modern instruments."""
+    write_wav(tmp_path / "a.wav", sine(RATE, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $z
+  $z := get_zone_id(0)
+  if (num_slices_zone($z) = 3 and zone_slice_start($z,0) = 0 and zone_slice_start($z,1) = 250000 and zone_slice_start($z,2) = 750000)
+    $ok := $ok + 1
+  end if
+  if (zone_slice_length($z,0) = 250000 and zone_slice_length($z,1) = 500000 and zone_slice_length($z,2) = 250000)
+    $ok := $ok + 1
+  end if
+  if (get_loop_par($z,0,$LOOP_PAR_MODE) = 2 and get_loop_par($z,0,$LOOP_PAR_START) = 12000 and get_loop_par($z,0,$LOOP_PAR_LENGTH) = 36000)
+    $ok := $ok + 1
+  end if
+  if (get_loop_par($z,0,$LOOP_PAR_COUNT) = 2 and get_loop_par($z,0,$LOOP_PAR_XFADE) = 100 and get_loop_par($z,0,$LOOP_PAR_TUNING) = 1200)
+    $ok := $ok + 1
+  end if
+  if (num_slices_zone(get_zone_id(1)) = 0 and get_loop_par(get_zone_id(1),0,$LOOP_PAR_MODE) = 0)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 5)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,60000)
+  end if
+end on
+"""
+    z0 = k2_zone(0, 0, key=60, lo=0, hi=127, frames=RATE, file=k2path("", "a.wav"),
+                 loop=(12000, 36000, "until_end"), slices=[(0, 0), (1, RATE // 4), (2, 3 * RATE // 4)],
+                 loop_count=2, loop_xfade=100, loop_tuning="2.0", alt_loop=True)
+    z1 = k2_zone(0, 1, key=62, frames=RATE, file=k2path("", "a.wav"))
+    xml = k2_xml("K2Slices", groups=[k2_group(0, "g")], zones=[z0, z1], scripts=[script])
+    p = write_k2(tmp_path / "K2Slices.nki", xml)
+    x = _render(lib, p, 0, tmp_path, "k2_slices", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_normal_zone_set_zone_par_overrides_played_voices(lib, tmp_path):
+    """set_zone_par on a normal zone changes key/velocity gating, root key, group, volume, pan and sample
+    start/end of the voices the script plays."""
+    base_wave = 0.25 * np.sin(2 * np.pi * 440.0 * np.arange(RATE // 2) / RATE)
+    dry = _rms(_render(lib, _zone_test_nki(tmp_path, "ZoneDry", _zone_override_script(""), wave=base_wave),
+                       0, tmp_path, "zone_dry", secs=0.22, events="midi 144 60 100 0\n"))
+    assert dry > 0.05
+
+    # root key moves the played pitch (root 72 makes note 60 sound an octave lower)
+    root = _render(lib, _zone_test_nki(tmp_path, "ZoneRoot",
+                                       _zone_override_script(
+                                           "set_zone_par($z,$ZONE_PAR_ROOT_KEY,72)",
+                                       ), wave=base_wave),
+                   0, tmp_path, "zone_root", secs=0.18, events="midi 144 60 100 0\n")
+    assert abs(_freq(root[int(0.02 * OUT):int(0.14 * OUT), 0], OUT) - 220.0) < 25.0
+
+    # key and velocity ranges gate the played voice
+    narrow_key = _zone_override_script(
+        "set_zone_par($z,$ZONE_PAR_LOW_KEY,48)\n"
+        "  set_zone_par($z,$ZONE_PAR_HIGH_KEY,50)")
+    silent_key = _render(lib, _zone_test_nki(tmp_path, "ZoneKeyOut", narrow_key, wave=base_wave),
+                         0, tmp_path, "zone_key_out", secs=0.12, events="midi 144 60 100 0\n")
+    heard_key = _render(lib, _zone_test_nki(tmp_path, "ZoneKeyIn", narrow_key, wave=base_wave),
+                        0, tmp_path, "zone_key_in", secs=0.12, events="midi 144 49 100 0\n")
+    assert _rms(silent_key) < 0.002 and _rms(heard_key) > 0.02
+    narrow_vel = _zone_override_script(
+        "set_zone_par($z,$ZONE_PAR_LOW_VELO,100)\n"
+        "  set_zone_par($z,$ZONE_PAR_HIGH_VELO,127)")
+    silent_vel = _render(lib, _zone_test_nki(tmp_path, "ZoneVelOut", narrow_vel, wave=base_wave),
+                         0, tmp_path, "zone_vel_out", secs=0.12, events="midi 144 60 60 0\n")
+    assert _rms(silent_vel) < 0.002
+
+    # volume is in 0.01 dB units; pan moves the signal to one side
+    quiet = _render(lib, _zone_test_nki(tmp_path, "ZoneQuiet",
+                                        _zone_override_script("set_zone_par($z,$ZONE_PAR_VOLUME,-600)"),
+                                        wave=base_wave),
+                    0, tmp_path, "zone_quiet", secs=0.22, events="midi 144 60 100 0\n")
+    loud = _render(lib, _zone_test_nki(tmp_path, "ZoneLoud",
+                                       _zone_override_script("set_zone_par($z,$ZONE_PAR_VOLUME,600)"),
+                                       wave=base_wave),
+                   0, tmp_path, "zone_loud", secs=0.22, events="midi 144 60 100 0\n")
+    assert 0.35 < _rms(quiet) / dry < 0.65
+    assert 1.6 < _rms(loud) / dry < 2.4
+    panned = _render(lib, _zone_test_nki(tmp_path, "ZonePan",
+                                         _zone_override_script("set_zone_par($z,$ZONE_PAR_PAN,1000)"),
+                                         wave=base_wave),
+                     0, tmp_path, "zone_pan", secs=0.18, events="midi 144 60 100 0\n")
+    assert _rms(panned[:, 1]) > _rms(panned[:, 0]) * 3.0
+
+    # group override routes the voice to the chosen group (mute group 1 to prove it)
+    group_script = _zone_override_script(
+        "set_zone_par($z,$ZONE_PAR_GROUP,1)\n"
+        "  set_engine_par($ENGINE_PAR_VOLUME,0,1,-1,-1)")
+    grouped = _render(lib, _zone_test_nki(tmp_path, "ZoneGroup", group_script, wave=base_wave,
+                                          groups_count=2),
+                      0, tmp_path, "zone_group", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(grouped) < 0.002
+
+    # sample start/end override trims what is played
+    half = RATE // 2
+    delayed_wave = np.concatenate([np.zeros(half), base_wave])
+    start_script = _zone_override_script("set_zone_par($z,$ZONE_PAR_SAMPLE_START,%d)" % half)
+    started = _render(lib, _zone_test_nki(tmp_path, "ZoneStart", start_script,
+                                          wave=delayed_wave, frame_count=RATE),
+                      0, tmp_path, "zone_start", secs=0.22, events="midi 144 60 100 0\n")
+    unstarted = _render(lib, _zone_test_nki(tmp_path, "ZoneNoStart", _zone_override_script(""),
+                                            wave=delayed_wave, frame_count=RATE),
+                        0, tmp_path, "zone_nostart", secs=0.22, events="midi 144 60 100 0\n")
+    assert _rms(started[:int(0.15 * OUT)]) > 0.02
+    assert _rms(unstarted[:int(0.15 * OUT)]) < 0.002
+    end_script = _zone_override_script(
+        "set_zone_par($z,$ZONE_PAR_SAMPLE_END,%d)" % (RATE // 4))
+    ended = _render(lib, _zone_test_nki(tmp_path, "ZoneEnd", end_script, wave=base_wave, frame_count=RATE),
+                    0, tmp_path, "zone_end", secs=0.35, events="midi 144 60 100 0\n")
+    assert _rms(ended[int(0.05 * OUT):int(0.15 * OUT)]) > 0.02
+    assert _rms(ended[int(0.25 * OUT):]) < 0.003
+
+
+def test_ksp_user_zone_is_a_playable_mapped_region(lib, tmp_path):
+    """A user zone with a sample and zone parameters plays through play_note like a mapped zone, honoring its
+    sample, key range and loop settings."""
+    u = tmp_path / "user_tone.wav"
+    frames = RATE // 4
+    write_wav(u, 0.25 * np.sin(2 * np.pi * 660.0 * np.arange(frames) / RATE))
+    script = """{ Compiled on test }
+on init
+  declare $u
+  set_num_user_zones(1)
+  $u := %NI_USER_ZONE_IDS[0]
+  set_sample($u,"@PATH@")
+  set_zone_par($u,$ZONE_PAR_GROUP,0)
+  set_zone_par($u,$ZONE_PAR_LOW_KEY,0)
+  set_zone_par($u,$ZONE_PAR_HIGH_KEY,72)
+  set_zone_par($u,$ZONE_PAR_LOW_VELO,1)
+  set_zone_par($u,$ZONE_PAR_HIGH_VELO,127)
+  set_zone_par($u,$ZONE_PAR_ROOT_KEY,60)
+  set_zone_par($u,$ZONE_PAR_VOLUME,0)
+  set_zone_par($u,$ZONE_PAR_PAN,0)
+  set_zone_par($u,$ZONE_PAR_TUNE,0)
+  set_loop_par($u,0,$LOOP_PAR_MODE,1)
+  set_loop_par($u,0,$LOOP_PAR_START,0)
+  set_loop_par($u,0,$LOOP_PAR_LENGTH,@FRAMES@)
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+end on
+""".replace("@PATH@", u.as_posix()).replace("@FRAMES@", str(frames))
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    write_wav(inst / "a.wav", 0.05 * np.sin(2 * np.pi * 220.0 * np.arange(RATE // 2) / RATE))
+    nki = write_k5_nki(inst / "UserZone.nki", name="UserZone",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=120, low_key=120, high_key=120, low_vel=1, high_vel=127,
+                                           num_frames=RATE // 2, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"], script=script)
+    x = _render(lib, nki, 0, tmp_path, "user_zone", secs=0.58, events="midi 144 60 100 0\n")
+    early = x[int(0.02 * OUT):int(0.18 * OUT), 0]
+    late = x[int(0.32 * OUT):int(0.52 * OUT), 0]
+    assert _rms(early) > 0.02
+    assert abs(_freq(early, OUT) - 660.0) < 35.0
+    assert _rms(late) > 0.02                      # loop keeps the short user sample sounding
+    outside = _render(lib, nki, 0, tmp_path, "user_zone_out", secs=0.15, events="midi 144 80 100 0\n")
+    assert _rms(outside) < 0.002                  # outside the user zone's key range
 
 
 def test_ksp_user_zones_and_zone_helpers(lib, tmp_path):

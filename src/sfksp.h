@@ -204,6 +204,9 @@ typedef struct KspHost {
   int (*find_zone)(void *ctx, const char *name);
   int (*zone_get_loop)(void *ctx, int zone, int loop, int par);
   void (*zone_set_loop)(void *ctx, int zone, int loop, int par, int value);
+  int (*num_slices)(void *ctx, int zone);
+  int (*zone_slice_length)(void *ctx, int zone, int slice);
+  int (*zone_slice_loop)(void *ctx, int zone, int loop, int which);
 } KspHost;
 
 /* compiler ---------------------------------------------------------------- */
@@ -270,6 +273,25 @@ typedef struct {
 #define KSP_MAX_GROUP_CCVOL 4
 typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
 typedef struct { int par, group, slot, bus; double val; } KspEpInit;
+typedef struct { int start, end; } KspSlice;
+typedef struct {
+  int group, low_key, high_key, low_velo, high_velo, root_key;
+  int fade_low_key, fade_high_key, fade_low_velo, fade_high_velo;
+  int volume, pan, tune, bpm;
+  int sample_start, sample_end, sample_mod_range;
+  int slice_off, nslices;
+  struct { int present, mode, start, length, count, xfade, alt; float tuning; } loops[8];
+} KspZoneMeta;
+typedef struct {
+  int par[KSP_ZP_COUNT];
+  int loop[8][KSP_LP_NPARAMS];
+  char *sample_path;
+  int status;
+  uint32_t frames;
+  int rate;
+  float *pcm; int pcm_channels, pcm_version;
+} KspUserZone;
+int ksp_state_user_zones(KspState *st, KspUserZone **out);   /* shared user zones and their count */
 typedef struct KspPart {
   KspProg **progs; int nprogs;
   int ngroups;
@@ -286,6 +308,8 @@ typedef struct KspPart {
   int *zone_rate;                       /* original sample rate of each zone, 0 unknown */
   int *zone_ids;                        /* Kontakt zone id of each NKI zone */
   int *zone_map; int zone_map_n;        /* Kontakt zone id -> internal zone index */
+  KspZoneMeta *zone_meta;               /* nzones base zone parameters, slices and loops */
+  KspSlice *slices; int nslices;
   KspEpInit *init_eps; int ninit_eps;   /* saved engine FX/state restored before scripts run */
 } KspPart;
 typedef struct KspFont {

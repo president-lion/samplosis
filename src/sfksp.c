@@ -228,16 +228,9 @@ typedef struct {
   char last_filename[256];
 } KspMidiObj;
 typedef struct {
-  int par[KSP_ZP_COUNT];
-  int loop[8][KSP_LP_NPARAMS];
-  char *sample_path;
-  int status;
-  uint32_t frames;
-  int rate;
-} KspUserZone;
-typedef struct {
   KspMidiObj midi;
   KspUserZone *uz; int nuz, capuz;
+  unsigned uz_gen;                      /* monotonic version for decoded user-zone PCM */
 } KspShared;
 typedef struct { int lo, hi; char *name; } KspKeyRange;
 
@@ -2628,25 +2621,37 @@ static int ksp_set_user_zones(KspState *st, int count) {
     for (i = sh->nuz; i < count; i++) memset(&sh->uz[i], 0, sizeof sh->uz[i]);
     sh->nuz = count;
   } else if (count < sh->nuz) {
-    for (i = count; i < sh->nuz; i++) { free(sh->uz[i].sample_path); memset(&sh->uz[i], 0, sizeof sh->uz[i]); }
+    for (i = count; i < sh->nuz; i++) {
+      free(sh->uz[i].sample_path); free(sh->uz[i].pcm);
+      memset(&sh->uz[i], 0, sizeof sh->uz[i]);
+    }
     sh->nuz = count;
   }
   return 1;
 }
-static int ksp_zone_load_user_sample(KspUserZone *z, const char *path) {
+static int ksp_zone_load_user_sample(KspState *st, KspUserZone *z, const char *path) {
+  KspShared *sh = ksp_shared(st);
   char err[128]; int ch = 0, rate = 0; long frames = 0;
-  float *pcm;
+  float *pcm, *oldpcm; char *oldpath;
   if (!z || !path || !path[0]) return 0;
   pcm = decode_audio(path, &ch, &frames, &rate, err, sizeof err);
   if (!pcm || ch < 1 || frames < 1) { free(pcm); return 0; }
-  free(pcm);
-  free(z->sample_path);
+  oldpath = z->sample_path; oldpcm = z->pcm;
   z->sample_path = dupstr(path);
-  if (!z->sample_path) return 0;
+  if (!z->sample_path) { free(pcm); z->sample_path = oldpath; return 0; }
+  free(oldpath); free(oldpcm);
+  z->pcm = pcm; z->pcm_channels = ch;
+  if (sh) { if (++sh->uz_gen == 0) ++sh->uz_gen; z->pcm_version = (int)sh->uz_gen; }
+  else z->pcm_version++;
   z->frames = (uint32_t)frames;
   z->rate = rate;
   z->status = KSP_ZS_LOADED;
   return 1;
+}
+int ksp_state_user_zones(KspState *st, KspUserZone **out) {
+  KspShared *sh = st ? ksp_shared(st) : NULL;
+  if (out) *out = sh ? sh->uz : NULL;
+  return sh ? sh->nuz : 0;
 }
 
 static double call_builtin(KspState *st, const Expr *e) {
@@ -2859,6 +2864,9 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_ZONE_SLICE_START:
       if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
       return h->zone_slice_start ? h->zone_slice_start(h->ctx, to_int(a0), to_int(a1)) : 0;
+    case BI_NUM_SLICES_ZONE:
+      if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
+      return h->num_slices ? h->num_slices(h->ctx, to_int(a0)) : 0;
     case BI_GET_CC: return h->get_cc ? h->get_cc(h->ctx, to_int(a0)) : (to_int(a0) >= 0 && to_int(a0) < 128 ? st->cc[to_int(a0)] : 0);
     case BI_SET_CONTROLLER: if (h->set_controller) h->set_controller(h->ctx, to_int(a0), to_int(a1)); return 0;
     case BI_SET_KEY_PRESSED: {
@@ -3073,6 +3081,16 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_FIND_ZONE: {
       Buf b = {0}; const char *nm = n > 0 ? expr_str(st, c->args[0], &b) : "";
       int r = h->find_zone ? h->find_zone(h->ctx, nm) : -1;
+      if (r < 0 && nm && nm[0]) {
+        KspShared *sh = ksp_shared(st);
+        int i;
+        for (i = 0; i < sh->nuz; i++) {
+          const char *path = sh->uz[i].sample_path, *base = path, *p;
+          if (!path) continue;
+          for (p = path; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+          if (!_stricmp(path, nm) || !_stricmp(base, nm)) { r = KSP_USER_ZONE_BASE + i; break; }
+        }
+      }
       free(b.d); return (double)r;
     }
     case BI_GET_NUM_ZONES: {
@@ -3089,7 +3107,10 @@ static double call_builtin(KspState *st, const Expr *e) {
     }
     case BI_GET_ZONE_PAR: {
       int z = to_int(a0), par = to_int(a1); KspUserZone *uz = ksp_user_zone(st, z, NULL);
-      if (uz) return (par >= 0 && par < KSP_ZP_COUNT) ? (double)uz->par[par] : 0.0;
+      if (uz) {
+        if (par == KSP_ZP_SAMPLE_RATE) return (double)uz->rate;
+        return (par >= 0 && par < KSP_ZP_COUNT) ? (double)uz->par[par] : 0.0;
+      }
       return h->zone_get_par ? (double)h->zone_get_par(h->ctx, z, par) : 0;
     }
     case BI_SET_ZONE_PAR: {
@@ -3114,7 +3135,7 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_SET_SAMPLE: {
       KspUserZone *uz = ksp_user_zone(st, to_int(a0), NULL);
       Buf b = {0}; const char *path = n > 1 ? expr_str(st, c->args[1], &b) : "";
-      int ok = uz ? ksp_zone_load_user_sample(uz, path) : 0;
+      int ok = uz ? ksp_zone_load_user_sample(st, uz, path) : 0;
       free(b.d);
       return (double)async_done(st, ok);
     }
@@ -3132,8 +3153,18 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (h->zone_set_loop) h->zone_set_loop(h->ctx, z, li, par, v);
       return (double)async_done(st, h->zone_set_loop != NULL);
     }
-    case BI_ZONE_SLICE_LENGTH: case BI_ZONE_SLICE_IDX_LOOP_START:
-    case BI_ZONE_SLICE_IDX_LOOP_END: case BI_ZONE_SLICE_LOOP_COUNT:
+    case BI_ZONE_SLICE_LENGTH:
+      if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
+      return h->zone_slice_length ? (double)h->zone_slice_length(h->ctx, to_int(a0), to_int(a1)) : 0;
+    case BI_ZONE_SLICE_IDX_LOOP_START:
+      if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
+      return h->zone_slice_loop ? (double)h->zone_slice_loop(h->ctx, to_int(a0), to_int(a1), 0) : 0;
+    case BI_ZONE_SLICE_IDX_LOOP_END:
+      if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
+      return h->zone_slice_loop ? (double)h->zone_slice_loop(h->ctx, to_int(a0), to_int(a1), 1) : 0;
+    case BI_ZONE_SLICE_LOOP_COUNT:
+      if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
+      return h->zone_slice_loop ? (double)h->zone_slice_loop(h->ctx, to_int(a0), to_int(a1), 2) : 0;
     case BI_DONT_USE_MACHINE_MODE:
       return 0;
     case BI_GET_SEL_ZONES_IDX: {
@@ -3470,7 +3501,7 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_MESSAGE: case BI_SET_UI_HEIGHT_PX: case BI_SET_UI_WIDTH_PX: case BI_SET_UI_HEIGHT:
     case BI_SET_SKIN_OFFSET: case BI_SET_KEY_PRESSED_SUPPORT: case BI_MAKE_PERFVIEW:
     case BI_SET_CONTROLLER_SEQ: case BI_SET_TEXT_ARRAY: case BI_GET_FONT_ID:
-    case BI_CURVE_GUI: case BI_NUM_SLICES_ZONE: case BI_SET_CONDITION: case BI_ADD_TEXT_LINE:
+    case BI_CURVE_GUI: case BI_SET_CONDITION: case BI_ADD_TEXT_LINE:
     case BI_ATTACH_LEVEL_METER: case BI_LOAD_PERFORMANCE_VIEW:
     case BI_SET_SNAPSHOT_TYPE: case BI_RESET_RLS_TRIG: case BI_GET_CONTROL_PAR_STR_ARR:
       return 0;
@@ -3854,7 +3885,7 @@ static void ksp_shared_free(KspShared *sh) {
   int i;
   if (!sh) return;
   free(sh->midi.ev); free(sh->midi.area);
-  for (i = 0; i < sh->nuz; i++) free(sh->uz[i].sample_path);
+  for (i = 0; i < sh->nuz; i++) { free(sh->uz[i].sample_path); free(sh->uz[i].pcm); }
   free(sh->uz);
   free(sh);
 }
@@ -4246,6 +4277,7 @@ void ksp_font_free(KspFont *kf) {
       free(p->group_ccvol); free(p->group_nccvol); free(p->cc_curves);
       free(p->regions); free(p->region_group); free(p->region_zone);
       free(p->zone_frames); free(p->zone_rate); free(p->zone_ids); free(p->zone_map);
+      free(p->zone_meta); free(p->slices);
       free(p->init_eps);
     }
     free(kf->parts);

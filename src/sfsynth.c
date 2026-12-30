@@ -195,9 +195,23 @@ typedef struct {
   int script_base_pan;            /* template region's pan (SF2 units) */
   int8_t script_pair_side;        /* 0 mono/not a stereo pair, -1 left, +1 right */
   SmpSfRegion dyn;                /* the script voice's own copy of its template region */
+  SmpFont *script_font;           /* a user-zone sample's minimal font, else NULL */
   SmpSfxDsp script_eq;            /* runtime 3-band group EQ for this voice */
   const SmpSfxDsp *script_eq_base;/* the region's original second filter/EQ, if any */
 } Slot;
+
+/* A decoded KSP user-zone sample wrapped as a one-sample SmpFont so the regular voice player can render it. */
+typedef struct ScriptUserFont {
+  const KspUserZone *uz;
+  int version;
+  SmpFont font;
+  SmpSfSample sh;
+  SfPcm pcm;
+  volatile LONG voices[1];
+  struct SfPcm *pcm_ptr[1];
+  float *buf;
+  struct ScriptUserFont *next;
+} ScriptUserFont;
 
 #define KSP_MAX_EV 128
 
@@ -225,6 +239,7 @@ typedef struct {
    scripts poll get_engine_par in while(...) wait(...) loops after setting a parameter */
 typedef struct { int par, group, slot, bus; double val; } EpEntry;
 #define EP_EMPTY 0x7fffffff
+#define ZONE_OV_UNSET 0x7fffffff
 
 /* the internal modulators scripts find with find_mod() */
 enum {
@@ -305,7 +320,8 @@ struct ScriptCtx {
   int slots[MAXV]; int nslots;
   char folder_buf[1024];          /* get_folder() result */
   uint8_t zone_sample_buf[1024];  /* zone_sample() result */
-  int *zone_ov;                   /* nzones * KSP_ZP_COUNT zone parameter overrides, -1 none */
+  int *zone_ov;                   /* nzones * KSP_ZP_COUNT zone parameter overrides, ZONE_OV_UNSET none */
+  ScriptUserFont *ufonts;         /* user-zone sample wrappers made for this script context */
 };
 
 /* published KSP UI snapshots, read on the main thread: all controls of the chosen scripted channel, including hidden
@@ -460,6 +476,8 @@ static void script_set_slot_filter(ScriptCtx *sc, Slot *t);
 static void script_slot_apply_eq(ScriptCtx *sc, Slot *t);
 static void script_update_group_eq(ScriptCtx *sc, int group);
 static int script_slot_pan(const ScriptCtx *sc, const Slot *t);
+static const KspZoneMeta *script_zone_meta(const ScriptCtx *sc, int zi);
+static int zone_ov_get(const ScriptCtx *sc, int zi, int par, int def);
 
 static double clampd(double x, double lo, double hi) { return x < lo ? lo : x > hi ? hi : x; }
 
@@ -794,7 +812,7 @@ static int free_slot(SmpSynth *s) {
 /* starts slot i's region; 1 when it sounds */
 static int try_start(SmpSynth *s, int i) {
   Slot *t = &s->sl[i];
-  if (!smp_sfv_start(&s->v[i], s->cur, t->reg, t->key, t->vel, &s->ch[t->chan].c, s->rate,
+  if (!smp_sfv_start(&s->v[i], t->script_font ? t->script_font : s->cur, t->reg, t->key, t->vel, &s->ch[t->chan].c, s->rate,
                      floor(param(s, SMP_P_SF_TRANSPOSE) + 0.5) + (t->script ? t->script_transpose : 0.0),
                      s->st, i, t->held))
     return 0;
@@ -863,6 +881,213 @@ static void script_release_event(SmpSynth *s, ScriptCtx *sc, int ei, int kill) {
   }
   if (ev->voice_count == 0) ev->active = 0;
 }
+static void script_gen_addr(int16_t *gen, int fine, int coarse, int64_t v);
+
+static ScriptUserFont *script_user_font(ScriptCtx *sc, const KspUserZone *uz) {
+  ScriptUserFont *uf;
+  uint32_t i, n;
+  int ch;
+  if (!sc || !uz || uz->status != KSP_ZS_LOADED || !uz->pcm || uz->frames == 0) return NULL;
+  for (uf = sc->ufonts; uf; uf = uf->next)
+    if (uf->uz == uz && uf->version == uz->pcm_version) return uf;
+  uf = (ScriptUserFont *)calloc(1, sizeof *uf);
+  if (!uf) return NULL;
+  n = uz->frames; ch = uz->pcm_channels > 0 ? uz->pcm_channels : 1;
+  uf->buf = (float *)calloc((size_t)n + 2 * SF_PCM_PAD, sizeof(float));
+  if (!uf->buf) { free(uf); return NULL; }
+  {
+    float *dst = uf->buf + SF_PCM_PAD;
+    if (ch == 1) memcpy(dst, uz->pcm, (size_t)n * sizeof(float));
+    else {
+      for (i = 0; i < n; i++) {
+        double v = 0; int c;
+        for (c = 0; c < ch; c++) v += uz->pcm[(size_t)c * n + i];
+        dst[i] = (float)(v / ch);
+      }
+    }
+  }
+  uf->uz = uz; uf->version = uz->pcm_version;
+  uf->pcm.frames = n; uf->pcm.head_frames = n;
+  uf->pcm.loop_start = 0; uf->pcm.loop_end = 0;
+  uf->pcm.is_float = 1; uf->pcm.data = uf->buf + SF_PCM_PAD;
+  uf->pcm.rate = (uint32_t)(uz->rate > 0 ? uz->rate : 44100);
+  uf->sh.rate = (uint32_t)(uz->rate > 0 ? uz->rate : 44100);
+  uf->sh.pitch = 60; uf->sh.correction = 0; uf->sh.type = SF_MONO;
+  snprintf(uf->sh.name, sizeof uf->sh.name, "%s", "user zone");
+  uf->pcm_ptr[0] = &uf->pcm;
+  uf->voices[0] = 0;
+  uf->font.shdr = &uf->sh; uf->font.nshdr = 1;
+  uf->font.voices = uf->voices;
+  uf->font.pcm = (struct SfPcm *volatile *)uf->pcm_ptr;
+  uf->next = sc->ufonts; sc->ufonts = uf;
+  return uf;
+}
+
+static void script_start_user_voice(SmpSynth *s, int c, ScriptCtx *sc, ScriptEvent *ev, int ei,
+                                    ScriptUserFont *uf, const KspUserZone *uz, int ui) {
+  int grp = uz->par[KSP_ZP_GROUP];
+  int at;
+  Slot *t;
+  float gg;
+  if (grp < 0 || grp >= sc->ngroups) return;
+  if (!((ev->mask[grp >> 3] >> (grp & 7)) & 1)) return;
+  if (sc->group_purged && sc->group_purged[grp]) return;
+  gg = sc->group_gain ? sc->group_gain[grp] : 1.0f;
+  if (gg <= 0) return;
+  at = free_slot(s);
+  if (at < 0) return;
+  t = &s->sl[at];
+  memset(t, 0, sizeof *t);
+  t->chan = c; t->key = ev->key; t->vel = ev->vel; t->keydown = 0; t->held = -1; t->rt = 0;
+  t->excl = 0; t->vid = ++s->vid; t->ev = s->serial; t->partner = -1; t->kslot = -1;
+  t->script = 1; t->script_ev = ei; t->script_ctx = sc; t->script_group = grp;
+  t->script_font = &uf->font;
+  t->script_transpose = sc->master_tune + sc->group_tune[grp] + sc->group_cvpitch[grp] + ev->tune_semi;
+  t->script_pair_side = 0;
+  memset(&t->dyn, 0, sizeof t->dyn);
+  sf_gen_defaults(t->dyn.gen);
+  sf_cond_defaults(&t->dyn.cond);
+  t->reg = &t->dyn;
+  t->dyn.sample = 0;
+  {
+    int root = uz->par[KSP_ZP_ROOT_KEY];
+    if (root < 0) root = 0; if (root > 127) root = 127;
+    t->dyn.gen[58] = (int16_t)root;
+  }
+  t->dyn.gen[56] = 100;
+  {
+    int st = uz->par[KSP_ZP_SAMPLE_START], en = uz->par[KSP_ZP_SAMPLE_END];
+    int64_t frames = (int64_t)uz->frames;
+    if (st < 0) st = 0;
+    if ((int64_t)st >= frames) st = frames > 0 ? (int)frames - 1 : 0;
+    if (en <= 0 || (int64_t)en > frames) en = (int)frames;
+    if ((int64_t)en <= (int64_t)st) en = st + 1;
+    if ((int64_t)en > frames) en = (int)frames;
+    script_gen_addr(t->dyn.gen, G_START, G_STARTCOARSE, st);
+    t->dyn.cond.end_frame = (uint32_t)en;
+  }
+  {
+    int mode = uz->loop[0][KSP_LP_MODE], ls = uz->loop[0][KSP_LP_START], ll = uz->loop[0][KSP_LP_LENGTH];
+    int frames = (int)uz->frames, on = (mode >= 1 && mode <= 4);
+    if (on) {
+      if (ls < 0) ls = 0;
+      if (ls >= frames) ls = 0;
+      if (ll <= 0) ll = frames - ls;
+      if (ls + ll > frames) ll = frames - ls;
+      if (ll > 1) { uf->pcm.loop_start = (uint32_t)ls; uf->pcm.loop_end = (uint32_t)(ls + ll); t->dyn.gen[G_MODES] = (mode >= 3) ? 3 : 1; }
+      else { uf->pcm.loop_start = 0; uf->pcm.loop_end = 0; t->dyn.gen[G_MODES] = 0; }
+    } else { uf->pcm.loop_start = 0; uf->pcm.loop_end = 0; t->dyn.gen[G_MODES] = 0; }
+  }
+  {
+    double vol = pow(10.0, (double)uz->par[KSP_ZP_VOLUME] / 2000.0);
+    int pan = uz->par[KSP_ZP_PAN], tune = uz->par[KSP_ZP_TUNE];
+    int p = (int)llround((double)pan * 0.5);
+    int semis, cents;
+    if (p < -500) p = -500; else if (p > 500) p = 500;
+    t->dyn.gen[G_PAN] = (int16_t)p;
+    semis = (int)floor((double)tune / 100.0); cents = tune - semis * 100;
+    if (semis < -120) semis = -120; else if (semis > 120) semis = 120;
+    if (cents < -99) cents = -99; else if (cents > 99) cents = 99;
+    t->dyn.gen[51] = (int16_t)semis; t->dyn.gen[52] = (int16_t)cents;
+    t->dyn.cond.gain = (float)vol;
+  }
+  t->dyn.lokey = (uint8_t)(uz->par[KSP_ZP_LOW_KEY] < 0 ? 0 : uz->par[KSP_ZP_LOW_KEY] > 127 ? 127 : uz->par[KSP_ZP_LOW_KEY]);
+  t->dyn.hikey = (uint8_t)(uz->par[KSP_ZP_HIGH_KEY] < 0 ? 0 : uz->par[KSP_ZP_HIGH_KEY] > 127 ? 127 : uz->par[KSP_ZP_HIGH_KEY]);
+  t->dyn.lovel = (uint8_t)(uz->par[KSP_ZP_LOW_VELO] < 0 ? 0 : uz->par[KSP_ZP_LOW_VELO] > 127 ? 127 : uz->par[KSP_ZP_LOW_VELO]);
+  t->dyn.hivel = (uint8_t)(uz->par[KSP_ZP_HIGH_VELO] < 0 ? 0 : uz->par[KSP_ZP_HIGH_VELO] > 127 ? 127 : uz->par[KSP_ZP_HIGH_VELO]);
+  t->script_base_pan = t->dyn.gen[G_PAN];
+  t->script_eq_base = NULL;
+  t->script_base_gain = t->dyn.cond.gain;
+  t->script_lfo_applied = script_lfo_factor(sc, grp);
+  t->script_cc_factor = (float)script_cc_gain(sc, grp);
+  {
+    double velgain = 1.0;
+    if (sc->group_vel_int && sc->group_vel_int[grp] >= 0) {
+      double amt = sc->group_vel_int[grp], v = ev->vel / 127.0;
+      if (amt > 1) amt = 1;
+      velgain = 1.0 - amt * (1.0 - v * v);
+    }
+    t->dyn.cond.gain = (float)((double)t->script_base_gain * gg * ev->vol_gain * script_mod_gain(sc, grp) *
+                               t->script_lfo_applied * t->script_cc_factor * velgain);
+  }
+  if (sc->group_att[grp] >= 0) t->dyn.gen[G_ATTACK_VOLENV] = (int16_t)ksp_env_tc(sc->group_att[grp], 15000.0);
+  if (sc->group_hold[grp] >= 0) t->dyn.gen[G_HOLD_VOLENV] = (int16_t)ksp_env_tc(sc->group_hold[grp], 15000.0);
+  if (sc->group_dec[grp] >= 0) t->dyn.gen[G_DECAY_VOLENV] = (int16_t)ksp_env_tc(sc->group_dec[grp], 15000.0);
+  if (sc->group_sus[grp] >= 0) t->dyn.gen[G_SUSTAIN_VOLENV] = (int16_t)ksp_sustain_cb(sc->group_sus[grp]);
+  if (sc->group_rel[grp] >= 0) t->dyn.gen[G_RELEASE_VOLENV] = (int16_t)ksp_env_tc(sc->group_rel[grp], 25000.0);
+  if (sc->group_fc) script_set_slot_filter(sc, t);
+  script_slot_apply_eq(sc, t);
+  if (ev->offset_us > 0) {
+    int rate = uz->rate > 0 ? uz->rate : (int)(s->rate + 0.5);
+    int64_t off = (int64_t)(ev->offset_us * 1e-6 * rate + 0.5);
+    int64_t val = (int64_t)t->dyn.gen[G_START] + 32768LL * (int64_t)t->dyn.gen[G_STARTCOARSE] + off;
+    int64_t frames = (int64_t)uz->frames;
+    if (val < 0) val = 0;
+    if (val >= frames) val = frames - 1;
+    script_gen_addr(t->dyn.gen, G_START, G_STARTCOARSE, val);
+    if ((int64_t)t->dyn.cond.end_frame <= val) t->dyn.cond.end_frame = (uint32_t)(val + 1);
+  }
+  if (sc->group_pan) t->dyn.gen[G_PAN] = (int16_t)script_slot_pan(sc, t);
+  if (ev->voice_count == 0) ev->zone_id = KSP_USER_ZONE_BASE + ui;
+  t->st = V_PENDING;
+  ev->voice_count++;
+  if (sc->nslots < MAXV) sc->slots[sc->nslots++] = at;
+  if (!try_start(s, at)) slot_free(s, at);
+}
+
+static void script_gen_addr(int16_t *gen, int fine, int coarse, int64_t v) {
+  int64_t c = v / 32768;
+  if (c > 32767) c = 32767;
+  if (c < -32768) c = -32768;
+  gen[coarse] = (int16_t)c;
+  gen[fine] = (int16_t)(v - c * 32768);
+}
+static void script_apply_zone_overrides(const ScriptCtx *sc, int zi, const KspZoneMeta *zm, Slot *t) {
+  const int *ov;
+  int64_t start;
+  if (!sc->zone_ov || !zm || zi < 0 || !sc->part || zi >= sc->part->nzones) return;
+  ov = sc->zone_ov + (size_t)zi * KSP_ZP_COUNT;
+  if (ov[KSP_ZP_ROOT_KEY] != ZONE_OV_UNSET) {
+    int v = ov[KSP_ZP_ROOT_KEY];
+    if (v < 0) v = 0; if (v > 127) v = 127;
+    t->dyn.gen[58] = (int16_t)v;
+  }
+  if (ov[KSP_ZP_VOLUME] != ZONE_OV_UNSET) {
+    double ratio = pow(10.0, (double)(ov[KSP_ZP_VOLUME] - zm->volume) / 2000.0);
+    t->dyn.cond.gain = (float)((double)t->dyn.cond.gain * ratio);
+  }
+  if (ov[KSP_ZP_PAN] != ZONE_OV_UNSET) {
+    double p = (double)t->dyn.gen[G_PAN] + (double)(ov[KSP_ZP_PAN] - zm->pan) * 0.5;
+    if (p < -500) p = -500; else if (p > 500) p = 500;
+    t->dyn.gen[G_PAN] = (int16_t)llround(p);
+  }
+  if (ov[KSP_ZP_TUNE] != ZONE_OV_UNSET) {
+    int total = (int)t->dyn.gen[51] * 100 + (int)t->dyn.gen[52] + (ov[KSP_ZP_TUNE] - zm->tune);
+    int semis = (int)floor((double)total / 100.0);
+    int cents = total - semis * 100;
+    if (semis < -120) semis = -120; else if (semis > 120) semis = 120;
+    if (cents < -99) cents = -99; else if (cents > 99) cents = 99;
+    t->dyn.gen[51] = (int16_t)semis; t->dyn.gen[52] = (int16_t)cents;
+  }
+  if (ov[KSP_ZP_SAMPLE_START] != ZONE_OV_UNSET) {
+    int64_t cur = (int64_t)t->dyn.gen[G_START] + 32768 * (int64_t)t->dyn.gen[G_STARTCOARSE];
+    int64_t v = cur + ((int64_t)ov[KSP_ZP_SAMPLE_START] - (int64_t)zm->sample_start);
+    if (v < 0) v = 0;
+    script_gen_addr(t->dyn.gen, G_START, G_STARTCOARSE, v);
+  }
+  if (ov[KSP_ZP_SAMPLE_END] != ZONE_OV_UNSET) {
+    int64_t cur = t->dyn.cond.end_frame ? (int64_t)t->dyn.cond.end_frame : (int64_t)zm->sample_end;
+    int64_t v = cur + ((int64_t)ov[KSP_ZP_SAMPLE_END] - (int64_t)zm->sample_end);
+    start = (int64_t)t->dyn.gen[G_START] + 32768 * (int64_t)t->dyn.gen[G_STARTCOARSE];
+    if (v < start + 1) v = start + 1;
+    if (v > 0x7FFFFFFF) v = 0x7FFFFFFF;
+    t->dyn.cond.end_frame = (uint32_t)v;
+  }
+  if (ov[KSP_ZP_SAMPLE_MOD_RANGE] != ZONE_OV_UNSET) {
+    int v = ov[KSP_ZP_SAMPLE_MOD_RANGE];
+    t->dyn.cond.offset_random = (uint32_t)(v < 0 ? 0 : v > 1000000 ? 1000000 : v);
+  }
+}
 static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
   const KspPart *kp = sc->part;
   ScriptEvent *ev = &sc->ev[ei];
@@ -872,19 +1097,26 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
   if (ev->length_us > 0) ev->stop_at = (double)(s->now ? s->now : s->clock) + ev->length_us * 1e-6 * s->rate;
   for (k = 0; k < kp->nregions; k++) {
     const SmpSfRegion *r = &kp->regions[k];
-    int g = kp->region_group[k];
+    int zi = kp->region_zone ? kp->region_zone[k] : -1;
+    const KspZoneMeta *zm = script_zone_meta(sc, zi);
+    int baseg = kp->region_group ? kp->region_group[k] : 0;
+    int g = zone_ov_get(sc, zi, KSP_ZP_GROUP, baseg);
+    if (g < 0 || g >= sc->ngroups) g = baseg;
+    int lok = zone_ov_get(sc, zi, KSP_ZP_LOW_KEY, r->lokey);
+    int hik = zone_ov_get(sc, zi, KSP_ZP_HIGH_KEY, r->hikey);
+    int lov = zone_ov_get(sc, zi, KSP_ZP_LOW_VELO, r->lovel);
+    int hiv = zone_ov_get(sc, zi, KSP_ZP_HIGH_VELO, r->hivel);
     int at; Slot *t; float gg;
     if (g < 0 || g >= sc->ngroups) continue;
     if (!((ev->mask[g >> 3] >> (g & 7)) & 1)) continue;
     if (sc->group_purged && sc->group_purged[g]) continue;
-    if (ev->key < r->lokey || ev->key > r->hikey || ev->vel < r->lovel || ev->vel > r->hivel) continue;
+    if (ev->key < lok || ev->key > hik || ev->vel < lov || ev->vel > hiv) continue;
     gg = sc->group_gain ? sc->group_gain[g] : 1.0f;
     if (gg <= 0) continue;
     at = free_slot(s);
     if (at < 0) break;
     if (ev->voice_count == 0) {
-      int zi = kp->region_zone ? kp->region_zone[k] : 0;
-      ev->zone_id = (kp->zone_ids && zi >= 0 && zi < kp->nzones) ? kp->zone_ids[zi] : zi;
+      ev->zone_id = (zi >= 0 && kp->zone_ids && zi < kp->nzones) ? kp->zone_ids[zi] : (zi >= 0 ? zi : 0);
     }
     t = &s->sl[at];
     memset(t, 0, sizeof *t);
@@ -892,14 +1124,19 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     t->excl = r->gen[G_EXCL]; t->vid = ++s->vid; t->ev = s->serial; t->partner = -1; t->kslot = -1;
     t->script = 1; t->script_ev = ei; t->script_ctx = sc; t->script_group = g;
     t->script_transpose = sc->master_tune + sc->group_tune[g] + sc->group_cvpitch[g] + ev->tune_semi;
-    t->script_base_pan = r->gen[G_PAN];
     if (r->cond.pair) t->script_pair_side = 1;
     else if (k + 1 < kp->nregions && kp->regions[k + 1].cond.pair &&
              kp->region_group[k + 1] == g && kp->region_zone[k + 1] == kp->region_zone[k])
       t->script_pair_side = -1;
     t->dyn = *r; t->reg = &t->dyn;
-    t->script_eq_base = r->cond.xdsp;
-    t->script_base_gain = r->cond.gain;
+    script_apply_zone_overrides(sc, zi, zm, t);
+    t->dyn.lokey = (uint8_t)(lok < 0 ? 0 : lok > 127 ? 127 : lok);
+    t->dyn.hikey = (uint8_t)(hik < 0 ? 0 : hik > 127 ? 127 : hik);
+    t->dyn.lovel = (uint8_t)(lov < 0 ? 0 : lov > 127 ? 127 : lov);
+    t->dyn.hivel = (uint8_t)(hiv < 0 ? 0 : hiv > 127 ? 127 : hiv);
+    t->script_base_pan = t->dyn.gen[G_PAN];
+    t->script_eq_base = t->dyn.cond.xdsp;
+    t->script_base_gain = t->dyn.cond.gain;
     t->script_lfo_applied = script_lfo_factor(sc, g);
     t->script_cc_factor = (float)script_cc_gain(sc, g);
     {
@@ -910,7 +1147,7 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
         if (amt > 1) amt = 1;
         velgain = 1.0 - amt * (1.0 - v * v);
       }
-      t->dyn.cond.gain = (float)((double)r->cond.gain * gg * ev->vol_gain * script_mod_gain(sc, g) *
+      t->dyn.cond.gain = (float)((double)t->script_base_gain * gg * ev->vol_gain * script_mod_gain(sc, g) *
                                  t->script_lfo_applied * t->script_cc_factor * velgain);
     }
     if (sc->group_att[g] >= 0) t->dyn.gen[G_ATTACK_VOLENV] = (int16_t)ksp_env_tc(sc->group_att[g], 15000.0);
@@ -953,6 +1190,24 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
         smp_sf_wait_loaded(s->cur, t->reg->sample);
         try_start(s, at);
       }
+    }
+  }
+  if (sc->sts[0]) {
+    KspUserZone *uzs = NULL;
+    int nu = ksp_state_user_zones(sc->sts[0], &uzs), ui;
+    for (ui = 0; ui < nu; ui++) {
+      KspUserZone *uz = &uzs[ui];
+      int g, lok, hik, lov, hiv;
+      ScriptUserFont *uf;
+      if (uz->status != KSP_ZS_LOADED || !uz->pcm || !uz->frames) continue;
+      g = uz->par[KSP_ZP_GROUP];
+      lok = uz->par[KSP_ZP_LOW_KEY]; hik = uz->par[KSP_ZP_HIGH_KEY];
+      lov = uz->par[KSP_ZP_LOW_VELO]; hiv = uz->par[KSP_ZP_HIGH_VELO];
+      if (g < 0 || g >= sc->ngroups) continue;
+      if (ev->key < lok || ev->key > hik || ev->vel < lov || ev->vel > hiv) continue;
+      uf = script_user_font(sc, uz);
+      if (!uf) continue;
+      script_start_user_voice(s, c, sc, ev, ei, uf, uz, ui);
     }
   }
   if (ev->voice_count == 0) { ev->stopped = 1; ev->active = 0; }
@@ -2142,8 +2397,75 @@ static int host_get_sample_length(void *ctx, int zone) {
   if (rate <= 0 || kp->zone_frames[zi] == 0) return 0;
   return (int)((double)kp->zone_frames[zi] * 1000000.0 / (double)rate);
 }
-static int host_zone_slice_start(void *ctx, int zone, int state) {
-  (void)ctx; (void)zone; (void)state; return 0;
+static const KspZoneMeta *script_zone_meta(const ScriptCtx *sc, int zi) {
+  const KspPart *kp = sc ? sc->part : NULL;
+  return (kp && kp->zone_meta && zi >= 0 && zi < kp->nzones) ? &kp->zone_meta[zi] : NULL;
+}
+static int zone_ov_get(const ScriptCtx *sc, int zi, int par, int def) {
+  const KspPart *kp = sc ? sc->part : NULL;
+  if (sc && sc->zone_ov && kp && zi >= 0 && zi < kp->nzones && par >= 0 && par < KSP_ZP_COUNT) {
+    int v = sc->zone_ov[(size_t)zi * KSP_ZP_COUNT + par];
+    if (v != ZONE_OV_UNSET) return v;
+  }
+  return def;
+}
+static double script_zone_rate(const ScriptCtx *sc, int zi) {
+  const KspPart *kp = sc ? sc->part : NULL;
+  int r = (kp && kp->zone_rate && zi >= 0 && zi < kp->nzones) ? kp->zone_rate[zi] : 0;
+  if (r <= 0) r = sc && sc->s ? (int)(sc->s->rate + 0.5) : 48000;
+  return r > 0 ? (double)r : 48000.0;
+}
+static int script_slice_us(const ScriptCtx *sc, int zi, int frames) {
+  double us = (double)frames * 1000000.0 / script_zone_rate(sc, zi);
+  if (!(us > 0)) return 0;
+  if (us > 2147483000.0) us = 2147483000.0;
+  return (int)llround(us);
+}
+static int host_zone_slice_start(void *ctx, int zone, int slice) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part; const KspZoneMeta *m;
+  int zi = script_zone_index(sc, zone);
+  if (!kp || !kp->slices) return 0;
+  m = script_zone_meta(sc, zi);
+  if (!m || slice < 0 || slice >= m->nslices || m->slice_off < 0 || m->slice_off + slice >= kp->nslices) return 0;
+  return script_slice_us(sc, zi, kp->slices[m->slice_off + slice].start);
+}
+static int host_num_slices(void *ctx, int zone) {
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  const KspZoneMeta *m = script_zone_meta(sc, script_zone_index(sc, zone));
+  return m ? m->nslices : 0;
+}
+static int host_zone_slice_length(void *ctx, int zone, int slice) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part; const KspZoneMeta *m;
+  int zi = script_zone_index(sc, zone), len;
+  if (!kp || !kp->slices) return 0;
+  m = script_zone_meta(sc, zi);
+  if (!m || slice < 0 || slice >= m->nslices || m->slice_off < 0 || m->slice_off + slice >= kp->nslices) return 0;
+  len = kp->slices[m->slice_off + slice].end - kp->slices[m->slice_off + slice].start;
+  if (len <= 0) return 0;
+  return script_slice_us(sc, zi, len);
+}
+static int host_zone_slice_loop(void *ctx, int zone, int loop, int which) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part; const KspZoneMeta *m;
+  int zi = script_zone_index(sc, zone), frames, start, len, end, i, si = 0, ei = 0, n;
+  if (!kp) return 0;
+  m = script_zone_meta(sc, zi);
+  if (!m || loop < 0 || loop >= 8 || !m->loops[loop].present) return 0;
+  if (which == 2) return m->loops[loop].count;
+  n = m->nslices;
+  if (n <= 0 || !kp->slices || m->slice_off < 0) return 0;
+  frames = (kp->zone_frames && zi >= 0 && zi < kp->nzones) ? (int)kp->zone_frames[zi] : 0;
+  start = m->loops[loop].start;
+  len = m->loops[loop].length;
+  if (start < 0) start = 0;
+  if (len <= 0) len = frames > start ? frames - start : 0;
+  end = start + len;
+  if (end <= start) return 0;
+  for (i = 0; i < n; i++) {
+    int pos = kp->slices[m->slice_off + i].start;
+    if (pos <= start) si = i;
+    if (pos < end) ei = i;
+  }
+  return which == 0 ? si : ei;
 }
 static int host_num_zones(void *ctx) {
   ScriptCtx *sc = (ScriptCtx *)ctx;
@@ -2159,11 +2481,43 @@ static int script_zone_region(ScriptCtx *sc, int zone) {
 }
 static int host_zone_get_par(void *ctx, int zone, int par) {
   ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part;
-  int ri, zi; const SmpSfRegion *r;
+  int ri, zi; const SmpSfRegion *r; const KspZoneMeta *m;
   if (!kp || par < 0 || par >= KSP_ZP_COUNT) return 0;
   zi = script_zone_index(sc, zone);
   if (zi < 0) return 0;
-  if (sc->zone_ov) { int v = sc->zone_ov[zi * KSP_ZP_COUNT + par]; if (v >= 0) return v; }
+  if (sc->zone_ov) { int v = sc->zone_ov[zi * KSP_ZP_COUNT + par]; if (v != ZONE_OV_UNSET) return v; }
+  m = script_zone_meta(sc, zi);
+  if (m) {
+    switch (par) {
+      case KSP_ZP_HIGH_KEY: return m->high_key;
+      case KSP_ZP_LOW_KEY: return m->low_key;
+      case KSP_ZP_HIGH_VELO: return m->high_velo;
+      case KSP_ZP_LOW_VELO: return m->low_velo;
+      case KSP_ZP_ROOT_KEY: return m->root_key;
+      case KSP_ZP_FADE_LOW_KEY: return m->fade_low_key;
+      case KSP_ZP_FADE_HIGH_KEY: return m->fade_high_key;
+      case KSP_ZP_FADE_LOW_VELO: return m->fade_low_velo;
+      case KSP_ZP_FADE_HIGH_VELO: return m->fade_high_velo;
+      case KSP_ZP_GROUP: return m->group;
+      case KSP_ZP_VOLUME: return m->volume;
+      case KSP_ZP_PAN: return m->pan;
+      case KSP_ZP_TUNE: return m->tune;
+      case KSP_ZP_SAMPLE_START: return m->sample_start;
+      case KSP_ZP_SAMPLE_END: return m->sample_end;
+      case KSP_ZP_SAMPLE_MOD_RANGE: return m->sample_mod_range;
+      case KSP_ZP_BPM: return m->bpm;
+      case KSP_ZP_SAMPLE_RATE:
+        if (kp->zone_rate && kp->zone_rate[zi] > 0) return kp->zone_rate[zi];
+        { ri = script_zone_region(sc, zone);
+          if (ri >= 0 && sc->s->cur && sc->s->cur->shdr && kp->regions[ri].sample >= 0 &&
+              kp->regions[ri].sample < sc->s->cur->nshdr)
+            return (int)sc->s->cur->shdr[kp->regions[ri].sample].rate;
+        }
+        return 0;
+      case KSP_ZP_SELECTED: return 0;
+      default: return 0;
+    }
+  }
   ri = script_zone_region(sc, zone); if (ri < 0) return 0;
   r = &kp->regions[ri];
   switch (par) {
@@ -2222,7 +2576,34 @@ static int host_find_zone(void *ctx, const char *name) {
   return -1;
 }
 static int host_zone_get_loop(void *ctx, int zone, int loop, int par) {
-  (void)ctx; (void)zone; (void)loop; (void)par; return 0;
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  const KspPart *kp = sc->part;
+  const KspZoneMeta *m;
+  int zi = script_zone_index(sc, zone);
+  if (!kp || loop < 0 || loop >= 8 || par < 0 || par >= KSP_LP_NPARAMS) return 0;
+  m = script_zone_meta(sc, zi);
+  if (!m || !m->loops[loop].present) return 0;
+  switch (par) {
+    case KSP_LP_MODE: {
+      const int raw = m->loops[loop].mode;
+      if (raw == 1) return m->loops[loop].alt ? 2 : 1;
+      if (raw == 2) return m->loops[loop].alt ? 4 : 3;
+      return 0;
+    }
+    case KSP_LP_START: return m->loops[loop].start;
+    case KSP_LP_LENGTH:
+      if (m->loops[loop].length > 0) return m->loops[loop].length;
+      if (kp->zone_frames && zi >= 0 && zi < kp->nzones && (int)kp->zone_frames[zi] > m->loops[loop].start)
+        return (int)kp->zone_frames[zi] - m->loops[loop].start;
+      return 0;
+    case KSP_LP_XFADE: return m->loops[loop].xfade;
+    case KSP_LP_COUNT: return m->loops[loop].count;
+    case KSP_LP_TUNING:
+      if (m->loops[loop].tuning > 0 && m->loops[loop].tuning != 1.0f)
+        return (int)llround(1200.0 * log((double)m->loops[loop].tuning) / log(2.0));
+      return 0;
+    default: return 0;
+  }
 }
 static void host_zone_set_loop(void *ctx, int zone, int loop, int par, int value) {
   (void)ctx; (void)zone; (void)loop; (void)par; (void)value;
@@ -2657,6 +3038,8 @@ static void script_host_init(ScriptCtx *sc) {
   h->num_zones = host_num_zones; h->zone_get_par = host_zone_get_par; h->zone_set_par = host_zone_set_par;
   h->zone_sample = host_zone_sample; h->find_zone = host_find_zone;
   h->zone_get_loop = host_zone_get_loop; h->zone_set_loop = host_zone_set_loop;
+  h->num_slices = host_num_slices; h->zone_slice_length = host_zone_slice_length;
+  h->zone_slice_loop = host_zone_slice_loop;
 }
 static void script_ctx_dispose(ScriptCtx *sc) {
   int i;
@@ -2686,6 +3069,12 @@ static void script_ctx_dispose(ScriptCtx *sc) {
   free(sc->byp_l); free(sc->byp_r); free(sc->vox_l); free(sc->vox_r);
   free(sc->ibus_l); free(sc->ibus_r); free(sc->dir_l); free(sc->dir_r);
   free(sc->sndin_l); free(sc->sndin_r); free(sc->zone_ov);
+  while (sc->ufonts) {
+    ScriptUserFont *uf = sc->ufonts;
+    sc->ufonts = uf->next;
+    free(uf->buf);
+    free(uf);
+  }
   free(sc->group_allow); free(sc->group_purged); free(sc->masks); free(sc->ep);
   free(sc);
 }
@@ -2754,7 +3143,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
   if (kp->nzones > 0) {
     int zi;
     sc->zone_ov = malloc((size_t)kp->nzones * KSP_ZP_COUNT * sizeof *sc->zone_ov);
-    if (sc->zone_ov) for (zi = 0; zi < kp->nzones * KSP_ZP_COUNT; zi++) sc->zone_ov[zi] = -1;
+    if (sc->zone_ov) for (zi = 0; zi < kp->nzones * KSP_ZP_COUNT; zi++) sc->zone_ov[zi] = ZONE_OV_UNSET;
   }
   sc->masks = malloc((size_t)KSP_MAX_EV * (size_t)mb);
   sc->kfx = kspfx_new(s->rate, s->max_block);

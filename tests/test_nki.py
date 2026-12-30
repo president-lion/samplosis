@@ -104,7 +104,8 @@ def k2_ext_mod(source="velocity", target="volume", intensity="1."):
 
 
 def k2_zone(group=0, index=0, key=60, lo=None, hi=None, vel=(0, 127), root=60, vol="1.", pan="0.", tune="1.",
-            start=0, end=0, loop=None, file="", frames=0, sample_el=None):
+            start=0, end=0, loop=None, file="", frames=0, sample_el=None, slices=None, loop_count=0,
+            loop_xfade=0, loop_tuning="1.", alt_loop=False):
     lo = key if lo is None else lo
     hi = key if hi is None else hi
     p = {"sampleStart": str(start), "sampleEnd": str(end), "lowVelocity": str(vel[0]), "highVelocity": str(vel[1]),
@@ -116,9 +117,10 @@ def k2_zone(group=0, index=0, key=60, lo=None, hi=None, vel=(0, 127), root=60, v
     x += '</Parameters><Loops>'
     if loop:
         x += ('<Loop index="0"><V name="loopStart" value="%d"/><V name="loopLength" value="%d"/>'
-              '<V name="mode" value="%s"/><V name="xfadeLength" value="0"/>'
-              '<V name="loopTuning" value="1."/><V name="alternatingLoop" value="no"/></Loop>'
-              % (loop[0], loop[1], loop[2]))
+              '<V name="mode" value="%s"/><V name="xfadeLength" value="%s"/><V name="loopCount" value="%d"/>'
+              '<V name="loopTuning" value="%s"/><V name="alternatingLoop" value="%s"/></Loop>'
+              % (loop[0], loop[1], loop[2], loop_xfade, loop_count, loop_tuning,
+                 "yes" if alt_loop else "no"))
     x += '</Loops><Sample>'
     if sample_el is None:
         x += ('<V name="file_ex2" value="%s"/><V name="file_pbn" value="@"/>'
@@ -126,7 +128,15 @@ def k2_zone(group=0, index=0, key=60, lo=None, hi=None, vel=(0, 127), root=60, v
               '<V name="sampleRate" value="%d"/>' % (file, frames, RATE))
     else:
         x += sample_el
-    x += '</Sample></K2_Zone>'
+    x += '</Sample>'
+    x += '<Slices>'
+    for i, pos in enumerate(slices or ()):
+        if isinstance(pos, tuple):
+            idx, val = pos
+        else:
+            idx, val = i, pos
+        x += '<Slice index="%d"><V name="pos" value="%d"/></Slice>' % (idx, val)
+    x += '</Slices></K2_Zone>'
     return x
 
 

@@ -93,13 +93,22 @@ typedef struct {
 } NkiGroup;
 
 typedef struct {
+  int present, mode, start, length, count, xfade, alt;
+  float tuning;
+} NkiLoop;
+
+typedef struct {
   int group, sample, id;                /* id: Kontakt's persistent zone id (KSP zone functions use it) */
   int lokey, hikey, lovel, hivel, root;
+  int fade_lok, fade_hik, fade_lov, fade_hiv;
   float volume, pan, tune;              /* zone values: linear volume, pan -1..1, tune ratio */
   int start, end;                       /* frames offset; inclusive last frame or -1 for the whole sample */
+  int mod_range;                        /* sample start modulation range in frames */
   uint32_t frames;                      /* the sample's frame count as the zone header reports it (0 unknown) */
   int loop_mode;                        /* 0 none, 1 continuous, 2 sustain, 3 one-shot */
   int loop_start, loop_end;             /* inclusive; loop_end < loop_start means the whole sample */
+  int loop_off;                         /* offset into Nki.loops: 8 NkiLoop slots, or -1 */
+  int slice_off, nslices;               /* offset into Nki.slices, and how many slices this zone has */
 } NkiZone;
 
 /* a Kontakt snapshot (.nksn) and the state its base instrument's script reads when playing it. The script
@@ -162,6 +171,8 @@ typedef struct Nki {
   uint8_t cc_route[128];               /* the script's set_controller(dest, %CC[src]) maps: source to dest + 1 */
   int16_t cc_init[128];                /* set_controller(dest, constant): a controller's starting value, -1 none */
   KspEpInit *init_eps; int ninit_eps, capinit_eps;   /* saved engine FX / rack state restored before scripts init */
+  KspSlice *slices; int nslices, capslices;          /* zone slice ranges (frame start/end) */
+  NkiLoop *loops; int nloops, caploops;              /* 8 loop slots per zone with a modern loop chunk */
   struct Nki *parts; int nparts;       /* multi (.nkm) programs: each part is one preset instrument */
 } Nki;
 
@@ -389,7 +400,7 @@ static NkiZone *nki_add_zone(Nki *n) {
   z = &n->z[n->nz++];
   memset(z, 0, sizeof *z);
   z->group = -1; z->sample = -1; z->id = n->nz - 1; z->hikey = 127; z->hivel = 127; z->root = 60;
-  z->volume = 1; z->tune = 1; z->end = -1;
+  z->volume = 1; z->tune = 1; z->end = -1; z->loop_off = -1; z->slice_off = -1;
   return z;
 }
 
@@ -1134,9 +1145,25 @@ static void k2_read_loop(Nki *n, NkiZone *z, const KxDoc *d, int le) {
   int ls = kx_i(d, le, "loopStart", 0), ll = kx_i(d, le, "loopLength", 0);
   int alt = kx_yes(d, le, "alternatingLoop", 0);
   double xf = kx_d(d, le, "xfadeLength", 0);
+  int idx = kx_ai(d, le, "index", -1);
+  if (idx < 0) idx = kx_i(d, le, "index", 0);
+  if (idx < 0 || idx >= 8) idx = 0;
   if (alt) n->ig_altloop = 1;
   if (xf > 0) n->ig_xfade = 1;
   if (!mode) return;
+  if (z->loop_off < 0 && nki_grow((void **)&n->loops, &n->caploops, n->nloops + 8, sizeof *n->loops)) {
+    z->loop_off = n->nloops;
+    memset(&n->loops[n->nloops], 0, 8 * sizeof *n->loops);
+    n->nloops += 8;
+  }
+  if (z->loop_off >= 0) {
+    NkiLoop *l = &n->loops[z->loop_off + idx];
+    l->present = 1; l->start = ls; l->length = ll; l->count = kx_i(d, le, "loopCount", 0);
+    l->alt = alt; l->xfade = (int)xf; l->tuning = (float)kx_d(d, le, "loopTuning", 1.0);
+    if (!strcmp(mode, "oneshot")) l->mode = 3;
+    else if (!strcmp(mode, "until_release")) l->mode = 2;
+    else l->mode = 1;
+  }
   if (!strcmp(mode, "oneshot")) { z->loop_mode = 3; return; }
   if (!strcmp(mode, "until_release") || !strcmp(mode, "until_end")) {
     z->loop_mode = !strcmp(mode, "until_release") ? 2 : 1;
@@ -1261,8 +1288,10 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
       z->end = stop > z->start ? (int)stop - 1 : -1;
     } else z->end = -1;
   }
-  if (kx_d(d, pars, "fadeLowVelo", 0) > 0 || kx_d(d, pars, "fadeHighVelo", 0) > 0 ||
-      kx_d(d, pars, "fadeLowKey", 0) > 0 || kx_d(d, pars, "fadeHighKey", 0) > 0) n->ig_xfade = 1;
+  z->fade_lov = kx_i(d, pars, "fadeLowVelo", 0); z->fade_hiv = kx_i(d, pars, "fadeHighVelo", 0);
+  z->fade_lok = kx_i(d, pars, "fadeLowKey", 0); z->fade_hik = kx_i(d, pars, "fadeHighKey", 0);
+  z->mod_range = kx_i(d, pars, "sampleModRange", 0);
+  if (z->fade_lov > 0 || z->fade_hiv > 0 || z->fade_lok > 0 || z->fade_hik > 0) n->ig_xfade = 1;
   {
     int loops = kx_child(d, ze, "Loops");
     if (loops >= 0) {
@@ -1270,6 +1299,49 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
       for (c = d->el[loops].first_child; c >= 0; c = d->el[c].next) {
         if (!strcmp(kx_ename(d, c), "Loop")) k2_read_loop(n, z, d, c);
       }
+    }
+  }
+  {
+    int sl = kx_child(d, ze, "Slices");
+    if (sl >= 0) {
+      struct K2SliceEnt { int idx, pos; } *ent = NULL;
+      int nent = 0, capent = 0, c, i, j;
+      for (c = d->el[sl].first_child; c >= 0; c = d->el[c].next) {
+        int idx, pos = 0, p, pars, have_pos = 0;
+        static const char *pos_names[] = { "pos", "position", "start", "sampleStart" };
+        if (strcmp(kx_ename(d, c), "Slice")) continue;
+        pars = kx_child(d, c, "Parameters");
+        for (p = 0; p < 4 && !have_pos; p++) {
+          const char *v = kx_v(d, c, pos_names[p]);
+          double dv;
+          if (!v && pars >= 0) v = kx_v(d, pars, pos_names[p]);
+          if (!v) v = kx_attr(d, c, pos_names[p]);
+          if (kx_num(v, &dv)) { pos = (int)floor(dv + (dv >= 0 ? 0.5 : -0.5)); have_pos = 1; }
+        }
+        if (!have_pos) continue;
+        idx = kx_ai(d, c, "index", -1000000);
+        if (idx <= -1000000) idx = kx_i(d, c, "index", kx_i(d, pars >= 0 ? pars : c, "index", nent));
+        if (!nki_grow((void **)&ent, &capent, nent + 1, sizeof *ent)) break;
+        ent[nent].idx = idx; ent[nent].pos = pos; nent++;
+      }
+      for (i = 1; i < nent; i++) {
+        struct K2SliceEnt e = ent[i];
+        for (j = i - 1; j >= 0 && ent[j].idx > e.idx; j--) ent[j + 1] = ent[j];
+        ent[j + 1] = e;
+      }
+      if (nent > 0 && nki_grow((void **)&n->slices, &n->capslices, n->nslices + nent, sizeof *n->slices)) {
+        z->slice_off = n->nslices;
+        for (i = 0; i < nent; i++) {
+          int start = ent[i].pos;
+          int end = i + 1 < nent ? ent[i + 1].pos : (frames ? (int)frames : start);
+          if (end < start) end = start;
+          n->slices[n->nslices].start = start;
+          n->slices[n->nslices].end = end;
+          n->nslices++;
+        }
+        z->nslices = nent;
+      }
+      free(ent);
     }
   }
 }
@@ -1638,8 +1710,10 @@ static void k1_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
     if (end > 0) z->end = end - 1;
     else z->end = -1;
   }
-  if (k1_d(d, ze, "fadeLowVelo", 0) > 0 || k1_d(d, ze, "fadeHighVelo", 0) > 0 ||
-      k1_d(d, ze, "fadeLowKey", 0) > 0 || k1_d(d, ze, "fadeHighKey", 0) > 0) n->ig_xfade = 1;
+  z->fade_lov = k1_i(d, ze, "fadeLowVelo", 0); z->fade_hiv = k1_i(d, ze, "fadeHighVelo", 0);
+  z->fade_lok = k1_i(d, ze, "fadeLowKey", 0); z->fade_hik = k1_i(d, ze, "fadeHighKey", 0);
+  z->mod_range = k1_i(d, ze, "sampleModRange", 0);
+  if (z->fade_lov > 0 || z->fade_hiv > 0 || z->fade_lok > 0 || z->fade_hik > 0) n->ig_xfade = 1;
   {
     int loops = kx_child(d, ze, "Loops");
     if (loops >= 0) {
@@ -2411,10 +2485,12 @@ static int k4_parse_zone(K4Ctx *x, const K4Struct *s, int groupref) {
   if (!z) return 0;
   z->group = groupref;
   z->start = ss > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)ss;
+  z->mod_range = modr > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)modr;
   z->frames = frames;
   if (se == 0 || frames <= se) z->end = -1;
   else { long e = (long)frames - (long)se - 1; z->end = e > z->start ? (int)e : -1; }
   z->lovel = (int)lows[0]; z->hivel = (int)lows[1]; z->lokey = (int)lows[2]; z->hikey = (int)lows[3];
+  z->fade_lov = (int)lows[4]; z->fade_hiv = (int)lows[5]; z->fade_lok = (int)lows[6]; z->fade_hik = (int)lows[7];
   if (lows[4] || lows[5] || lows[6] || lows[7]) x->n->ig_xfade = 1;
   z->root = (int)lows[8];
   z->volume = isfinite(vol) ? vol : 1; z->pan = isfinite(pan) ? pan : 0;
@@ -2427,14 +2503,21 @@ static int k4_parse_zone(K4Ctx *x, const K4Struct *s, int groupref) {
     if (clen > s->childlen - p - 6) return 0;
     if (cid == 0x39 && clen >= 2) {
       uint32_t en = le16p(body); size_t q = 2; int li, got = 0;
+      NkiLoop tmp[8]; int any = 0;
+      memset(tmp, 0, sizeof tmp);
       for (li = 0; li < 8; li++) {
-        uint32_t mode, lstart, llen, lxf; int alt;
+        uint32_t mode, lstart, llen, lcount, lxf; int alt; float lt;
         if (!(en & (1u << li))) continue;
         if (q + 2 > clen || le16p(body + q) != 0x60) break;
         q += 2;
         if (clen - q < 25) break;
         mode = le32p(body + q); lstart = le32p(body + q + 4); llen = le32p(body + q + 8);
-        alt = body[q + 16] != 0; lxf = le32p(body + q + 21);
+        lcount = le32p(body + q + 12); alt = body[q + 16] != 0; lt = lef32p(body + q + 17);
+        lxf = le32p(body + q + 21);
+        tmp[li].present = 1; tmp[li].mode = (int)mode; tmp[li].start = (int)lstart;
+        tmp[li].length = (int)llen; tmp[li].count = (int)lcount; tmp[li].alt = alt;
+        tmp[li].tuning = lt; tmp[li].xfade = (int)lxf;
+        any = 1;
         q += 25;
         if (!got && mode >= 1 && mode <= 3) {
           got = 1; z->loop_mode = (int)mode; z->loop_start = (int)lstart;
@@ -2443,6 +2526,12 @@ static int k4_parse_zone(K4Ctx *x, const K4Struct *s, int groupref) {
         if (alt) x->n->ig_altloop = 1;
         if (lxf > 0) x->n->ig_xfade = 1;
         if (q < clen) q++;                              /* padding between loops */
+      }
+      if (any && nki_grow((void **)&x->n->loops, &x->n->caploops, x->n->nloops + 8, sizeof *x->n->loops)) {
+        z->loop_off = x->n->nloops;
+        memset(&x->n->loops[x->n->nloops], 0, 8 * sizeof *x->n->loops);
+        memcpy(&x->n->loops[x->n->nloops], tmp, sizeof tmp);
+        x->n->nloops += 8;
       }
     }
     p += 6 + clen;
@@ -3821,8 +3910,43 @@ static void k5_group(Nki *n, const KPChunk *c, const NkiGroup *inherit) {
   }
 }
 
+/* A modern zone's 0x35 sample chunk holds a serializable sample record followed by its slice table:
+   count (includes the end boundary), header value, then count entries of i32 position + f32 position
+   (zones newer than 0x93) + u32 value.  Slices are the count-1 intervals between positions. */
+static void k5_parse_zone_slices(Nki *n, NkiZone *z, const uint8_t *b, size_t len, int zone_ver) {
+  Rd r; uint32_t u, count, i; int32_t orig, prev = 0; int have = 0; size_t eb;
+  r.p = b; r.n = len; r.at = 0;
+  if (!rd_u8(&r, &u) || u != 0) return;
+  if (!rd_u16(&r, &u) || u != 0x10) return;
+  if (!rd_u8(&r, &u)) return;                       /* sample flag */
+  if (!rd_i32(&r, &orig)) return;                   /* original file table index */
+  if (!rd_u32(&r, &count) || count < 2 || count > 100000) return;
+  if (!rd_u32(&r, &u)) return;                      /* header value (usually the end position) */
+  eb = zone_ver > 0x93 ? 12 : 8;
+  if (count > (r.n - r.at) / eb) return;
+  if (!nki_grow((void **)&n->slices, &n->capslices, n->nslices + (int)count - 1, sizeof *n->slices)) return;
+  z->slice_off = n->nslices;
+  for (i = 0; i < count; i++) {
+    int32_t pos; float pf; uint32_t val;
+    if (!rd_i32(&r, &pos)) goto fail;
+    if (zone_ver > 0x93) { if (!rd_f32(&r, &pf) || !rd_u32(&r, &val)) goto fail; }
+    else { if (!rd_u32(&r, &val)) goto fail; }
+    if (have) {
+      n->slices[n->nslices].start = prev;
+      n->slices[n->nslices].end = pos;
+      n->nslices++;
+    }
+    prev = pos; have = 1;
+  }
+  z->nslices = (int)count - 1;
+  return;
+fail:
+  n->nslices = z->slice_off;
+  z->slice_off = -1; z->nslices = 0;
+}
+
 static void k5_zone(Nki *n, const KPChunk *c) {
-  Rd r; uint32_t ux; uint32_t sampleStart, sampleEnd, x, lowVel, highVel, lowKey, highKey, flv, fhv, flk, fhk, rootKey, numFrames = 0, filenm = 0xFFFFFFFFu, sampleRate = 0, sampleRes = 0, numChannels = 0, rootNote = 0;
+  Rd r; uint32_t ux; uint32_t sampleStart, sampleEnd, modRange, x, lowVel, highVel, lowKey, highKey, flv, fhv, flk, fhk, rootKey, numFrames = 0, filenm = 0xFFFFFFFFu, sampleRate = 0, sampleRes = 0, numChannels = 0, rootNote = 0;
   float zoneVol = 1, zonePan = 0, zoneTune = 1, tuning = 1;
   NkiZone *z; int group_idx = c->id, ver = c->version, zone_id = -1;
   if (c->priv.n >= 4) {
@@ -3832,7 +3956,7 @@ static void k5_zone(Nki *n, const KPChunk *c) {
   if (group_idx < 0 || group_idx >= (int)n->ng) return;
   if (c->has_version && ver > 0x9C) { n->ig_other_zone = 1; return; }
   r.p = c->pub.p; r.n = c->pub.n; r.at = 0;
-  if (!rd_u32(&r, &sampleStart) || !rd_u32(&r, &sampleEnd) || !rd_u32(&r, &x) || !rd_u16(&r, &lowVel) || !rd_u16(&r, &highVel) ||
+  if (!rd_u32(&r, &sampleStart) || !rd_u32(&r, &sampleEnd) || !rd_u32(&r, &modRange) || !rd_u16(&r, &lowVel) || !rd_u16(&r, &highVel) ||
       !rd_u16(&r, &lowKey) || !rd_u16(&r, &highKey) || !rd_u16(&r, &flv) || !rd_u16(&r, &fhv) || !rd_u16(&r, &flk) || !rd_u16(&r, &fhk) ||
       !rd_u16(&r, &rootKey) || !rd_f32(&r, &zoneVol) || !rd_f32(&r, &zonePan) || !rd_f32(&r, &zoneTune)) return;
   if (ver >= 0x9A) { if (!rd_skip(&r, 6)) { n->ig_other_zone = 1; return; } }
@@ -3850,20 +3974,27 @@ static void k5_zone(Nki *n, const KPChunk *c) {
   z->volume = isfinite(zoneVol) ? zoneVol : 1; z->pan = isfinite(zonePan) ? zonePan : 0;
   z->tune = isfinite(zoneTune) && zoneTune > 0 ? zoneTune : 1;
   z->start = sampleStart <= 0x7FFFFFFF ? (int)sampleStart : 0;
+  z->mod_range = modRange <= 0x7FFFFFFF ? (int)modRange : 0x7FFFFFFF;
   z->frames = numFrames;
   if (sampleEnd > 0 && sampleEnd < numFrames && numFrames <= 0x7FFFFFFF) z->end = (int)numFrames - (int)sampleEnd - 1;
   else z->end = -1;
+  z->fade_lok = (int)flk; z->fade_hik = (int)fhk; z->fade_lov = (int)flv; z->fade_hiv = (int)fhv;
   if (flv || fhv || flk || fhk) n->ig_xfade = 1;
   { int ck; for (ck = 0; ck < c->nch; ck++) {
       const KPChunk *ch = &c->ch[ck];
       if (ch->id == 0x39 && ch->pub.n >= 2) {
         const uint8_t *b = ch->pub.p; size_t bn = ch->pub.n; uint16_t en = le16p(b); size_t p = 2;
+        NkiLoop tmp[8]; int any = 0;
+        memset(tmp, 0, sizeof tmp);
         int q;
         for (q = 0; q < 8; q++) if (en & (1u << q)) {
           int mode, more = 0, q2; uint32_t ls, ll, lc, xf; uint8_t alt; float lt;
           if (p + 2 + 25 > bn || le16p(b + p) != 0x60) break;
           mode = lei32p(b + p + 2); ls = le32p(b + p + 6); ll = le32p(b + p + 10); lc = le32p(b + p + 14);
-          alt = b[p + 18]; lt = lef32p(b + p + 19); xf = le32p(b + p + 23); (void)lc; (void)lt;
+          alt = b[p + 18]; lt = lef32p(b + p + 19); xf = le32p(b + p + 23);
+          tmp[q].present = 1; tmp[q].mode = mode; tmp[q].start = (int)ls; tmp[q].length = (int)ll;
+          tmp[q].count = (int)lc; tmp[q].alt = alt; tmp[q].tuning = lt; tmp[q].xfade = (int)xf;
+          any = 1;
           if (alt) n->ig_altloop = 1; if (xf) n->ig_xfade = 1;
           if (mode == 3) z->loop_mode = 3;
           else if ((mode == 1 || mode == 2) && z->loop_mode == 0) {
@@ -3875,6 +4006,14 @@ static void k5_zone(Nki *n, const KPChunk *c) {
           for (q2 = q + 1; q2 < 8; q2++) if (en & (1u << q2)) { more = 1; break; }
           if (more) p += 1;
         }
+        if (any && nki_grow((void **)&n->loops, &n->caploops, n->nloops + 8, sizeof *n->loops)) {
+          z->loop_off = n->nloops;
+          memset(&n->loops[n->nloops], 0, 8 * sizeof *n->loops);
+          memcpy(&n->loops[n->nloops], tmp, sizeof tmp);
+          n->nloops += 8;
+        }
+      } else if (ch->id == 0x35) {
+        k5_parse_zone_slices(n, z, ch->pub.p, ch->pub.n, ver);
       }
     }
   }
@@ -5109,6 +5248,8 @@ static void nki_free(Nki *x) {
   free(x->curves);
   free(x->emap);
   free(x->init_eps);
+  free(x->slices);
+  free(x->loops);
   if (x->progs) {
     for (i = 0; i < x->nprogs; i++) ksp_prog_free(x->progs[i]);
     free(x->progs);
@@ -5289,6 +5430,47 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
             if (zi >= 0 && zi < p->nzones && !p->zone_rate[zi] && si >= 0 && si < f->nshdr)
               p->zone_rate[zi] = (int)f->shdr[si].rate;
           }
+        }
+        p->zone_meta = calloc((size_t)p->nzones, sizeof *p->zone_meta);
+        if (!p->zone_meta) { ksp_font_free(kf); return 0; }
+        for (i = 0; i < p->nzones; i++) {
+          KspZoneMeta *m = &p->zone_meta[i];
+          const NkiZone *z = &n->z[i];
+          int q;
+          m->group = z->group; m->low_key = z->lokey; m->high_key = z->hikey;
+          m->low_velo = z->lovel; m->high_velo = z->hivel; m->root_key = z->root;
+          m->fade_low_key = z->fade_lok; m->fade_high_key = z->fade_hik;
+          m->fade_low_velo = z->fade_lov; m->fade_high_velo = z->fade_hiv;
+          m->volume = z->volume > 0 ? (int)floor(2000.0 * log10((double)z->volume) + (z->volume >= 1 ? 0.5 : -0.5)) : -3600;
+          if (m->volume < -3600) m->volume = -3600; else if (m->volume > 3600) m->volume = 3600;
+          m->pan = z->pan >= 0 ? (int)floor((double)z->pan * 1000.0 + 0.5)
+                               : (int)ceil((double)z->pan * 1000.0 - 0.5);
+          if (m->pan < -1000) m->pan = -1000; else if (m->pan > 1000) m->pan = 1000;
+          m->tune = z->tune > 0 ? (int)floor(1200.0 * log((double)z->tune) / log(2.0) + (z->tune >= 1 ? 0.5 : -0.5)) : 0;
+          if (m->tune < -3600) m->tune = -3600; else if (m->tune > 3600) m->tune = 3600;
+          m->bpm = 120000;
+          m->sample_start = z->start;
+          m->sample_end = z->end >= 0 ? z->end + 1 : (int)z->frames;
+          m->sample_mod_range = z->mod_range;
+          m->slice_off = z->slice_off; m->nslices = z->nslices;
+          if (z->loop_off >= 0 && z->loop_off + 8 <= n->nloops) {
+            for (q = 0; q < 8; q++) {
+              const NkiLoop *l = &n->loops[z->loop_off + q];
+              m->loops[q].present = l->present; m->loops[q].mode = l->mode;
+              m->loops[q].start = l->start; m->loops[q].length = l->length;
+              m->loops[q].count = l->count; m->loops[q].xfade = l->xfade;
+              m->loops[q].alt = l->alt; m->loops[q].tuning = l->tuning;
+            }
+          } else if (z->loop_mode > 0) {
+            m->loops[0].present = 1; m->loops[0].mode = z->loop_mode;
+            m->loops[0].start = z->loop_start;
+            m->loops[0].length = z->loop_end >= z->loop_start ? z->loop_end - z->loop_start + 1 : 0;
+            m->loops[0].tuning = 1.0f;
+          }
+        }
+        if (n->slices) {
+          p->slices = n->slices; p->nslices = n->nslices;
+          n->slices = NULL; n->nslices = n->capslices = 0;
         }
       }
       p->cc_curves = n->curves; p->ncc_curves = n->ncurves;
