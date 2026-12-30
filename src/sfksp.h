@@ -111,7 +111,8 @@ enum {
 };
 enum {
   KSP_CP_VALUE = 3000, KSP_CP_LABEL, KSP_CP_TEXT, KSP_CP_PICTURE, KSP_CP_HIDE, KSP_CP_MIN, KSP_CP_MAX,
-  KSP_CP_DEFAULT_VALUE, KSP_CP_POS_X, KSP_CP_POS_Y, KSP_CP_WIDTH, KSP_CP_HEIGHT, KSP_CP_OTHER = 6000
+  KSP_CP_DEFAULT_VALUE, KSP_CP_POS_X, KSP_CP_POS_Y, KSP_CP_WIDTH, KSP_CP_HEIGHT,
+  KSP_CP_CUSTOM_ID, KSP_CP_TYPE, KSP_CP_NUM_ITEMS, KSP_CP_SELECTED_ITEM_IDX, KSP_CP_OTHER = 6000
 };
 /* get_sample_length and zone_slice_start ... */
 enum { KSP_ZONE_SLICE_START = 0, KSP_ZONE_SLICE_LENGTH = 1 };
@@ -209,6 +210,15 @@ typedef struct KspHost {
   int (*num_slices)(void *ctx, int zone);
   int (*zone_slice_length)(void *ctx, int zone, int slice);
   int (*zone_slice_loop)(void *ctx, int zone, int loop, int which);
+  /* host tempo and transport state for timing variables, wait_ticks and tempo-synced effects */
+  double (*tempo)(void *ctx);
+  int (*signature_num)(void *ctx);
+  int (*signature_den)(void *ctx);
+  long (*bar_start_position)(void *ctx);
+  /* script-generated MIDI events that reach the engine and the other script slots */
+  void (*set_poly_at)(void *ctx, int note, int value);
+  void (*send_rpn)(void *ctx, int is_nrpn, int address, int value);
+  int (*current_slot)(void *ctx);   /* zero-based script slot of the running callback */
 } KspHost;
 
 /* compiler ---------------------------------------------------------------- */
@@ -241,6 +251,8 @@ void ksp_state_key_down(KspState *st, int key, int down);
 void ksp_state_set_cc(KspState *st, int cc, int value);
 void ksp_state_push_event(KspState *st, int note, int vel);
 void ksp_state_pop_event(KspState *st);
+void ksp_state_set_slot(KspState *st, int slot);        /* zero-based script slot for $CURRENT_SCRIPT_SLOT */
+int ksp_state_controller_ignored(const KspState *st);    /* the last on controller callback called ignore_controller */
 /* inspect variables (tests and host integration) */
 int ksp_state_get_int(const KspState *st, const char *name, int index, int *out);
 int ksp_state_get_real(const KspState *st, const char *name, int index, double *out);

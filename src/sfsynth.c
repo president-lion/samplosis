@@ -428,6 +428,10 @@ struct SmpSynth {
   Chains **chret; int nchret, cchret;
   float *bus[KSLOTS][2];
   volatile LONG64 bpm;
+  volatile LONG transport_running;
+  volatile LONG64 song_pos_ticks, song_pos_frame, bar_start_ticks;
+  volatile LONG sig_num, sig_den;
+  volatile LONG transport_edge;   /* 1 start, 2 stop; delivered as on listener at the next block */
   /* KSP UI controls: main-thread overrides (saved in the project), published immutable copies retired after the
      audio thread has moved on, the queue of live changes to apply, and the latest snapshot the audio thread published */
   KspUiOverList kuiover;
@@ -446,6 +450,8 @@ static void script_block_tick(SmpSynth *s);
 static void script_channel_flush(SmpSynth *s, int c);
 static void script_note(SmpSynth *s, int c, int on, int key, int vel);
 static void script_control(SmpSynth *s, int c, int cc, int val);
+static int script_controller_ignored(ScriptCtx *sc);
+static void update_chan(SmpSynth *s, int c);
 static void script_poly_at(SmpSynth *s, int c, int note, int val);
 static void script_rpn(SmpSynth *s, int c, int is_nrpn, int addr, int val);
 static void script_update_slot_gain(ScriptCtx *sc, int at);
@@ -497,6 +503,24 @@ SMP_API void smp_synth_set_param(SmpSynth *s, int id, double v) {
 SMP_API void smp_synth_set_tempo(SmpSynth *s, double bpm) {
   if (!s || bpm != bpm) return;
   InterlockedExchange64(&s->bpm, bits_of(clampd(bpm, 20, 999)));
+}
+SMP_API void smp_synth_set_transport(SmpSynth *s, int running, double song_pos_ticks, int sig_num,
+                                     int sig_den, double bar_start_ticks) {
+  int was;
+  if (!s) return;
+  was = s->transport_running ? 1 : 0;
+  running = running ? 1 : 0;
+  if (sig_num < 1 || sig_num > 64) sig_num = 4;
+  if (!(sig_den == 1 || sig_den == 2 || sig_den == 4 || sig_den == 8 || sig_den == 16 || sig_den == 32))
+    sig_den = 4;
+  if (song_pos_ticks != song_pos_ticks) song_pos_ticks = 0;
+  if (bar_start_ticks != bar_start_ticks) bar_start_ticks = 0;
+  s->song_pos_ticks = (LONG64)llround(song_pos_ticks);
+  s->song_pos_frame = (LONG64)s->clock;
+  s->bar_start_ticks = (LONG64)llround(bar_start_ticks);
+  s->sig_num = sig_num; s->sig_den = sig_den;
+  s->transport_running = running;
+  if (running != was) s->transport_edge = running ? 1 : 2;
 }
 
 SMP_API double smp_synth_get_param(const SmpSynth *s, int id) {
@@ -2730,12 +2754,50 @@ static int host_find_mod(void *ctx, int zone, const char *name) {
   return -1;
 }
 static void host_set_controller(void *ctx, int dest, int value) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; int i;
-  if (dest >= 0 && dest < 128) {
-    sc->s->ch[sc->chan].c.cc[dest] = (uint8_t)value;
-    sc->s->ch[sc->chan].cc_set[dest] = 1;
-    for (i = 0; i < sc->nst; i++) ksp_state_set_cc(sc->sts[i], dest, value);
+  ScriptCtx *sc = (ScriptCtx *)ctx; Chan *h = &sc->s->ch[sc->chan]; int i, cur = sc->cur_slot;
+  if (dest == 128) {
+    if (value < -8192) value = -8192; if (value > 8191) value = 8191;
+    h->c.bend = value + 8192;
+    update_chan(sc->s, sc->chan);
+  } else if (dest == 129) {
+    if (value < 0) value = 0; if (value > 127) value = 127;
+    h->c.pressure = value;
+    update_chan(sc->s, sc->chan);
+  } else if (dest >= 0 && dest < 128) {
+    if (value < 0) value = 0; if (value > 127) value = 127;
+    h->c.cc[dest] = (uint8_t)value;
+    h->cc_set[dest] = 1;
+    update_chan(sc->s, sc->chan);
+  } else return;
+  for (i = 0; i < sc->nst; i++) {
+    sc->cur_slot = i;
+    if (i == cur) ksp_state_set_cc(sc->sts[i], dest, value);
+    else ksp_state_controller(sc->sts[i], dest, value);
   }
+  sc->cur_slot = cur;
+  script_finalize_events(sc->s, sc->chan);
+}
+static void host_set_poly_at(void *ctx, int note, int value) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; Chan *h = &sc->s->ch[sc->chan]; int i, cur = sc->cur_slot;
+  if (note < 0) note = 0; if (note > 127) note = 127;
+  if (value < 0) value = 0; if (value > 127) value = 127;
+  h->c.poly[note] = (uint8_t)value;
+  update_chan(sc->s, sc->chan);
+  for (i = 0; i < sc->nst; i++) if (i != cur) {
+    sc->cur_slot = i;
+    ksp_state_poly_at(sc->sts[i], note, value);
+  }
+  sc->cur_slot = cur;
+  script_finalize_events(sc->s, sc->chan);
+}
+static void host_send_rpn(void *ctx, int is_nrpn, int address, int value) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; int i, cur = sc->cur_slot;
+  for (i = 0; i < sc->nst; i++) if (i != cur) {
+    sc->cur_slot = i;
+    ksp_state_rpn(sc->sts[i], is_nrpn, address, value);
+  }
+  sc->cur_slot = cur;
+  script_finalize_events(sc->s, sc->chan);
 }
 static void host_purge_group(void *ctx, int group, int mode) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i;
@@ -2827,6 +2889,8 @@ static void host_set_key_pressed(void *ctx, int key, int down) {
 }
 static int host_get_cc(void *ctx, int cc) {
   ScriptCtx *sc = (ScriptCtx *)ctx;
+  if (cc == 128) return sc->s->ch[sc->chan].c.bend - 8192;
+  if (cc == 129) return sc->s->ch[sc->chan].c.pressure;
   return cc >= 0 && cc < 128 ? sc->s->ch[sc->chan].c.cc[cc] : 0;
 }
 static double host_now_us(void *ctx) { return script_now_us((ScriptCtx *)ctx); }
@@ -2836,8 +2900,28 @@ static int host_played_voices(void *ctx) {
   for (i = 0; i < MAXV; i++) if (s->sl[i].st == V_LIVE && !s->v[i].killing) n++;
   return n;
 }
-static int host_transport_running(void *ctx) { (void)ctx; return 0; }
-static long host_song_position(void *ctx) { (void)ctx; return 0; }
+static int host_transport_running(void *ctx) { ScriptCtx *sc = (ScriptCtx *)ctx; return sc->s->transport_running ? 1 : 0; }
+static long host_song_position(void *ctx) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; SmpSynth *s = sc->s; LONG64 pos = s->song_pos_ticks;
+  if (s->transport_running && s->rate > 0) {
+    LONG64 df = (LONG64)s->now - s->song_pos_frame;
+    if (df > 0) {
+      LONG64 bb = s->bpm; double bpm;
+      memcpy(&bpm, &bb, 8);
+      pos += (LONG64)llround((double)df / s->rate * bpm / 60.0 * 960.0);
+    }
+  }
+  return (long)pos;
+}
+static double host_tempo(void *ctx) {
+  ScriptCtx *sc = (ScriptCtx *)ctx; LONG64 bb = sc->s->bpm; double bpm;
+  memcpy(&bpm, &bb, 8);
+  return bpm;
+}
+static int host_signature_num(void *ctx) { return (int)((ScriptCtx *)ctx)->s->sig_num; }
+static int host_signature_den(void *ctx) { return (int)((ScriptCtx *)ctx)->s->sig_den; }
+static long host_bar_start_position(void *ctx) { return (long)((ScriptCtx *)ctx)->s->bar_start_ticks; }
+static int host_current_slot(void *ctx) { return ((ScriptCtx *)ctx)->cur_slot; }
 static int host_load_array(void *ctx, const char *path, int is_str, void *var, int sz) {
   (void)ctx; (void)path; (void)is_str; (void)var; (void)sz; return 1;
 }
@@ -3142,6 +3226,10 @@ static void script_host_init(ScriptCtx *sc) {
   h->zone_get_loop = host_zone_get_loop; h->zone_set_loop = host_zone_set_loop;
   h->num_slices = host_num_slices; h->zone_slice_length = host_zone_slice_length;
   h->zone_slice_loop = host_zone_slice_loop;
+  h->tempo = host_tempo; h->signature_num = host_signature_num;
+  h->signature_den = host_signature_den; h->bar_start_position = host_bar_start_position;
+  h->set_poly_at = host_set_poly_at; h->send_rpn = host_send_rpn;
+  h->current_slot = host_current_slot;
 }
 static void script_ctx_dispose(ScriptCtx *sc) {
   int i;
@@ -3340,6 +3428,8 @@ static void script_channel_configure(SmpSynth *s, int c) {
     if (!st) { h->scr = NULL; script_ctx_dispose(sc); return; }
     sc->sts[sc->nst++] = st;
     for (j = 0; j < 128; j++) ksp_state_set_cc(st, j, h->c.cc[j]);
+    ksp_state_set_cc(st, 128, h->c.bend - 8192);
+    ksp_state_set_cc(st, 129, h->c.pressure);
     ksp_font_apply_preset(kf, h->preset, i, st);
     ksp_state_tick(st, script_now_us(sc));
     ksp_state_run_persist(st);
@@ -3447,6 +3537,12 @@ static void script_control(SmpSynth *s, int c, int cc, int val) {
     ksp_state_controller(sc->sts[i], cc, val);
   }
   script_finalize_events(s, c);
+}
+static int script_controller_ignored(ScriptCtx *sc) {
+  int i;
+  if (!sc) return 0;
+  for (i = 0; i < sc->nst; i++) if (ksp_state_controller_ignored(sc->sts[i])) return 1;
+  return 0;
 }
 static void script_poly_at(SmpSynth *s, int c, int note, int val) {
   ScriptCtx *sc = s->ch[c].scr; int i;
@@ -3842,6 +3938,7 @@ static void data_entry(Chan *h, int msb, int v) {
 static void control(SmpSynth *s, int c, int n, int v) {
   Chan *h = &s->ch[c];
   int was_sus = sustained(h), was_sost = sostenuto(h);
+  uint8_t oldcc = (uint8_t)h->c.cc[n], oldset = h->cc_set[n];
   if (n >= 120) {
     if (n == 120) sound_off(s, c);
     else if (n == 121) { chan_controllers(h); font_ccs(s, h); tuning(h); let_go(s, c); update_chan(s, c); }
@@ -3879,6 +3976,7 @@ static void control(SmpSynth *s, int c, int n, int v) {
   }
   if (h->scr && !h->scr->fx_only) {
     script_control(s, c, n, v);
+    if (script_controller_ignored(h->scr)) { h->c.cc[n] = oldcc; h->cc_set[n] = oldset; }
     if (n == 6 || n == 38) {
       if (h->nrpn) script_rpn(s, c, 1, (h->nrpn_msb << 7) | h->nrpn_lsb, h->nrpn_val);
       else script_rpn(s, c, 0, (h->rpn_msb << 7) | h->rpn_lsb, h->rpn_val);
@@ -3961,6 +4059,8 @@ SMP_API SmpSynth *smp_synth_new(double rate, int max_block) {
     }
   }
   s->bpm = bits_of(120.0);
+  s->transport_running = 0; s->song_pos_ticks = 0; s->song_pos_frame = 0; s->bar_start_ticks = 0;
+  s->sig_num = 4; s->sig_den = 4; s->transport_edge = 0;
   for (i = SMP_NPARAMS; i < SMP_NALLPARAMS; i++) s->p[i - SMP_NPARAMS] = bits_of(smp_param_info(i)->def);
   s->rng = 0x9E3779B9u;                        /* the same draws in every new synth */
   for (i = 0; i < NCH; i++) { s->ch[i].preset = -1; chan_defaults(&s->ch[i]); s->chan_preset[i] = -1; }
@@ -4929,8 +5029,24 @@ static void handle(SmpSynth *s, const Ev *e) {
     case 0xA0: h->c.poly[d1] = d2; if (h->scr && !h->scr->fx_only) script_poly_at(s, c, d1, d2); update_chan(s, c); break;
     case 0xB0: control(s, c, d1, d2); break;
     case 0xC0: program(s, c, d1); break;
-    case 0xD0: h->c.pressure = d1; update_chan(s, c); break;
-    case 0xE0: h->c.bend = d1 | d2 << 7; update_chan(s, c); break;
+    case 0xD0: {
+      int old = h->c.pressure;
+      h->c.pressure = d1; update_chan(s, c);
+      if (h->scr && !h->scr->fx_only) {
+        script_control(s, c, 129, d1);
+        if (script_controller_ignored(h->scr)) { h->c.pressure = old; update_chan(s, c); }
+      }
+      break;
+    }
+    case 0xE0: {
+      int old = h->c.bend, bend = d1 | d2 << 7;
+      h->c.bend = bend; update_chan(s, c);
+      if (h->scr && !h->scr->fx_only) {
+        script_control(s, c, 128, bend - 8192);
+        if (script_controller_ignored(h->scr)) { h->c.bend = old; update_chan(s, c); }
+      }
+      break;
+    }
   }
 }
 
@@ -5254,6 +5370,18 @@ static void block_start(SmpSynth *s, int n) {
     reconcile_ambient(s);
     ksp_ui_apply_requests(s);
     script_block_tick(s);
+    if (s->transport_edge) {
+      int edge = (int)s->transport_edge, cc, jj;
+      s->transport_edge = 0;
+      for (cc = 0; cc < NCH; cc++) {
+        ScriptCtx *sc = s->ch[cc].scr;
+        if (!sc || !sc->nst) continue;
+        for (jj = 0; jj < sc->nst; jj++) {
+          sc->cur_slot = jj;
+          ksp_state_listener(sc->sts[jj], edge == 1 ? 3 : 4, 0);
+        }
+      }
+    }
   }
   if (s->used_state == U_HELD && s->used_armed && InterlockedExchangeAdd(&s->used_left, -n) - n <= 0)
     used_release(s, U_AUDIO);

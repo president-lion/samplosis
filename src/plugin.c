@@ -591,8 +591,20 @@ static void process_synth(Plug *P, const clap_process_t *pr) {
     outs[0] = P->scratch + P->maxf; outs[1] = P->scratch;
     if (b && b->data32 && b->channel_count == 1) mono = b->data32[0];
   }
-  if (pr->transport && (pr->transport->flags & CLAP_TRANSPORT_HAS_TEMPO))
-    smp_synth_set_tempo(P->s, pr->transport->tempo);   /* Decent Sampler's tempo-synced delays */
+  if (pr->transport) {
+    const clap_event_transport_t *tr = pr->transport;
+    int sig_num = (tr->flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) ? (int)tr->tsig_num : 4;
+    int sig_den = (tr->flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) ? (int)tr->tsig_denom : 4;
+    double song = 0.0, bar = 0.0;
+    if (tr->flags & CLAP_TRANSPORT_HAS_TEMPO) smp_synth_set_tempo(P->s, tr->tempo);
+    if (tr->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) {
+      song = (double)tr->song_pos_beats * 960.0 / 2147483648.0;
+      bar = (double)tr->bar_start * 960.0 / 2147483648.0;
+    }
+    smp_synth_set_transport(P->s, (tr->flags & CLAP_TRANSPORT_IS_PLAYING) != 0, song, sig_num, sig_den, bar);
+  } else {
+    smp_synth_set_transport(P->s, 0, 0.0, 4, 4, 0.0);
+  }
   for (i = 0; i < ne; i++) {
     const clap_event_header_t *h = pr->in_events->get(pr->in_events, i);
     uint32_t t = h->time >= n ? (n ? n - 1 : 0) : h->time;   /* a time past the block: its last frame */

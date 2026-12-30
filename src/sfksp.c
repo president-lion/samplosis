@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <windows.h>
 #include "decode.h"
 #include "sfksp.h"
@@ -121,7 +122,20 @@ enum {
   BI_ZONE_SLICE_IDX_LOOP_END, BI_ZONE_SLICE_LOOP_COUNT, BI_GET_SEL_ZONES_IDX,
   BI_DONT_USE_MACHINE_MODE,
   BI_SET_KEY_NAME, BI_GET_KEY_NAME, BI_GET_KEY_TRIGGERSTATE, BI_SET_KEYRANGE,
-  BI_REMOVE_KEYRANGE, BI_GET_KEYRANGE_MIN_NOTE, BI_GET_KEYRANGE_MAX_NOTE, BI_GET_KEYRANGE_NAME
+  BI_REMOVE_KEYRANGE, BI_GET_KEYRANGE_MIN_NOTE, BI_GET_KEYRANGE_MAX_NOTE, BI_GET_KEYRANGE_NAME,
+  BI_BY_TRACK, BI_GET_MENU_ITEM_VALUE, BI_GET_MENU_ITEM_VISIBILITY,
+  BI_GET_VOICE_LIMIT, BI_SET_VOICE_LIMIT, BI_SET_POLY_AT, BI_SET_RPN, BI_SET_NRPN,
+  BI_MAKE_INSTR_PERSISTENT, BI_DISABLE_LOGGING, BI_WATCH_VAR, BI_WATCH_ARRAY_IDX,
+  BI_EXPOSE_CONTROLS, BI_RESET_KSP_TIMER, BI_IGNORE_CONTROLLER, BI_SET_UI_COLOR,
+  BI_SET_MAP_EDITOR_EVENT_COLOR, BI_FS_GET_FILENAME, BI_FS_NAVIGATE
+};
+
+/* callback kinds: $NI_CALLBACK_TYPE and $NI_CB_TYPE_* */
+enum {
+  KSP_CB_NONE = 0, KSP_CB_ASYNC_COMPLETE, KSP_CB_CONTROLLER, KSP_CB_INIT, KSP_CB_LISTENER,
+  KSP_CB_NOTE, KSP_CB_NOTE_CONTROLLER, KSP_CB_NRPN, KSP_CB_PERSISTENCE_CHANGED, KSP_CB_PGS,
+  KSP_CB_POLY_AT, KSP_CB_RELEASE, KSP_CB_RPN, KSP_CB_UI_CONTROL, KSP_CB_UI_CONTROLS,
+  KSP_CB_UI_UPDATE, KSP_CB_MIDI_IN
 };
 
 typedef struct Expr Expr;
@@ -199,6 +213,7 @@ typedef struct Task {
   int poly_note, rpn_kind, rpn_addr, rpn_val;
   int nc_num, nc_note, nc_val;
   int callback_id, control_idx;
+  int cb_type;
 } Task;
 
 typedef struct {
@@ -207,6 +222,7 @@ typedef struct {
   double def; int has_def;
   char **item_label; double *item_value; uint8_t *item_vis;
   int nitems, capitems;
+  int *par_id; double *par_val; int npars, cappars;   /* other set_control_par() values, round-tripped */
 } KspUiCtl;
 
 typedef struct { int sym, prop, idx; double val; } KspWfProp;
@@ -242,13 +258,20 @@ struct KspState {
   char *ui_title;
   int ui_dirty;
   uint8_t keydown[128];
-  uint8_t cc[128];
+  int cc[130];                    /* 0..127 CCs, 128 $VCC_PITCH_BEND (-8192..8191), 129 $VCC_MONO_AT */
   uint8_t poly[128];
   int note_held;
   double now_us;
+  double ksp_timer_base_us;       /* reset_ksp_timer sets this; $KSP_TIMER measures from it */
+  int script_slot;                /* zero-based slot for $CURRENT_SCRIPT_SLOT */
+  int ignore_ctrl;                /* the current on controller callback called ignore_controller */
+  int voice_limit[2];             /* set_voice_limit() Time Machine Pro slots */
+  double note_start_us[128];      /* note-on time for %NOTE_DURATION */
+  double note_duration_us[128];
   Task tasks[KSP_MAX_TASKS];
   double next_ms_timer, next_beat_timer;
   int timer_ms_set, timer_beat_set;
+  int listener_transp_start, listener_transp_stop;
   int note_counter;
   int transport_running;
   long song_pos;
@@ -550,6 +573,34 @@ static const NamedConst g_consts[] = {
   {"$FILTER_TYPE_EQ3BAND", 16},
   {"$FILTER_TYPE_SV_BP1", 17}, {"$FILTER_TYPE_SV_BP2", 18}, {"$FILTER_TYPE_SV_BP4", 19},
   {"$FILTER_TYPE_SV_BR1", 20}, {"$FILTER_TYPE_SV_BR2", 21}, {"$FILTER_TYPE_SV_BR4", 22},
+  {"$VCC_PITCH_BEND", 128}, {"$VCC_MONO_AT", 129},
+  {"$NI_CB_TYPE_ASYNC_COMPLETE", KSP_CB_ASYNC_COMPLETE}, {"$NI_CB_TYPE_CONTROLLER", KSP_CB_CONTROLLER},
+  {"$NI_CB_TYPE_INIT", KSP_CB_INIT}, {"$NI_CB_TYPE_LISTENER", KSP_CB_LISTENER},
+  {"$NI_CB_TYPE_NOTE", KSP_CB_NOTE}, {"$NI_CB_TYPE_NOTE_CONTROLLER", KSP_CB_NOTE_CONTROLLER},
+  {"$NI_CB_TYPE_NRPN", KSP_CB_NRPN}, {"$NI_CB_TYPE_PERSISTENCE_CHANGED", KSP_CB_PERSISTENCE_CHANGED},
+  {"$NI_CB_TYPE_PGS", KSP_CB_PGS}, {"$NI_CB_TYPE_POLY_AT", KSP_CB_POLY_AT},
+  {"$NI_CB_TYPE_RELEASE", KSP_CB_RELEASE}, {"$NI_CB_TYPE_RPN", KSP_CB_RPN},
+  {"$NI_CB_TYPE_UI_CONTROL", KSP_CB_UI_CONTROL}, {"$NI_CB_TYPE_UI_CONTROLS", KSP_CB_UI_CONTROLS},
+  {"$NI_CB_TYPE_UI_UPDATE", KSP_CB_UI_UPDATE}, {"$NI_CB_TYPE_MIDI_IN", KSP_CB_MIDI_IN},
+  {"$NI_FADE_LINEAR", 0}, {"$NI_FADE_EQUAL_POWER", 1}, {"$NI_FADE_S_CURVE", 2},
+  {"$NI_FADE_EXPONENTIAL", 3}, {"$NI_FADE_LOGARITHMIC", 4},
+  {"$NI_VL_TMPRO_STANDARD", 0}, {"$NI_VL_TMRPO_HQ", 1},
+  {"$ENV_TYPE_AHDSR", 0}, {"$ENV_TYPE_DBD", 1}, {"$ENV_TYPE_FLEX", 2},
+  {"$INTMOD_TYPE_NONE", 0}, {"$INTMOD_TYPE_ENVELOPE", 1}, {"$INTMOD_TYPE_LFO", 2},
+  {"$INTMOD_TYPE_STEPMOD", 3}, {"$INTMOD_TYPE_ENV_FOLLOW", 4}, {"$INTMOD_TYPE_GLIDE", 5},
+  {"$LFO_TYPE_SINE", 0}, {"$LFO_TYPE_TRIANGLE", 1}, {"$LFO_TYPE_RECTANGLE", 2},
+  {"$LFO_TYPE_SAWTOOTH", 3}, {"$LFO_TYPE_RANDOM", 4}, {"$LFO_TYPE_MULTI", 5},
+  {"$START_CRITERIA_NONE", 0}, {"$START_CRITERIA_CYCLE_ROUND_ROBIN", 1},
+  {"$START_CRITERIA_CYCLE_RANDOM", 2}, {"$START_CRITERIA_ON_KEY", 3},
+  {"$START_CRITERIA_ON_CONTROLLER", 4}, {"$START_CRITERIA_SLICE_TRIGGER", 5},
+  {"$START_CRITERIA_AND_NEXT", 6}, {"$START_CRITERIA_OR_NEXT", 7},
+  {"$START_CRITERIA_AND_NOT_NEXT", 8},
+  {"$OUTPUT_TYPE_NOT_SPECIFIED", -1},
+  {"$NI_KONTAKT_IS_HEADLESS", 0}, {"$NI_KONTAKT_IS_STANDALONE", 0},
+  {"$NI_LOG_MESSAGE", 1}, {"$NI_LOG_WARNING", 2}, {"$NI_LOG_WATCHING", 3},
+  {"$CONTROL_PAR_CUSTOM_ID", KSP_CP_CUSTOM_ID}, {"$CONTROL_PAR_TYPE", KSP_CP_TYPE},
+  {"$CONTROL_PAR_NUM_ITEMS", KSP_CP_NUM_ITEMS}, {"$CONTROL_PAR_SELECTED_ITEM_IDX", KSP_CP_SELECTED_ITEM_IDX},
+  {"$HIDE_PART_TITLE", 4}, {"$HIDE_PART_CURSOR", 32}, {"$HIDE_PART_MOD_LIGHT", 64},
   {NULL, 0}
 };
 /* Guitar amp, cabinet and transient-shaper parameters: their several models share a compact set of
@@ -649,6 +700,32 @@ static int ext_var_kind(const char *name) {
   if (!_stricmp(name, "$NC_NUM")) return 21;
   if (!_stricmp(name, "$NC_NOTE")) return 22;
   if (!_stricmp(name, "$NC_VALUE")) return 23;
+  if (!_stricmp(name, "$CURRENT_SCRIPT_SLOT")) return 24;
+  if (!_stricmp(name, "$KSP_TIMER")) return 25;
+  if (!_stricmp(name, "$DURATION_BAR")) return 26;
+  if (!_stricmp(name, "$DURATION_QUARTER")) return 27;
+  if (!_stricmp(name, "$DURATION_EIGHTH")) return 28;
+  if (!_stricmp(name, "$DURATION_SIXTEENTH")) return 29;
+  if (!_stricmp(name, "$DURATION_QUARTER_TRIPLET")) return 30;
+  if (!_stricmp(name, "$DURATION_EIGHTH_TRIPLET")) return 31;
+  if (!_stricmp(name, "$DURATION_SIXTEENTH_TRIPLET")) return 32;
+  if (!_stricmp(name, "$DISTANCE_BAR_START")) return 33;
+  if (!_stricmp(name, "$SIGNATURE_NUM")) return 34;
+  if (!_stricmp(name, "$SIGNATURE_DENOM")) return 35;
+  if (!_stricmp(name, "$NI_BAR_START_POSITION")) return 36;
+  if (!_stricmp(name, "$NI_DATE_YEAR")) return 37;
+  if (!_stricmp(name, "$NI_DATE_MONTH")) return 38;
+  if (!_stricmp(name, "$NI_DATE_DAY")) return 39;
+  if (!_stricmp(name, "$NI_TIME_HOUR")) return 40;
+  if (!_stricmp(name, "$NI_TIME_MINUTE")) return 41;
+  if (!_stricmp(name, "$NI_TIME_SECOND")) return 42;
+  if (!_stricmp(name, "$NI_UI_ID")) return 43;
+  if (!_stricmp(name, "$NI_CALLBACK_TYPE")) return 44;
+  if (!_stricmp(name, "$NUM_ZONES")) return 45;
+  if (!_stricmp(name, "$PLAYED_VOICES_TOTAL")) return 46;
+  if (!_stricmp(name, "$REF_GROUP_IDX")) return 47;
+  if (!_stricmp(name, "$NI_KONTAKT_IS_HEADLESS")) return 48;
+  if (!_stricmp(name, "$NI_KONTAKT_IS_STANDALONE")) return 49;
   return 0;
 }
 
@@ -692,6 +769,8 @@ static int builtin_id(const char *name) {
     {"find_mod", BI_FIND_MOD}, {"get_sample_length", BI_GET_SAMPLE_LENGTH},
     {"zone_slice_start", BI_ZONE_SLICE_START}, {"num_slices_zone", BI_NUM_SLICES_ZONE},
     {"get_cc", BI_GET_CC}, {"set_controller", BI_SET_CONTROLLER}, {"set_key_pressed", BI_SET_KEY_PRESSED},
+    {"set_poly_at", BI_SET_POLY_AT}, {"set_rpn", BI_SET_RPN}, {"set_nrpn", BI_SET_NRPN},
+    {"get_voice_limit", BI_GET_VOICE_LIMIT}, {"set_voice_limit", BI_SET_VOICE_LIMIT},
     {"set_key_color", BI_SET_KEY_COLOR}, {"get_key_color", BI_GET_KEY_COLOR},
     {"get_key_type", BI_GET_KEY_TYPE}, {"get_control_par", BI_GET_CONTROL_PAR},
     {"get_control_par_arr", BI_GET_CONTROL_PAR_ARR}, {"set_control_par", BI_SET_CONTROL_PAR},
@@ -732,13 +811,21 @@ static int builtin_id(const char *name) {
     {"sh_left", BI_SH_LEFT}, {"sh_right", BI_SH_RIGHT}, {"array_equal", BI_ARRAY_EQUAL},
     {"change_velo", BI_CHANGE_VELO}, {"event_status", BI_EVENT_STATUS},
     {"get_event_ids", BI_GET_EVENT_IDS}, {"get_event_par_arr", BI_GET_EVENT_PAR_ARR},
-    {"by_marks", BI_BY_MARKS}, {"set_event_mark", BI_SET_EVENT_MARK},
+    {"by_marks", BI_BY_MARKS}, {"by_track", BI_BY_TRACK}, {"set_event_mark", BI_SET_EVENT_MARK},
     {"delete_event_mark", BI_DELETE_EVENT_MARK}, {"get_event_mark", BI_GET_EVENT_MARK},
     {"stop_wait", BI_STOP_WAIT}, {"get_purge_state", BI_GET_PURGE_STATE},
     {"group_name", BI_GROUP_NAME}, {"get_group_idx", BI_GET_GROUP_IDX},
     {"pgs_key_exists", BI_PGS_KEY_EXISTS}, {"get_mod_idx", BI_GET_MOD_IDX},
     {"get_target_idx", BI_GET_TARGET_IDX}, {"set_menu_item_value", BI_SET_MENU_ITEM_VALUE},
+    {"get_menu_item_value", BI_GET_MENU_ITEM_VALUE},
+    {"get_menu_item_visibility", BI_GET_MENU_ITEM_VISIBILITY},
     {"get_menu_item_str", BI_GET_MENU_ITEM_STR}, {"set_ui_height", BI_SET_UI_HEIGHT},
+    {"make_instr_persistent", BI_MAKE_INSTR_PERSISTENT}, {"disable_logging", BI_DISABLE_LOGGING},
+    {"watch_var", BI_WATCH_VAR}, {"watch_array_idx", BI_WATCH_ARRAY_IDX},
+    {"expose_controls", BI_EXPOSE_CONTROLS}, {"reset_ksp_timer", BI_RESET_KSP_TIMER},
+    {"ignore_controller", BI_IGNORE_CONTROLLER}, {"set_ui_color", BI_SET_UI_COLOR},
+    {"set_map_editor_event_color", BI_SET_MAP_EDITOR_EVENT_COLOR},
+    {"fs_get_filename", BI_FS_GET_FILENAME}, {"fs_navigate", BI_FS_NAVIGATE},
     {"set_condition", BI_SET_CONDITION}, {"add_text_line", BI_ADD_TEXT_LINE},
     {"set_key_type", BI_SET_KEY_TYPE}, {"attach_level_meter", BI_ATTACH_LEVEL_METER},
     {"load_performance_view", BI_LOAD_PERFORMANCE_VIEW}, {"set_snapshot_type", BI_SET_SNAPSHOT_TYPE},
@@ -1056,6 +1143,17 @@ static Stmt *parse_if_chain(KspProg *p, int *ip, int end, Expr *cond) {
   return s;
 }
 
+static Expr *new_call0(KspProg *p, int bi) {
+  Expr *e = new_expr(p, EX_CALL);
+  if (e) e->u.call.bi = bi;
+  return e;
+}
+static Expr *new_call1(KspProg *p, int bi, Expr *arg) {
+  Expr *e = new_call0(p, bi);
+  if (e && arg) { e->u.call.args[0] = arg; e->u.call.nargs = 1; }
+  return e;
+}
+
 static Stmt *parse_one(KspProg *p, int *ip, int end) {
   if (*ip >= end) return NULL;
   char *line = p->lines[(*ip)++];
@@ -1159,6 +1257,21 @@ static Stmt *parse_one(KspProg *p, int *ip, int end) {
     } else s->e = parse_whole_expr(p, rest);
     return s;
   }
+  if (!strcmp(w, "wait_ticks")) {
+    Stmt *s = new_stmt(p, ST_WAIT);
+    const char *rest = trim(line + 10);
+    Expr *arg = NULL;
+    if (*rest == '(') {
+      char tmp[512]; snprintf(tmp, sizeof tmp, "%s", rest);
+      size_t n = strlen(tmp); if (n && tmp[n - 1] == ')') tmp[n - 1] = 0;
+      arg = parse_whole_expr(p, tmp + 1);
+    } else arg = parse_whole_expr(p, rest);
+    s->e = new_call1(p, BI_TICKS_TO_MS, arg);
+    return s;
+  }
+  if (!strcmp(w, "reset_ksp_timer")) { Stmt *s = new_stmt(p, ST_EXPR); s->e = new_call0(p, BI_RESET_KSP_TIMER); return s; }
+  if (!strcmp(w, "ignore_controller")) { Stmt *s = new_stmt(p, ST_EXPR); s->e = new_call0(p, BI_IGNORE_CONTROLLER); return s; }
+  if (!strcmp(w, "expose_controls")) { Stmt *s = new_stmt(p, ST_EXPR); s->e = new_call0(p, BI_EXPOSE_CONTROLS); return s; }
   if (!strcmp(w, "exit")) {
     return new_stmt(p, ST_EXIT);
   }
@@ -1642,6 +1755,34 @@ static int eval_var_int(KspState *st, int sym, const Expr *idx, int *ok);
 static double eval_var_real(KspState *st, int sym, const Expr *idx, int *ok);
 static const char *eval_var_str(KspState *st, int sym, const Expr *idx);
 
+static double ksp_host_tempo(KspState *st) {
+  double b = (st && st->host.tempo) ? st->host.tempo(st->host.ctx) : 0.0;
+  if (!(b > 0) || b != b) b = 120.0;
+  if (b < 1.0) b = 1.0;
+  if (b > 9999.0) b = 9999.0;
+  return b;
+}
+static int ksp_host_sig_num(KspState *st) {
+  int v = (st && st->host.signature_num) ? st->host.signature_num(st->host.ctx) : 4;
+  return v > 0 && v <= 64 ? v : 4;
+}
+static int ksp_host_sig_den(KspState *st) {
+  int v = (st && st->host.signature_den) ? st->host.signature_den(st->host.ctx) : 4;
+  return v == 1 || v == 2 || v == 4 || v == 8 || v == 16 || v == 32 || v == 64 ? v : 4;
+}
+static int ksp_host_running(KspState *st) {
+  return (st && st->host.transport_running) ? st->host.transport_running(st->host.ctx) : (st ? st->transport_running : 0);
+}
+static long ksp_host_song_pos(KspState *st) {
+  return (st && st->host.song_position) ? st->host.song_position(st->host.ctx) : (st ? st->song_pos : 0);
+}
+static double ksp_ticks_to_us(KspState *st, double ticks) {
+  return ticks * 60000000.0 / (ksp_host_tempo(st) * 960.0);
+}
+static double ksp_us_to_ticks(KspState *st, double us) {
+  return us * ksp_host_tempo(st) * 960.0 / 60000000.0;
+}
+
 static int ext_value(KspState *st, const char *name, const Expr *idx, double *outd, int *outi, const char **outs, int *isstr) {
   int kind = ext_var_kind(name);
   *isstr = 0;
@@ -1656,8 +1797,8 @@ static int ext_value(KspState *st, const char *name, const Expr *idx, double *ou
     case 8: *outi = st->host.played_voices ? st->host.played_voices(st->host.ctx) : 0; return 1;
     case 9: *outi = st->ev_async_id; return 1;
     case 10: *outi = st->ev_async_status; return 1;
-    case 11: *outi = st->transport_running; return 1;
-    case 12: *outi = (int)st->song_pos; return 1;
+    case 11: *outi = ksp_host_running(st) ? 1 : 0; return 1;
+    case 12: *outi = (int)ksp_host_song_pos(st); return 1;
     case 13: *outi = st->ev_signal; return 1;
     case 14: *outi = st->cur_task ? st->cur_task->callback_id : 0; return 1;
     case 15: *outi = st->cur_task ? st->cur_task->control_idx : 0; return 1;
@@ -1669,6 +1810,43 @@ static int ext_value(KspState *st, const char *name, const Expr *idx, double *ou
     case 21: *outi = st->ev_nc_num; return 1;
     case 22: *outi = st->ev_nc_note; return 1;
     case 23: *outi = st->ev_nc_val; return 1;
+    case 24: *outi = st->host.current_slot ? st->host.current_slot(st->host.ctx) : st->script_slot; return 1;
+    case 25: *outi = (int32_t)(long long)llround(st->now_us - st->ksp_timer_base_us); return 1;
+    case 26: /* $DURATION_BAR: zero unless the host transport is running */
+      *outi = ksp_host_running(st) ? (int)llround(ksp_ticks_to_us(st, 960.0 * ksp_host_sig_num(st) * 4.0 / ksp_host_sig_den(st))) : 0;
+      return 1;
+    case 27: *outi = (int)llround(ksp_ticks_to_us(st, 960.0)); return 1;
+    case 28: *outi = (int)llround(ksp_ticks_to_us(st, 480.0)); return 1;
+    case 29: *outi = (int)llround(ksp_ticks_to_us(st, 240.0)); return 1;
+    case 30: *outi = (int)llround(ksp_ticks_to_us(st, 640.0)); return 1;
+    case 31: *outi = (int)llround(ksp_ticks_to_us(st, 320.0)); return 1;
+    case 32: *outi = (int)llround(ksp_ticks_to_us(st, 160.0)); return 1;
+    case 33: {
+      long song = ksp_host_song_pos(st);
+      long bar = (st->host.bar_start_position) ? st->host.bar_start_position(st->host.ctx) : 0;
+      *outi = (int)llround(ksp_ticks_to_us(st, (double)(song - bar)));
+      return 1;
+    }
+    case 34: *outi = ksp_host_sig_num(st); return 1;
+    case 35: *outi = ksp_host_sig_den(st); return 1;
+    case 36: *outi = (int)(st->host.bar_start_position ? st->host.bar_start_position(st->host.ctx) : 0); return 1;
+    case 37: case 38: case 39: case 40: case 41: case 42: {
+      time_t t = time(NULL); struct tm *lt = localtime(&t);
+      if (!lt) { *outi = 0; return 1; }
+      if (kind == 37) *outi = lt->tm_year + 1900;
+      else if (kind == 38) *outi = lt->tm_mon + 1;
+      else if (kind == 39) *outi = lt->tm_mday;
+      else if (kind == 40) *outi = lt->tm_hour;
+      else if (kind == 41) *outi = lt->tm_min;
+      else *outi = lt->tm_sec;
+      return 1;
+    }
+    case 43: *outi = st->cur_task ? st->cur_task->control_idx : st->cur_control_idx; return 1;
+    case 44: *outi = st->cur_task ? st->cur_task->cb_type : 0; return 1;
+    case 45: *outi = st->host.num_zones ? st->host.num_zones(st->host.ctx) : 0; return 1;
+    case 46: *outi = st->host.played_voices ? st->host.played_voices(st->host.ctx) : 0; return 1;
+    case 47: *outi = 0; return 1;
+    case 48: case 49: *outi = 0; return 1;
   }
   if (!_stricmp(name, "%EVENT_PAR")) {
     int k = idx ? (int)eval_expr(st, idx) : 0;
@@ -1682,13 +1860,24 @@ static int ext_value(KspState *st, const char *name, const Expr *idx, double *ou
   }
   if (!_stricmp(name, "%CC") || !_stricmp(name, "$CC")) {
     int cc = idx ? (int)eval_expr(st, idx) : 0;
-    if (cc < 0) cc = 0; if (cc > 127) cc = 127;
+    if (cc < 0) cc = 0; if (cc > 129) cc = 129;
     *outi = st->cc[cc]; return 1;
   }
   if (!_stricmp(name, "%KEY_DOWN")) {
     int k = idx ? (int)eval_expr(st, idx) : 0;
     if (k < 0) k = 0; if (k > 127) k = 127;
     *outi = st->keydown[k] ? 1 : 0; return 1;
+  }
+  if (!_stricmp(name, "%KEY_DOWN_OCT")) {
+    int k = idx ? (int)eval_expr(st, idx) : 0, n, v = 0;
+    if (k < 0) k = 0; if (k > 11) k = 11;
+    for (n = 0; n < 128; n++) if (st->keydown[n] && n % 12 == k) { v = 1; break; }
+    *outi = v; return 1;
+  }
+  if (!_stricmp(name, "%NOTE_DURATION")) {
+    int k = idx ? (int)eval_expr(st, idx) : 0;
+    if (k < 0) k = 0; if (k > 127) k = 127;
+    *outi = (int)llround(st->note_duration_us[k]); return 1;
   }
   if (!_stricmp(name, "%NI_USER_ZONE_IDS")) {
     KspShared *sh = ksp_shared(st);
@@ -1755,7 +1944,8 @@ static int expr_is_str(const KspState *st, const Expr *e) {
                              e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT ||
                              e->u.call.bi == BI_OUTPUT_CHANNEL_NAME ||
                              e->u.call.bi == BI_MF_GET_LAST_FILENAME || e->u.call.bi == BI_GET_SAMPLE ||
-                             e->u.call.bi == BI_GET_KEY_NAME || e->u.call.bi == BI_GET_KEYRANGE_NAME)) return 1;
+                             e->u.call.bi == BI_GET_KEY_NAME || e->u.call.bi == BI_GET_KEYRANGE_NAME ||
+                             e->u.call.bi == BI_FS_GET_FILENAME)) return 1;
   return 0;
 }
 /* the human-readable text of an engine parameter, as get_engine_par_disp returns it */
@@ -1895,6 +2085,10 @@ static const char *expr_str(KspState *st, const Expr *e, Buf *tmp) {
   if (e->kind == EX_CALL && (e->u.call.bi == BI_GET_ENGINE_PAR_DISP ||
                              e->u.call.bi == BI_GET_ENGINE_PAR_DISP_EXT))
     return engine_disp_str(st, e, tmp);
+  if (e->kind == EX_CALL && e->u.call.bi == BI_FS_GET_FILENAME) {
+    if (tmp) { tmp->n = 0; buf_str(tmp, ""); return tmp->d ? (char *)tmp->d : ""; }
+    static char fs_reserve[4]; fs_reserve[0] = 0; return fs_reserve;
+  }
   if (e->kind == EX_BIN && e->op == OP_CONCAT) {
     Buf a = {0}, b = {0};
     const char *sa = expr_str(st, e->u.bin.a, &a), *sb = expr_str(st, e->u.bin.b, &b);
@@ -2163,6 +2357,38 @@ static int ui_sym_id(KspState *st, double idv) {
   if (id >= 1 && id <= st->p->nvars && st->p->vars[id - 1].is_ui) return id - 1;
   return -1;
 }
+/* generic control-parameter storage: every control parameter not handled specially round-trips per control */
+static double ui_var_get(const KspState *st, int sym);
+static double *ui_par_slot(KspState *st, int sym, int par, int create) {
+  KspUiCtl *c;
+  int i;
+  if (!st || !st->ui || sym < 0 || sym >= st->p->nvars || !st->p->vars[sym].is_ui) return NULL;
+  c = &st->ui[sym];
+  for (i = 0; i < c->npars; i++) if (c->par_id[i] == par) return &c->par_val[i];
+  if (!create) return NULL;
+  if (c->npars >= c->cappars) {
+    int nc = c->cappars ? c->cappars * 2 : 8;
+    int *ni = realloc(c->par_id, sizeof *ni * (size_t)nc);
+    double *nv;
+    if (!ni) return NULL;
+    c->par_id = ni;
+    nv = realloc(c->par_val, sizeof *nv * (size_t)nc);
+    if (!nv) return NULL;
+    c->par_val = nv; c->cappars = nc;
+  }
+  c->par_id[c->npars] = par; c->par_val[c->npars] = 0;
+  return &c->par_val[c->npars++];
+}
+static int ui_selected_item_index(KspState *st, int sym) {
+  KspUiCtl *c;
+  double v;
+  int i;
+  if (!st || !st->ui || sym < 0 || sym >= st->p->nvars) return -1;
+  c = &st->ui[sym];
+  v = ui_var_get(st, sym);
+  for (i = 0; i < c->nitems; i++) if (c->item_value[i] == v) return i;
+  return -1;
+}
 static void ui_str_set(char **dst, const char *s) {
   if (!s) s = "";
   if (*dst && !strcmp(*dst, s)) return;
@@ -2298,6 +2524,17 @@ static int midi_add_event(KspMidiObj *m, int track, int pos, int cmd, int ch, in
 static int midi_find_id(const KspMidiObj *m, int id) {
   int i;
   for (i = 0; i < m->nev; i++) if (m->ev[i].active && m->ev[i].id == id) return i;
+  return -1;
+}
+/* by_marks() and by_track() event tokens used with the MIDI object commands */
+static int midi_tok_match(const KspMidiEv *e, int id) {
+  if (id <= -2000000000) { int track = -id - 2000000000; return e->track == track; }
+  if (id <= -3) { uint32_t mask = (uint32_t)(-id - 2); return (e->marks & mask) != 0; }
+  return 0;
+}
+static int midi_find_tok(const KspMidiObj *m, int id) {
+  int i;
+  for (i = 0; i < m->nev; i++) if (m->ev[i].active && midi_tok_match(&m->ev[i], id)) return i;
   return -1;
 }
 static void midi_recount_tracks(KspMidiObj *m) {
@@ -2838,6 +3075,57 @@ static double call_builtin(KspState *st, const Expr *e) {
       int mask = to_int(a0);
       return (double)(-mask - 2);
     }
+    case BI_BY_TRACK: {
+      int track = to_int(a0);
+      return (double)(-2000000000 - track);
+    }
+    case BI_SET_POLY_AT: {
+      int note = to_int(a0), val = to_int(a1);
+      if (note < 0) note = 0; if (note > 127) note = 127;
+      if (val < 0) val = 0; if (val > 127) val = 127;
+      if (h->set_poly_at) h->set_poly_at(h->ctx, note, val);
+      else ksp_state_poly_at(st, note, val);
+      return 0;
+    }
+    case BI_SET_RPN: case BI_SET_NRPN: {
+      int addr = to_int(a0), val = to_int(a1);
+      if (addr < 0) addr = 0; if (addr > 16383) addr = 16383;
+      if (val < 0) val = 0; if (val > 16383) val = 16383;
+      if (h->send_rpn) h->send_rpn(h->ctx, bi == BI_SET_NRPN, addr, val);
+      else ksp_state_rpn(st, bi == BI_SET_NRPN, addr, val);
+      return 0;
+    }
+    case BI_GET_VOICE_LIMIT: {
+      int k = to_int(a0);
+      if (k < 0 || k > 1) return 0;
+      return (double)(st->voice_limit[k] > 0 ? st->voice_limit[k] : (k ? 128 : 256));
+    }
+    case BI_SET_VOICE_LIMIT: {
+      int k = to_int(a0), v = to_int(a1);
+      if (k < 0 || k > 1) return 0;
+      if (v < 1) v = 1; if (v > 4096) v = 4096;
+      st->voice_limit[k] = v;
+      return 0;
+    }
+    case BI_GET_MENU_ITEM_VALUE: {
+      int sym = ui_sym_id(st, a0);
+      if (sym < 0 || st->p->vars[sym].ui_kind != KSP_UI_MENU || !st->ui) return 0;
+      int idx = to_int(a1);
+      if (idx < 0 || idx >= st->ui[sym].nitems) return 0;
+      return st->ui[sym].item_value[idx];
+    }
+    case BI_GET_MENU_ITEM_VISIBILITY: {
+      int sym = ui_sym_id(st, a0);
+      if (sym < 0 || st->p->vars[sym].ui_kind != KSP_UI_MENU || !st->ui) return 0;
+      int idx = to_int(a1);
+      if (idx < 0 || idx >= st->ui[sym].nitems) return 0;
+      return st->ui[sym].item_vis[idx] ? 1.0 : 0.0;
+    }
+    case BI_IGNORE_CONTROLLER: st->ignore_ctrl = 1; return 0;
+    case BI_RESET_KSP_TIMER: st->ksp_timer_base_us = st->now_us; return 0;
+    case BI_MAKE_INSTR_PERSISTENT: case BI_DISABLE_LOGGING: case BI_WATCH_VAR: case BI_WATCH_ARRAY_IDX:
+    case BI_EXPOSE_CONTROLS: case BI_SET_UI_COLOR: case BI_SET_MAP_EDITOR_EVENT_COLOR: case BI_FS_NAVIGATE:
+      return 0;
     case BI_SET_EVENT_MARK:
       if (h->set_event_mark) h->set_event_mark(h->ctx, to_int(a0), to_int(a1));
       return 0;
@@ -2877,7 +3165,11 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_NUM_SLICES_ZONE:
       if (ksp_user_zone(st, to_int(a0), NULL)) return 0;
       return h->num_slices ? h->num_slices(h->ctx, to_int(a0)) : 0;
-    case BI_GET_CC: return h->get_cc ? h->get_cc(h->ctx, to_int(a0)) : (to_int(a0) >= 0 && to_int(a0) < 128 ? st->cc[to_int(a0)] : 0);
+    case BI_GET_CC: {
+      int cc = to_int(a0);
+      if (cc < 0 || cc > 129) return 0;
+      return h->get_cc ? (double)h->get_cc(h->ctx, cc) : (double)st->cc[cc];
+    }
     case BI_SET_CONTROLLER: if (h->set_controller) h->set_controller(h->ctx, to_int(a0), to_int(a1)); return 0;
     case BI_SET_KEY_PRESSED: {
       int k = to_int(a0), d = to_int(a1) ? 1 : 0;
@@ -2964,7 +3256,8 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (id == KSP_MFP_CURRENT_EVENT || id == -1) {
         idx = (m->cur >= 0 && m->cur < m->nev && m->ev[m->cur].active) ? m->cur : -1;
         if (idx < 0) for (int k = 0; k < m->nev; k++) if (m->ev[k].active) { idx = k; break; }
-      } else idx = midi_find_id(m, id);
+      } else if (id <= -3) idx = midi_find_tok(m, id);
+      else idx = midi_find_id(m, id);
       if (idx >= 0 && midi_get_par_val(&m->ev[idx], par, &out)) return (double)out;
       return 0;
     }
@@ -2974,6 +3267,8 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (id == -1) { for (i = 0; i < m->nev; i++) if (m->ev[i].active) midi_set_par_val(&m->ev[i], par, val); }
       else if (id == KSP_MFP_CURRENT_EVENT) {
         if (m->cur >= 0 && m->cur < m->nev && m->ev[m->cur].active) midi_set_par_val(&m->ev[m->cur], par, val);
+      } else if (id <= -3) {
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active && midi_tok_match(&m->ev[i], id)) midi_set_par_val(&m->ev[i], par, val);
       } else { int idx = midi_find_id(m, id); if (idx >= 0) midi_set_par_val(&m->ev[idx], par, val); }
       return 0;
     }
@@ -2996,6 +3291,10 @@ static double call_builtin(KspState *st, const Expr *e) {
         for (i = 0; i < m->nev; i++) if (m->ev[i].active && (m->ev[i].marks & mark)) return 1;
         return 0;
       }
+      if (id <= -3) {
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active && midi_tok_match(&m->ev[i], id) && (m->ev[i].marks & mark)) return 1;
+        return 0;
+      }
       i = id == KSP_MFP_CURRENT_EVENT ? m->cur : midi_find_id(m, id);
       return (i >= 0 && i < m->nev && m->ev[i].active && (m->ev[i].marks & mark)) ? 1.0 : 0.0;
     }
@@ -3004,6 +3303,10 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (!m) return 0;
       if (id == -1) {
         for (i = 0; i < m->nev; i++) if (m->ev[i].active) { if (on) m->ev[i].marks |= mark; else m->ev[i].marks &= ~mark; }
+      } else if (id <= -3) {
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active && midi_tok_match(&m->ev[i], id)) {
+          if (on) m->ev[i].marks |= mark; else m->ev[i].marks &= ~mark;
+        }
       } else {
         i = id == KSP_MFP_CURRENT_EVENT ? m->cur : midi_find_id(m, id);
         if (i >= 0 && i < m->nev && m->ev[i].active) { if (on) m->ev[i].marks |= mark; else m->ev[i].marks &= ~mark; }
@@ -3011,14 +3314,17 @@ static double call_builtin(KspState *st, const Expr *e) {
       return 0;
     }
     case BI_MF_REMOVE_EVENT: {
-      KspMidiObj *m = &ksp_shared(st)->midi; int i;
+      KspMidiObj *m = &ksp_shared(st)->midi; int i, id = to_int(a0), changed = 0;
       if (!m) return 0;
-      i = midi_find_id(m, to_int(a0));
-      if (i >= 0) {
-        m->ev[i].active = 0; m->buffer_size++;
-        if (m->cur == i) m->cur = -1;
-        midi_recount_tracks(m);
+      if (id <= -3) {
+        for (i = 0; i < m->nev; i++) if (m->ev[i].active && midi_tok_match(&m->ev[i], id)) {
+          m->ev[i].active = 0; m->buffer_size++; if (m->cur == i) m->cur = -1; changed = 1;
+        }
+      } else {
+        i = midi_find_id(m, id);
+        if (i >= 0) { m->ev[i].active = 0; m->buffer_size++; if (m->cur == i) m->cur = -1; changed = 1; }
       }
+      if (changed) midi_recount_tracks(m);
       return 0;
     }
     case BI_MF_SET_EXPORT_AREA: {
@@ -3201,6 +3507,12 @@ static double call_builtin(KspState *st, const Expr *e) {
       if (par == KSP_CP_MAX && v->ui_range) return v->ui_hi;
       if (par == KSP_CP_DEFAULT_VALUE && v->is_ui && st->ui[sym].has_def) return st->ui[sym].def;
       if (par == KSP_CP_VALUE && v->is_ui) return ui_var_get(st, sym);
+      if (v->is_ui && st->ui) {
+        if (par == KSP_CP_NUM_ITEMS) return (double)st->ui[sym].nitems;
+        if (par == KSP_CP_SELECTED_ITEM_IDX) return (double)ui_selected_item_index(st, sym);
+        if (par == KSP_CP_TYPE) return (double)v->ui_kind;
+        { double *pv = ui_par_slot(st, sym, par, 0); if (pv) return *pv; }
+      }
       if (v->type == V_INT) return (double)st->iv[v->base];
       if (v->type == V_REAL) return st->rv[v->base];
       (void)par; return 0;
@@ -3221,6 +3533,9 @@ static double call_builtin(KspState *st, const Expr *e) {
         if (st->ui[sym].hide != h) { st->ui[sym].hide = h; ui_mark_dirty(st, sym); }
       } else if (n >= 3 && (int)a1 == KSP_CP_DEFAULT_VALUE && v->is_ui) {
         st->ui[sym].def = a2; st->ui[sym].has_def = 1;
+      } else if (n >= 3 && v->is_ui) {
+        double *pv = ui_par_slot(st, sym, (int)a1, 1);
+        if (pv) *pv = a2;
       }
       return 0;
     }
@@ -3313,7 +3628,9 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_SET_LISTENER: {
       int sig = (int)a0, val = to_int(a1);
       if (sig == 1) { st->timer_ms_set = val > 0; st->timer_ms_us = val; if (st->timer_ms_set) st->next_ms_timer = st->now_us + (double)val; }
-      else if (sig == 2) { st->timer_beat_set = val > 0; st->timer_beat_ticks = val; }
+      else if (sig == 2) { st->timer_beat_set = val > 0; st->timer_beat_ticks = val; if (st->timer_beat_set) st->next_beat_timer = 0; }
+      else if (sig == 3) st->listener_transp_start = val != 0;
+      else if (sig == 4) st->listener_transp_stop = val != 0;
       return 0;
     }
     case BI_CHANGE_LISTENER_PAR: {
@@ -3502,8 +3819,8 @@ static double call_builtin(KspState *st, const Expr *e) {
       return 0;
     }
     case BI_PGS_GET_STR_KEY_VAL: return 0;
-    case BI_MS_TO_TICKS: return a0 * 0.00192; /* 960 ticks per quarter at 120 bpm, and the input is microseconds */
-    case BI_TICKS_TO_MS: return a0 / 0.00192;
+    case BI_MS_TO_TICKS: return ksp_us_to_ticks(st, a0);
+    case BI_TICKS_TO_MS: return ksp_ticks_to_us(st, a0);
     case BI_GET_ENGINE_PAR_DISP: case BI_GET_ENGINE_PAR_DISP_EXT: return 0;
     case BI_SET_TABLE_STEPS_SHOWN: case BI_MOVE_CONTROL_PX:
     case BI_MAKE_PERSISTENT: case BI_SET_KNOB_LABEL: case BI_SET_KNOB_UNIT: case BI_MOVE_CONTROL:
@@ -3617,11 +3934,36 @@ static Task *task_new(KspState *st) {
   }
   return NULL;
 }
+static int callback_type_for_code(const KspProg *p, int code);
+static void task_set_code(KspState *st, Task *t, int code) {
+  t->pc = code; t->cb_type = callback_type_for_code(st->p, code);
+}
+static int callback_type_for_code(const KspProg *p, int code) {
+  if (!p || code < 0) return KSP_CB_NONE;
+  if (code == p->cb_init) return KSP_CB_INIT;
+  if (code == p->cb_note) return KSP_CB_NOTE;
+  if (code == p->cb_release) return KSP_CB_RELEASE;
+  if (code == p->cb_ctrl) return KSP_CB_CONTROLLER;
+  if (code == p->cb_listener) return KSP_CB_LISTENER;
+  if (code == p->cb_persist) return KSP_CB_PERSISTENCE_CHANGED;
+  if (code == p->cb_async) return KSP_CB_ASYNC_COMPLETE;
+  if (code == p->cb_pgs) return KSP_CB_PGS;
+  if (code == p->cb_poly) return KSP_CB_POLY_AT;
+  if (code == p->cb_rpn) return KSP_CB_RPN;
+  if (code == p->cb_nrpn) return KSP_CB_NRPN;
+  if (code == p->cb_note_ctrl) return KSP_CB_NOTE_CONTROLLER;
+  if (code == p->cb_ui_update) return KSP_CB_UI_UPDATE;
+  if (code == p->cb_ui_all) return KSP_CB_UI_CONTROLS;
+  if (p->cb_ui) for (int i = 0; i < p->nvars; i++) if (p->cb_ui[i] == code) return KSP_CB_UI_CONTROL;
+  if (code == p->cb_timer) return KSP_CB_LISTENER;
+  return KSP_CB_NONE;
+}
 static void spawn_callback(KspState *st, int code, int note, int vel, int event_id, int cc, int ccval, int sig) {
   if (code < 0) return;
   Task *t = task_new(st);
   if (!t) return;
-  t->pc = code; t->event_note = note; t->event_vel = vel; t->event_id = event_id; t->cc = cc; t->cc_val = ccval; t->signal = sig;
+  t->pc = code; t->cb_type = callback_type_for_code(st->p, code);
+  t->event_note = note; t->event_vel = vel; t->event_id = event_id; t->cc = cc; t->cc_val = ccval; t->signal = sig;
   t->cc_num = cc; t->control_idx = st->pending_control_idx;
   /* context for builtins while this runs */
   if (!st->in_callback) {
@@ -3884,6 +4226,7 @@ static void ui_state_clear(KspState *st) {
       free(c->label); free(c->help);
       for (int j = 0; j < c->nitems; j++) free(c->item_label[j]);
       free(c->item_label); free(c->item_value); free(c->item_vis);
+      free(c->par_id); free(c->par_val);
     }
     memset(st->ui, 0, sizeof *st->ui * (size_t)st->p->nvars);
   }
@@ -3922,15 +4265,17 @@ KspState *ksp_state_new_shared(KspProg *p, const KspHost *host, KspState *share_
     st->sv = calloc((size_t)p->nstr, sizeof *st->sv); if (!st->sv) goto oom;
     for (int i = 0; i < p->nstr; i++) st->sv[i] = dupstr(p->def_str && p->def_str[i] ? p->def_str[i] : "");
   }
+  st->voice_limit[0] = 256; st->voice_limit[1] = 128;
+  if (host && host->current_slot) st->script_slot = host->current_slot(host->ctx);
   /* on init runs with the defaults before a snapshot's persistent values are applied */
   if (p->cb_init >= 0) {
     Task *t = task_new(st);
     st->sync_async = 1;
-    if (t) { t->pc = p->cb_init; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
+    if (t) { task_set_code(st, t, p->cb_init); st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
     st->sync_async = 0;
   }
   if (p->cb_ui_update >= 0) {
-    Task *t = task_new(st); if (t) { t->pc = p->cb_ui_update; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
+    Task *t = task_new(st); if (t) { task_set_code(st, t, p->cb_ui_update); st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
   }
   st->ui_dirty = 1;
   return st;
@@ -3969,12 +4314,16 @@ void ksp_state_clear_state(KspState *st) {
   memset(st->tasks, 0, sizeof st->tasks);
   memset(st->keydown, 0, sizeof st->keydown);
   memset(st->cc, 0, sizeof st->cc);
+  memset(st->note_start_us, 0, sizeof st->note_start_us);
+  memset(st->note_duration_us, 0, sizeof st->note_duration_us);
   st->note_held = 0; st->timer_ms_set = st->timer_beat_set = 0;
+  st->listener_transp_start = st->listener_transp_stop = 0;
+  st->ignore_ctrl = 0; st->ksp_timer_base_us = st->now_us;
   if (p->cb_init >= 0) {
-    Task *t = task_new(st); if (t) { t->pc = p->cb_init; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
+    Task *t = task_new(st); if (t) { task_set_code(st, t, p->cb_init); st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
   }
   if (p->cb_ui_update >= 0) {
-    Task *t = task_new(st); if (t) { t->pc = p->cb_ui_update; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
+    Task *t = task_new(st); if (t) { task_set_code(st, t, p->cb_ui_update); st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0; }
   }
   st->ui_dirty = 1;
 }
@@ -4045,12 +4394,12 @@ int ksp_state_apply_record(KspState *st, const char *text, int len) {
 void ksp_state_run_persist(KspState *st) {
   if (!st || st->p->cb_persist < 0) return;
   Task *t = task_new(st); if (!t) return;
-  t->pc = st->p->cb_persist; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0;
+  task_set_code(st, t, st->p->cb_persist); st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0;
 }
 void ksp_state_pgs_changed(KspState *st) {
   if (!st || st->p->cb_pgs < 0) return;
   Task *t = task_new(st); if (!t) return;
-  t->pc = st->p->cb_pgs; st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0;
+  task_set_code(st, t, st->p->cb_pgs); st->in_callback = 1; task_run(st, t, st->now_us); st->in_callback = 0;
 }
 
 void ksp_state_note(KspState *st, int on, int note, int vel, int event_id) {
@@ -4058,10 +4407,13 @@ void ksp_state_note(KspState *st, int on, int note, int vel, int event_id) {
   if (note < 0) note = 0; if (note > 127) note = 127;
   if (on) {
     st->keydown[note] = 1; st->note_held = 1;
+    st->note_start_us[note] = st->now_us;
+    st->note_duration_us[note] = 0;
     st->event_note = note; st->event_vel = vel; st->event_id = event_id;
     if (st->p->cb_note >= 0) spawn_callback(st, st->p->cb_note, note, vel, event_id, 0, 0, 0);
   } else {
     st->keydown[note] = 0;
+    if (st->now_us > st->note_start_us[note]) st->note_duration_us[note] = st->now_us - st->note_start_us[note];
     st->note_held = 0; for (int i = 0; i < 128; i++) if (st->keydown[i]) { st->note_held = 1; break; }
     st->event_note = note; st->event_vel = vel; st->event_id = event_id;
     if (st->p->cb_release >= 0) spawn_callback(st, st->p->cb_release, note, vel, event_id, 0, 0, 0);
@@ -4069,9 +4421,12 @@ void ksp_state_note(KspState *st, int on, int note, int vel, int event_id) {
 }
 void ksp_state_controller(KspState *st, int cc, int value) {
   if (!st) return;
-  if (cc < 0 || cc > 127) return;
-  st->cc[cc] = (uint8_t)(value < 0 ? 0 : value > 127 ? 127 : value);
+  if (cc < 0 || cc > 129) return;
+  if (cc == 128) { if (value < -8192) value = -8192; if (value > 8191) value = 8191; }
+  else { if (value < 0) value = 0; if (value > 127) value = 127; }
+  st->cc[cc] = value;
   st->event_note = 0; st->event_vel = 0; st->event_id = 0;
+  st->ignore_ctrl = 0;
   if (st->p->cb_ctrl >= 0) spawn_callback(st, st->p->cb_ctrl, 0, 0, 0, cc, value, 0);
 }
 void ksp_state_poly_at(KspState *st, int note, int value) {
@@ -4082,7 +4437,7 @@ void ksp_state_poly_at(KspState *st, int note, int value) {
   if (st->p->cb_poly < 0) return;
   t = task_new(st);
   if (!t) return;
-  t->pc = st->p->cb_poly; t->poly_note = note;
+  task_set_code(st, t, st->p->cb_poly); t->poly_note = note;
   if (!st->in_callback) {
     st->in_callback = 1;
     task_run(st, t, st->now_us);
@@ -4099,7 +4454,7 @@ void ksp_state_rpn(KspState *st, int is_nrpn, int address, int value) {
   if (code < 0) return;
   t = task_new(st);
   if (!t) return;
-  t->pc = code; t->rpn_kind = is_nrpn ? 2 : 1; t->rpn_addr = address; t->rpn_val = value;
+  task_set_code(st, t, code); t->rpn_kind = is_nrpn ? 2 : 1; t->rpn_addr = address; t->rpn_val = value;
   if (!st->in_callback) {
     st->in_callback = 1;
     task_run(st, t, st->now_us);
@@ -4113,7 +4468,7 @@ void ksp_state_note_controller(KspState *st, int controller, int note, int value
   if (st->p->cb_note_ctrl < 0) return;
   t = task_new(st);
   if (!t) return;
-  t->pc = st->p->cb_note_ctrl; t->nc_num = controller; t->nc_note = note; t->nc_val = value;
+  task_set_code(st, t, st->p->cb_note_ctrl); t->nc_num = controller; t->nc_note = note; t->nc_val = value;
   if (!st->in_callback) {
     st->in_callback = 1;
     task_run(st, t, st->now_us);
@@ -4122,6 +4477,8 @@ void ksp_state_note_controller(KspState *st, int controller, int note, int value
 }
 void ksp_state_listener(KspState *st, int signal, int value) {
   if (!st) return;
+  if (signal == 3 && !st->listener_transp_start) return;
+  if (signal == 4 && !st->listener_transp_stop) return;
   if (st->p->cb_listener >= 0) spawn_callback(st, st->p->cb_listener, 0, 0, 0, 0, value, signal);
 }
 void ksp_state_async(KspState *st, int id, int status) {
@@ -4130,7 +4487,7 @@ void ksp_state_async(KspState *st, int id, int status) {
   if (!t) return;
   t->async_id = id; t->async_status = status; t->cc_num = -1;
   st->ev_async_id = id; st->ev_async_status = status;
-  t->pc = st->p->cb_async;
+  task_set_code(st, t, st->p->cb_async);
   if (t->pc < 0) { t->active = 0; return; }
   task_run(st, t, st->now_us);
 }
@@ -4160,17 +4517,18 @@ void ksp_state_tick(KspState *st, double now_us) {
     st->next_ms_timer += interval;
     if (st->p->cb_listener >= 0) {
       Task *t = task_new(st);
-      if (t) { t->pc = st->p->cb_listener; t->signal = 1; st->in_callback = 1; task_run(st, t, now_us); st->in_callback = 0; }
+      if (t) { task_set_code(st, t, st->p->cb_listener); t->signal = 1; st->in_callback = 1; task_run(st, t, now_us); st->in_callback = 0; }
     }
   }
   if (st->timer_beat_set) {
-    double interval = 60.0 / 120.0 / 24.0 * 1000000.0; /* 120 bpm, 24 ticks per beat */
+    double interval = 60000000.0 / ksp_host_tempo(st) /
+                      (double)(st->timer_beat_ticks > 0 ? st->timer_beat_ticks : 24);
     if (st->next_beat_timer == 0) st->next_beat_timer = now_us + interval;
     while (now_us >= st->next_beat_timer) {
       st->next_beat_timer += interval;
       if (st->p->cb_listener >= 0) {
         Task *t = task_new(st);
-        if (t) { t->pc = st->p->cb_listener; t->signal = 2; st->in_callback = 1; task_run(st, t, now_us); st->in_callback = 0; }
+        if (t) { task_set_code(st, t, st->p->cb_listener); t->signal = 2; st->in_callback = 1; task_run(st, t, now_us); st->in_callback = 0; }
       }
     }
   }
@@ -4189,9 +4547,13 @@ void ksp_state_key_down(KspState *st, int key, int down) {
   st->note_held = 0; for (int i = 0; i < 128; i++) if (st->keydown[i]) { st->note_held = 1; break; }
 }
 void ksp_state_set_cc(KspState *st, int cc, int value) {
-  if (!st || cc < 0 || cc > 127) return;
-  st->cc[cc] = (uint8_t)(value < 0 ? 0 : value > 127 ? 127 : value);
+  if (!st || cc < 0 || cc > 129) return;
+  if (cc == 128) { if (value < -8192) value = -8192; if (value > 8191) value = 8191; }
+  else { if (value < 0) value = 0; if (value > 127) value = 127; }
+  st->cc[cc] = value;
 }
+void ksp_state_set_slot(KspState *st, int slot) { if (st) st->script_slot = slot < 0 ? 0 : slot; }
+int ksp_state_controller_ignored(const KspState *st) { return st ? st->ignore_ctrl : 0; }
 void ksp_state_push_event(KspState *st, int note, int vel) { if (st) { st->event_note = note; st->event_vel = vel; } }
 void ksp_state_pop_event(KspState *st) { if (st) { st->event_note = 0; st->event_vel = 0; } }
 

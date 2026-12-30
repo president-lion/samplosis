@@ -331,7 +331,9 @@ class _Host(ctypes.Structure):
             "set_event_mark", "delete_event_mark", "get_event_mark", "get_purge_state", "group_name",
             "pgs_exists", "get_folder", "resolve_array", "set_note_controller", "load_ir",
             "num_zones", "zone_get_par", "zone_set_par", "zone_sample", "find_zone",
-            "zone_get_loop", "zone_set_loop", "num_slices", "zone_slice_length", "zone_slice_loop")]
+            "zone_get_loop", "zone_set_loop", "num_slices", "zone_slice_length", "zone_slice_loop",
+            "tempo", "signature_num", "signature_den", "bar_start_position", "set_poly_at", "send_rpn",
+            "current_slot")]
 
 
 def _callback(host, name, res, args, fn, keep):
@@ -4227,3 +4229,430 @@ end on
             [(b"Level", b"$level", 0, 0.0, 100.0)], ui
     finally:
         lib.smp_synth_free(s)
+
+
+def test_ksp_tempo_transport_and_duration_variables(lib):
+    """KSP timing variables follow the host tempo, time signature, song position and script slot."""
+    source = """{ Compiled on test }
+on init
+  declare $ms := 0
+  declare $back := 0
+  declare $quarter := 0
+  declare $bar := 0
+  declare $dist := 0
+  declare $num := 0
+  declare $den := 0
+  declare $barpos := 0
+  declare $slot := 0
+  declare $stopped := 0
+  $ms := ms_to_ticks(60000000)
+  $back := ticks_to_ms(960)
+  $quarter := $DURATION_QUARTER
+  $bar := $DURATION_BAR
+  $dist := $DISTANCE_BAR_START
+  $num := $SIGNATURE_NUM
+  $den := $SIGNATURE_DENOM
+  $barpos := $NI_BAR_START_POSITION
+  $slot := $CURRENT_SCRIPT_SLOT
+  if ($NI_TRANSPORT_RUNNING = 1 and $NI_SONG_POSITION = 1920)
+    $stopped := 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    host = _Host(); host.rate = 48000.0
+    keep, void = [], ctypes.c_void_p
+    _callback(host, "tempo", ctypes.c_double, [void], lambda ctx: 90.0, keep)
+    _callback(host, "signature_num", ctypes.c_int, [void], lambda ctx: 3, keep)
+    _callback(host, "signature_den", ctypes.c_int, [void], lambda ctx: 4, keep)
+    _callback(host, "transport_running", ctypes.c_int, [void], lambda ctx: 1, keep)
+    _callback(host, "song_position", ctypes.c_long, [void], lambda ctx: 1920, keep)
+    _callback(host, "bar_start_position", ctypes.c_long, [void], lambda ctx: 960, keep)
+    _callback(host, "current_slot", ctypes.c_int, [void], lambda ctx: 2, keep)
+    st = lib.smp_ksp_state_new_host(p, ctypes.cast(ctypes.byref(host), ctypes.c_void_p))
+    assert st
+    try:
+        gi = lambda name: lib.smp_ksp_get_int(st, name.encode(), 0)
+        assert gi("$ms") == 86400
+        assert gi("$back") == 666666
+        assert gi("$quarter") == 666667
+        assert gi("$bar") == 2000000
+        assert gi("$dist") == 666667
+        assert gi("$num") == 3 and gi("$den") == 4
+        assert gi("$barpos") == 960 and gi("$slot") == 2
+        assert gi("$stopped") == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_wait_ticks_timer_reset_note_duration_and_octave_keys(lib):
+    """wait_ticks follows the host tempo, reset_ksp_timer restarts $KSP_TIMER, %NOTE_DURATION tracks note length,
+    and %KEY_DOWN_OCT sees keys held in any octave."""
+    source = """{ Compiled on test }
+on init
+  declare $done := 0
+  declare $timer := 0
+  declare $nd := 0
+  declare $oct := 0
+  set_listener($NI_SIGNAL_TIMER_MS, 1000)
+end on
+on note
+  ignore_event($EVENT_ID)
+  $oct := %KEY_DOWN_OCT[$EVENT_NOTE mod 12]
+  wait_ticks(480)
+  $done := 1
+end on
+on release
+  $nd := %NOTE_DURATION[$EVENT_NOTE]
+end on
+on controller
+  if ($CC_NUM = 7)
+    reset_ksp_timer
+  else if ($CC_NUM = 8)
+    $timer := $KSP_TIMER
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    host = _Host(); host.rate = 48000.0
+    keep, void = [], ctypes.c_void_p
+    _callback(host, "tempo", ctypes.c_double, [void], lambda ctx: 90.0, keep)
+    st = lib.smp_ksp_state_new_host(p, ctypes.cast(ctypes.byref(host), ctypes.c_void_p))
+    assert st
+    try:
+        gi = lambda name: lib.smp_ksp_get_int(st, name.encode(), 0)
+        lib.smp_ksp_tick(st, 5000.0)
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert gi("$oct") == 1
+        # 480 ticks at 90 bpm = 333333.33 us
+        lib.smp_ksp_tick(st, 338332.0)
+        assert gi("$done") == 0
+        lib.smp_ksp_tick(st, 338334.0)
+        assert gi("$done") == 1
+        lib.smp_ksp_tick(st, 538334.0)
+        lib.smp_ksp_note(st, 0, 60, 0)
+        assert gi("$nd") == 533334
+        lib.smp_ksp_tick(st, 1000000.0)
+        lib.smp_ksp_controller(st, 7, 0)
+        lib.smp_ksp_tick(st, 1005000.0)
+        lib.smp_ksp_controller(st, 8, 0)
+        assert gi("$timer") == 5000
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_virtual_controllers_and_callback_types(lib):
+    """Pitch bend and channel pressure reach on controller as $VCC_PITCH_BEND / $VCC_MONO_AT with their value in
+    %CC[], and $NI_CALLBACK_TYPE reports the callback kind."""
+    source = """{ Compiled on test }
+on init
+  declare $pbn := 0
+  declare $pbv := 0
+  declare $man := 0
+  declare $mav := 0
+  declare $initok := 0
+  declare $ntok := 0
+  declare $ctok := 0
+  if ($NI_CALLBACK_TYPE = $NI_CB_TYPE_INIT)
+    $initok := 1
+  end if
+end on
+on controller
+  if ($NI_CALLBACK_TYPE = $NI_CB_TYPE_CONTROLLER)
+    $ctok := 1
+  end if
+  if ($CC_NUM = $VCC_PITCH_BEND)
+    $pbn := $CC_NUM
+    $pbv := %CC[$VCC_PITCH_BEND]
+  end if
+  if ($CC_NUM = $VCC_MONO_AT)
+    $man := $CC_NUM
+    $mav := %CC[$VCC_MONO_AT]
+  end if
+end on
+on note
+  if ($NI_CALLBACK_TYPE = $NI_CB_TYPE_NOTE)
+    $ntok := 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        gi = lambda name: lib.smp_ksp_get_int(st, name.encode(), 0)
+        assert gi("$initok") == 1
+        lib.smp_ksp_controller(st, 128, -4096)
+        assert gi("$pbn") == 128 and gi("$pbv") == -4096
+        lib.smp_ksp_controller(st, 129, 64)
+        assert gi("$man") == 129 and gi("$mav") == 64
+        assert gi("$ctok") == 1
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert gi("$ntok") == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_set_poly_at_and_rpn_generation(lib):
+    """set_poly_at, set_rpn and set_nrpn reach the host bridge when present, and fire the local callbacks otherwise."""
+    source = """{ Compiled on test }
+on init
+  declare $poly := 0
+  declare $rpn := 0
+  declare $nrpn := 0
+end on
+on note
+  set_poly_at(60, 99)
+  set_rpn(5, 1234)
+  set_nrpn(6, 4321)
+end on
+on poly_at
+  $poly := %POLY_AT[$POLY_AT_NUM]
+end on
+on rpn
+  $rpn := $RPN_ADDRESS * 100000 + $RPN_VALUE
+end on
+on nrpn
+  $nrpn := $NRPN_ADDRESS * 100000 + $NRPN_VALUE
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        gi = lambda name: lib.smp_ksp_get_int(st, name.encode(), 0)
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert gi("$poly") == 99
+        assert gi("$rpn") == 501234
+        assert gi("$nrpn") == 604321
+    finally:
+        lib.smp_ksp_state_free(st)
+    log, keep = [], []
+    host = _Host(); host.rate = 48000.0
+    void = ctypes.c_void_p
+    _callback(host, "set_poly_at", None, [void, ctypes.c_int, ctypes.c_int],
+              lambda ctx, note, val: log.append(("poly", note, val)), keep)
+    _callback(host, "send_rpn", None, [void, ctypes.c_int, ctypes.c_int, ctypes.c_int],
+              lambda ctx, nrpn, addr, val: log.append(("rpn", nrpn, addr, val)), keep)
+    st = lib.smp_ksp_state_new_host(p, ctypes.cast(ctypes.byref(host), ctypes.c_void_p))
+    assert st
+    try:
+        lib.smp_ksp_note(st, 1, 60, 100)
+        assert log == [("poly", 60, 99), ("rpn", 0, 5, 1234), ("rpn", 1, 6, 4321)]
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_menu_item_queries_control_params_and_voice_limits(lib):
+    """Menu item value/visibility queries, generic control-parameter round trips and voice-limit accessors."""
+    source = """{ Compiled on test }
+on init
+  declare ui_menu $m
+  add_menu_item($m, "A", 10)
+  add_menu_item($m, "B", 20)
+  set_menu_item_visibility($m, 1, 0)
+  set_control_par(get_ui_id($m), $CONTROL_PAR_CUSTOM_ID, 42)
+  declare $v := 0
+  declare $vis0 := 0
+  declare $vis1 := 0
+  declare $cid := 0
+  declare $ni := 0
+  declare $vl := 0
+  $v := get_menu_item_value(get_ui_id($m), 1)
+  $vis0 := get_menu_item_visibility(get_ui_id($m), 0)
+  $vis1 := get_menu_item_visibility(get_ui_id($m), 1)
+  $cid := get_control_par(get_ui_id($m), $CONTROL_PAR_CUSTOM_ID)
+  $ni := get_control_par(get_ui_id($m), $CONTROL_PAR_NUM_ITEMS)
+  set_voice_limit($NI_VL_TMPRO_STANDARD, 77)
+  $vl := get_voice_limit($NI_VL_TMPRO_STANDARD)
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        gi = lambda name: lib.smp_ksp_get_int(st, name.encode(), 0)
+        assert gi("$v") == 20
+        assert gi("$vis0") == 1 and gi("$vis1") == 0
+        assert gi("$cid") == 42 and gi("$ni") == 2
+        assert gi("$vl") == 77
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
+
+
+def test_ksp_documented_builtins_are_recognised(lib):
+    """Documented KSP commands and constants no longer count as ignored calls."""
+    source = """{ Compiled on test }
+on init
+  declare ui_slider $s (0, 100)
+  declare $x := 0
+  declare %arr[2]
+  declare @f := ""
+  set_listener($NI_SIGNAL_TIMER_MS, 1000)
+  disable_logging($NI_LOG_MESSAGE)
+  watch_var($x)
+  watch_array_idx(%arr, 0)
+  make_instr_persistent($x)
+  expose_controls
+  set_ui_color($NI_FADE_LINEAR)
+  set_map_editor_event_color(0)
+  fs_navigate(1, 1)
+  @f := fs_get_filename(1, 0)
+  set_voice_limit($NI_VL_TMRPO_HQ, 64)
+  $x := get_voice_limit($NI_VL_TMRPO_HQ)
+  $x := $x + by_track(0) - by_track(0)
+  $x := $x + get_menu_item_value(get_ui_id($s), 0)
+  $x := $x + get_menu_item_visibility(get_ui_id($s), 0)
+end on
+on controller
+  if ($CC_NUM = 1)
+    ignore_controller
+  end if
+end on
+on note
+  wait_ticks(1)
+  reset_ksp_timer
+end on
+"""
+    p = _compile(lib, source)
+    assert lib.smp_ksp_info(p, 3) == 0
+    lib.smp_ksp_free(p)
+
+
+def test_ksp_synth_transport_tempo_and_virtual_controller_callbacks(lib, tmp_path):
+    """smp_synth_set_transport feeds KSP timing variables, and incoming pitch bend / channel pressure fire
+    on controller with the virtual CC constants and values."""
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $quarter := 0
+  declare $sig := 0
+  declare $sleep := 0
+  set_listener($NI_SIGNAL_TIMER_MS, 500)
+end on
+on listener
+  $quarter := $DURATION_QUARTER
+  if ($DURATION_BAR = 2000000 and $SIGNATURE_NUM = 3 and $NI_TRANSPORT_RUNNING = 1 and $NI_SONG_POSITION >= 1920)
+    $sig := 1
+  end if
+end on
+on controller
+  if ($CC_NUM = $VCC_PITCH_BEND and %CC[$VCC_PITCH_BEND] = -4096)
+    $ok := $ok + 1
+  end if
+  if ($CC_NUM = $VCC_MONO_AT and %CC[$VCC_MONO_AT] = 64)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 2 and $sig = 1 and $quarter = 666667)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 120000)
+  end if
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "Transport", script)
+    s = lib.smp_synth_new(float(OUT), 256)
+    assert s
+    try:
+        lib.smp_synth_set_tempo.argtypes = [ctypes.c_void_p, ctypes.c_double]
+        lib.smp_synth_set_tempo.restype = None
+        lib.smp_synth_set_transport.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                                                ctypes.c_int, ctypes.c_double]
+        lib.smp_synth_set_transport.restype = None
+        lib.smp_synth_set_tempo(s, 90.0)
+        lib.smp_synth_set_transport(s, 1, 1920.0, 3, 4, 960.0)
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\nsf_used 0:0\n' % nki).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        out = tmp_path / "ksp_transport.wav"
+        events = "midi 224 0 32 0\nmidi 208 64 0\nmidi 144 60 100 2400\nmidi 128 60 0 7200\n"
+        assert lib.smp_synth_render_test(s, events.encode(), int(0.2 * OUT), 256, str(out).encode(), 0) == 0
+        x, rate = sf.read(str(out), dtype="float32", always_2d=True)
+        assert _rms(x) > 0.01
+    finally:
+        lib.smp_synth_free(s)
+
+
+def test_ksp_ui_id_and_custom_control_param_in_ui_callbacks(lib, tmp_path):
+    """$NI_UI_ID identifies the widget that fired ui_control (including its on ui_controls form), and a generic
+    control parameter round-trips through get_control_par."""
+    _bind_ui(lib)
+    script = """{ Compiled on test }
+on init
+  declare ui_slider $a (0, 10)
+  declare ui_slider $b (0, 10)
+  set_text($a, "A")
+  set_text($b, "B")
+  set_control_par(get_ui_id($b), $CONTROL_PAR_CUSTOM_ID, 9)
+  declare $hit := 0
+end on
+on ui_control($a)
+  if ($NI_UI_ID = get_ui_id($a))
+    $hit := $hit + 1
+  end if
+end on
+on ui_control($b)
+  if ($NI_UI_ID = get_ui_id($b) and get_control_par($NI_UI_ID, $CONTROL_PAR_CUSTOM_ID) = 9)
+    $hit := $hit + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($hit = 2)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 100000)
+  end if
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "UiId", script)
+    s = lib.smp_synth_new(float(OUT), 256)
+    assert s
+    try:
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % nki).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        lib.smp_synth_ksp_ui_set(s, _ui_index(lib, s, "$a"), 5)
+        lib.smp_synth_ksp_ui_set(s, _ui_index(lib, s, "$b"), 6)
+        x = _ui_render(lib, s, tmp_path / "ksp_ui_id.wav")
+        assert _rms(x) > 0.01
+    finally:
+        lib.smp_synth_free(s)
+
+
+def test_ksp_midi_object_by_track_token(lib):
+    """by_track(track) addresses all MIDI-object events on that track for marks, parameters and removal."""
+    source = """{ Compiled on test }
+on init
+  declare $id1 := 0
+  declare $id2 := 0
+  declare $ok := 0
+  mf_set_buffer_size(16)
+  $id1 := mf_insert_event(0, 10, $MIDI_COMMAND_NOTE_ON, 60, 100)
+  $id2 := mf_insert_event(1, 20, $MIDI_COMMAND_NOTE_ON, 62, 100)
+  mf_set_mark(by_track(1), $MARK_1, 1)
+  if (mf_get_mark($id1, $MARK_1) = 0 and mf_get_mark($id2, $MARK_1) = 1)
+    $ok := $ok + 1
+  end if
+  mf_set_event_par(by_track(0), $EVENT_PAR_NOTE_LENGTH, 77)
+  if (mf_get_event_par($id1, $EVENT_PAR_NOTE_LENGTH) = 77 and mf_get_event_par(by_track(1), $EVENT_PAR_NOTE_LENGTH) = 0)
+    $ok := $ok + 1
+  end if
+  mf_remove_event(by_track(0))
+  if (mf_get_event_par($id1, $EVENT_PAR_MIDI_BYTE_1) = 0 and mf_get_event_par($id2, $EVENT_PAR_MIDI_BYTE_1) = 62)
+    $ok := $ok + 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 3
+    finally:
+        lib.smp_ksp_state_free(st)
+        lib.smp_ksp_free(p)
