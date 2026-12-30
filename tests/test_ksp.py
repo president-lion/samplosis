@@ -7,8 +7,8 @@ import soundfile as sf
 
 from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub, pchunk, loop_array,
                       k2_xml, k2_group, k2_zone, write_k2, k2path, write_k5_nkm,
-                      k42_scripted_program, k42_scripted_stream, k42_nkm_stream, k42_header, fastlz_literals,
-                      structured, fixed_array, internal_mod_blob, external_mod_blob)
+                      k42_scripted_program, k42_scripted_stream, k42_nkm_stream, k42_header, k42_standalone,
+                      fastlz_literals, structured, fixed_array, internal_mod_blob, external_mod_blob)
 from test_sf2 import sf_open, presets, regions
 from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
 
@@ -3690,12 +3690,80 @@ on note
 end on
 """
     z0 = k2_zone(0, 0, key=60, lo=0, hi=127, frames=RATE, file=k2path("", "a.wav"),
-                 loop=(12000, 36000, "until_end"), slices=[(0, 0), (1, RATE // 4), (2, 3 * RATE // 4)],
+                 loop=(12000, 36000, "until_end"),
+                 slices=[(0, 0, 1), (1, RATE // 4, 2), (2, 3 * RATE // 4, 4)],
                  loop_count=2, loop_xfade=100, loop_tuning="2.0", alt_loop=True)
     z1 = k2_zone(0, 1, key=62, frames=RATE, file=k2path("", "a.wav"))
     xml = k2_xml("K2Slices", groups=[k2_group(0, "g")], zones=[z0, z1], scripts=[script])
     p = write_k2(tmp_path / "K2Slices.nki", xml)
     x = _render(lib, p, 0, tmp_path, "k2_slices", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_k42_compact_zone_slices(lib, tmp_path):
+    """Kontakt 4.2 compact zones carry the same 0x35 slice marker table (8-byte entries when version <= 0x93)."""
+    n = RATE
+    write_wav(tmp_path / "a.wav", sine(n, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $z
+  $z := get_zone_id(0)
+  if (num_slices_zone($z) = 3 and zone_slice_start($z,0) = 0 and zone_slice_start($z,1) = 250000 and zone_slice_start($z,2) = 750000)
+    $ok := $ok + 1
+  end if
+  if (zone_slice_length($z,0) = 250000 and zone_slice_length($z,1) = 500000 and zone_slice_length($z,2) = 250000)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 2)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,60000)
+  end if
+end on
+"""
+    slices = _k5_slice_chunk([0, RATE // 4, 3 * RATE // 4, RATE], zone_ver=0x93)
+    stream = k42_scripted_stream(
+        "CompactSlices", groups=[(group_pub("g"), b"")],
+        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=0, version=0x93),
+                pchunk(0x39, loop_array(0)) + slices)],
+        files=["a.wav"], source=script)
+    p = tmp_path / "CompactSlices.nki"
+    p.write_bytes(k42_standalone(stream))
+    x = _render(lib, p, 0, tmp_path, "k42_slices", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_find_zone_matches_zone_name(lib, tmp_path):
+    """find_zone matches the K2 XML zone name attribute as well as the sample file name."""
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $z
+  $z := get_zone_id(0)
+  if (find_zone("Lead Zone") = $z)
+    $ok := $ok + 1
+  end if
+  if (find_zone("a.wav") = $z)
+    $ok := $ok + 1
+  end if
+  if (find_zone("No Such Zone") = -1)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 3)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,60000)
+  end if
+end on
+"""
+    z = k2_zone(0, 0, key=60, lo=0, hi=127, frames=RATE // 2, file=k2path("", "a.wav"), name="Lead Zone")
+    xml = k2_xml("ZoneNames", groups=[k2_group(0, "g")], zones=[z], scripts=[script])
+    p = write_k2(tmp_path / "ZoneNames.nki", xml)
+    x = _render(lib, p, 0, tmp_path, "zone_names", secs=0.12, events="midi 144 60 100 0\n")
     assert _rms(x) > 0.01
 
 
@@ -4191,6 +4259,72 @@ end on
     xml = xml.replace("<Groups>", fx + "<Groups>")
     p = write_k2(tmp_path / "OldFX.nki", xml.encode("utf-8"))
     x = _render(lib, p, 0, tmp_path, "old_xml_fx", secs=0.18,
+                events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.02
+
+
+def test_old_xml_effect_classes_restore(lib, tmp_path):
+    """K2 XML K2_Effect entries beyond Send Levels (filter, gainer, stereo, inverter, compressor, lo-fi) restore
+    their effect types and parameters like modern saved FX."""
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,0,$NI_INSERT_BUS) = $EFFECT_TYPE_FILTER)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_CUTOFF,-1,0,$NI_INSERT_BUS) = 500000 and get_engine_par($ENGINE_PAR_RESONANCE,-1,0,$NI_INSERT_BUS) = 250000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,1,$NI_INSERT_BUS) = $EFFECT_TYPE_GAINER and get_engine_par($ENGINE_PAR_GN_GAIN,-1,1,$NI_INSERT_BUS) = 750000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,2,$NI_INSERT_BUS) = $EFFECT_TYPE_STEREO and get_engine_par($ENGINE_PAR_STEREO,-1,2,$NI_INSERT_BUS) = 1000000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,3,$NI_INSERT_BUS) = $EFFECT_TYPE_COMPRESSOR and get_engine_par($ENGINE_PAR_RATIO,-1,3,$NI_INSERT_BUS) = 400000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,4,$NI_INSERT_BUS) = $EFFECT_TYPE_LOFI and get_engine_par($ENGINE_PAR_BITS,-1,4,$NI_INSERT_BUS) = 600000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,5,$NI_INSERT_BUS) = $EFFECT_TYPE_INVERTER and get_engine_par($ENGINE_PAR_PHASE_INVERT,-1,5,$NI_INSERT_BUS) = 1)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 7)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,60000)
+  end if
+end on
+"""
+    def eff(slot, inner):
+        return ('<K2_Effect index="%d" version="0.50"><V name="routersOpen" value="no"/>'
+                '<V name="classID" value="1"/><V name="bypass" value="no"/>'
+                '<V name="outLevel" value="1"/><V name="outLevelDry" value="1"/>%s</K2_Effect>'
+                % (slot, inner))
+    fx = ('<ProgramInsertFX>'
+          + eff(0, '<Filter version="0.70"><V name="type" value="lp2pole"/>'
+                    '<V name="cutoff" value="0.5"/><V name="resonance" value="0.25"/></Filter>')
+          + eff(1, '<Gainer version="0.50"><V name="gain" value="0.75"/></Gainer>')
+          + eff(2, '<Stereo version="0.70"><V name="spread" value="1.0"/><V name="pan" value="0.0"/>'
+                    '<V name="pseudo" value="no"/></Stereo>')
+          + eff(3, '<Compressor version="0.60"><V name="model" value="classic"/>'
+                    '<V name="threshold" value="0.5"/><V name="ratio" value="0.4"/>'
+                    '<V name="attack" value="0.3"/><V name="release" value="0.4"/>'
+                    '<V name="stereoLink" value="yes"/></Compressor>')
+          + eff(4, '<LoFi version="0.60"><V name="bits" value="0.6"/><V name="downSample" value="0.5"/>'
+                    '<V name="noiseLevel" value="0.1"/><V name="noiseColor" value="0.2"/></LoFi>')
+          + eff(5, '<Inverter version="0.60"><V name="phase" value="yes"/><V name="panorama" value="no"/></Inverter>')
+          + '</ProgramInsertFX>')
+    xml = k2_xml("OldFXClasses", groups=[k2_group(0, "g")],
+                 zones=[k2_zone(0, 0, key=60, lo=0, hi=127, root=60, frames=RATE // 2,
+                                file=k2path("", "a.wav"))],
+                 scripts=[script]).decode("utf-8")
+    xml = xml.replace("<Groups>", fx + "<Groups>")
+    p = write_k2(tmp_path / "OldFXClasses.nki", xml.encode("utf-8"))
+    x = _render(lib, p, 0, tmp_path, "old_xml_fx_classes", secs=0.18,
                 events="midi 144 60 100 0\n")
     assert _rms(x) > 0.02
 
@@ -4704,6 +4838,30 @@ def test_scripted_nki_filter_envelope_and_external_cutoff_modulators(lib, tmp_pa
     up_r = _rms(up[int(0.03 * OUT):int(0.18 * OUT)])
     down_r = _rms(down[int(0.03 * OUT):int(0.18 * OUT)])
     assert up_r > 0.01 and up_r > down_r * 2.5, (up_r, down_r)
+
+
+def test_nki_cc_envelope_time_modulation_uses_kontakt_curve(lib, tmp_path):
+    """A CC on ahdsr_decay follows Kontakt's cubic log-knob curve: CC 127 keeps the base decay time while CC 0
+    collapses it, not adding a fixed number of seconds."""
+    inst = tmp_path / "CCEnv" / "Instruments"
+    inst.mkdir(parents=True)
+    n = RATE
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    env = internal_mod_blob(attack=0, hold=0, decay=1000, sustain=0, release=100, target="volume",
+                            source_name="ENV_AHDSR", source_index=2)
+    cc = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(4, "ahdsr_decay", 1.0, cc=16, name="CC_DECAY"))]))
+    nki = write_k5_nki(inst / "CCEnv.nki", name="CCEnv",
+                       groups=[(group_pub("G0"), pchunk(0x3B, fixed_array([(0, 0x0D, env)])) + cc)],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"])
+    up = _render(lib, nki, 0, tmp_path, "cc_env_up", secs=0.55,
+                 events="midi 176 16 127 0\nmidi 144 60 100 0\n")
+    down = _render(lib, nki, 0, tmp_path, "cc_env_dn", secs=0.55,
+                   events="midi 176 16 0 0\nmidi 144 60 100 0\n")
+    w = slice(int(0.18 * OUT), int(0.5 * OUT))
+    ur = _rms(up[w]); dr = _rms(down[w])
+    assert ur > 0.004 and ur > dr * 3.0, (ur, dr)
 
 
 def test_ksp_note_expressions_and_ump_per_note_controllers_shape_voices(lib, tmp_path):

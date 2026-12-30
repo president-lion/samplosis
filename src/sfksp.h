@@ -287,7 +287,7 @@ typedef struct {
 #define KSP_MAX_GROUP_CCVOL 16
 typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
 typedef struct { int par, group, slot, bus; double val; char *ir; } KspEpInit;
-typedef struct { int start, end; } KspSlice;
+typedef struct { int start, end; uint32_t flags; } KspSlice;
 typedef struct {
   int group, low_key, high_key, low_velo, high_velo, root_key;
   int fade_low_key, fade_high_key, fade_low_velo, fade_high_velo;
@@ -321,6 +321,7 @@ typedef struct KspPart {
   uint32_t *zone_frames;                /* sample frames of each NKI zone */
   int *zone_rate;                       /* original sample rate of each zone, 0 unknown */
   int *zone_ids;                        /* Kontakt zone id of each NKI zone */
+  char **zone_names;                    /* zone names (old XML name attribute), NULL when unnamed */
   int *zone_map; int zone_map_n;        /* Kontakt zone id -> internal zone index */
   KspZoneMeta *zone_meta;               /* nzones base zone parameters, slices and loops */
   KspSlice *slices; int nslices;

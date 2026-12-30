@@ -82,7 +82,7 @@ enum { NKIM_T_VOLUME = 1, NKIM_T_PITCH, NKIM_T_CUTOFF, NKIM_T_PAN, NKIM_T_INTENS
        NKIM_T_AHDSR_ATTACK, NKIM_T_AHDSR_HOLD, NKIM_T_AHDSR_DECAY, NKIM_T_AHDSR_SUSTAIN,
        NKIM_T_AHDSR_RELEASE };
 enum { NKIM_S_ENV = 1, NKIM_S_LFO, NKIM_S_VELOCITY, NKIM_S_CC, NKIM_S_KEYPOS, NKIM_S_PITCHBEND,
-       NKIM_S_RELEASE };
+       NKIM_S_RELEASE, NKIM_S_CONSTANT };
 typedef struct {
   int target, source, env_kind;         /* env_kind: 0 AHDSR, 1 AHD, 2 DBD */
   double intensity;                     /* signed */
@@ -116,6 +116,7 @@ typedef struct {
 
 typedef struct {
   int group, sample, id;                /* id: Kontakt's persistent zone id (KSP zone functions use it) */
+  char name[128];                       /* zone name (old XML name attribute), empty when unnamed */
   int lokey, hikey, lovel, hivel, root;
   int fade_lok, fade_hik, fade_lov, fade_hiv;
   float volume, pan, tune;              /* zone values: linear volume, pan -1..1, tune ratio */
@@ -330,7 +331,7 @@ static int nki_add_lfo_mod(NkiGroup *g, int target, double intensity, const uint
   if (!b2 || b2n < 29) return 0;
   wave = (int)le32p(b2 + 9); delay = lef32p(b2 + 13); freq = lef32p(b2 + 17); phase = lef32p(b2 + 25);
   if (!isfinite(delay) || !isfinite(freq) || !isfinite(phase)) return 0;
-  if (wave < 0 || wave > 3) return 0;          /* Kontakt's random LFO has no SFZ wave yet */
+  if (wave < 0 || wave > 4) return 0;          /* sine/square/triangle/saw/random */
   m = nki_add_mod(g);
   if (!m) return 0;
   m->target = target; m->source = NKIM_S_LFO; m->intensity = intensity;
@@ -345,12 +346,11 @@ static void nki_handle_internal_mod(Nki *n, NkiGroup *g, const char *target_s, i
   int inverted = (flags & 2) != 0;
   double si = inverted ? -intensity : intensity;
   int dbd, ahd;
-  if (!isfinite(intensity)) return;
+  if (!isfinite(intensity) || intensity == 0) return;
   if (!target) {
     if (source_index == 0 || source_index == 2) n->ig_other_env = 1; else n->ig_other_mod = 1;
     return;
   }
-  if (intensity == 0) return;
   dbd = nki_has_ci(source_name, "DBD");
   ahd = dbd ? 0 : (nki_has_ci(source_name, "AHD") && !nki_has_ci(source_name, "AHDSR"));
   if (source_index == 0 || source_index == 2) {
@@ -395,6 +395,7 @@ static int nki_ext_source(int stype) {
   if (stype == 4) return NKIM_S_CC;
   if (stype == 5) return NKIM_S_KEYPOS;
   if (stype == 8) return NKIM_S_RELEASE;
+  if (stype == 9) return NKIM_S_CONSTANT;      /* Constant source (KSP drives its target intensity) */
   return 0;
 }
 static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, int stype, int cc,
@@ -404,8 +405,16 @@ static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, i
   int inverted = (flags & 2) != 0;
   double si = inverted ? -intensity : intensity;
   NkiMod *m;
-  if (!isfinite(intensity)) return;
+  if (!isfinite(intensity) || intensity == 0) return;   /* a zero-intensity modulator does nothing */
   if (!target || !src) { n->ig_other_mod = 1; return; }
+  if (src == NKIM_S_CONSTANT) {
+    if (target == NKIM_T_VOLUME || target == NKIM_T_PAN || target == NKIM_T_CUTOFF) {
+      m = nki_add_mod(g);
+      if (!m) return;
+      m->target = target; m->source = src; m->intensity = si;
+    } else n->ig_other_mod = 1;
+    return;
+  }
   if (target == NKIM_T_VOLUME) {
     if (src == NKIM_S_VELOCITY) {
       g->has_velvol = 1; g->velvol = si > 0 ? nki_clampd(si, 0, 1) : 0;
@@ -421,7 +430,6 @@ static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, i
     } else n->ig_other_mod = 1;
     return;
   }
-  if (intensity == 0) return;
   if (target == NKIM_T_PITCH) {
     if (src == NKIM_S_PITCHBEND) {
       int semis = (int)floor(si * 12.0 + (si >= 0 ? 0.5 : -0.5));
@@ -450,7 +458,7 @@ static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, i
     return;
   }
   if (target >= NKIM_T_AHDSR_ATTACK && target <= NKIM_T_AHDSR_RELEASE) {
-    if (src == NKIM_S_CC && cc >= 0 && cc < 128) {
+    if (src == NKIM_S_CC || src == NKIM_S_VELOCITY || src == NKIM_S_KEYPOS) {
       m = nki_add_mod(g);
       if (!m) return;
       m->target = target; m->source = src; m->intensity = si; m->cc = cc;
@@ -544,29 +552,60 @@ static void nki_parse_internal_blocks(Nki *n, NkiGroup *g, const uint8_t *b1, si
   for (i = 0; i < np && i < 16; i++)
     nki_handle_internal_mod(n, g, params[i].target, src_idx, params[i].intensity, params[i].flags, source, b2, n2);
 }
+/* After an external modulator's target, intensity and description are 0..2 unknown bytes, then the modulation
+   shaper (0 none, 1 a 128-step table, 2 a curve), then 0..1 unknown byte and the source: an ASCII name, u32 1,
+   u32 source type and, for a MIDI CC, its controller byte. */
+static int nki_parse_ext_source(const uint8_t *b, size_t n, size_t p, char *src, size_t scap,
+                                int *stype, int *cc, const uint8_t **table) {
+  int unk, extra;
+  for (unk = 0; unk <= 2; unk++) {
+    size_t o = p + (size_t)unk, next;
+    const uint8_t *tbl = NULL;
+    if (o >= n) continue;
+    if (b[o] == 0) next = o + 1;
+    else if (b[o] == 1) {
+      if (o + 2 + 512 > n) continue;
+      if (b[o + 1]) tbl = b + o + 2;
+      next = o + 2 + 512;
+    } else if (b[o] == 2) {
+      size_t cnt;
+      if (o + 3 > n) continue;
+      cnt = b[o + 2];
+      if (o + 3 + cnt * 12 > n) continue;
+      next = o + 3 + cnt * 12;
+    } else continue;
+    for (extra = 0; extra <= 1; extra++) {
+      size_t q = next + (size_t)extra, nx;
+      uint32_t one, st;
+      if (q + 10 > n) continue;
+      if (!nki_ascii_at(b, n, q, src, scap, &nx) || nx == q + 4 || nx + 8 > n) continue;
+      one = le32p(b + nx); st = le32p(b + nx + 4);
+      if (one != 1 || st > 16) continue;
+      *stype = (int)st;
+      *cc = st == 4 && nx + 9 <= n ? b[nx + 8] : -1;
+      if (table) *table = tbl;
+      return 1;
+    }
+  }
+  return 0;
+}
 static void nki_parse_external_block(Nki *n, NkiGroup *g, const uint8_t *blk, size_t size) {
-  char target[64];
+  char target[64], desc[64], src[64];
   float inten;
   int flags, stype = -1, cc = -1;
-  size_t p, i, src_off = (size_t)-1;
+  size_t p, q;
   const uint8_t *curve = NULL;
   if (!blk || size < 13 || le32p(blk) < 1) return;
   if (!nki_ascii_at(blk, size, 4, target, sizeof target, &p) || p + 9 > size) return;
   inten = lef32p(blk + p); flags = blk[p + 6];
   p += 9;
-  for (i = p; i + 10 <= size; i++) {
-    size_t nx;
-    uint32_t one, st;
-    if (!nki_ascii_at(blk, size, i, NULL, 0, &nx) || nx == i + 4 || nx + 8 > size) continue;
-    one = le32p(blk + nx); st = le32p(blk + nx + 4);
-    if (one != 1 || st > 16) continue;
-    src_off = i; stype = (int)st;
-    if (st == 4 && nx + 9 <= size) cc = blk[nx + 8];
-    break;
+  if (!isfinite(inten) || inten == 0) return;     /* no effect, even when its source is unknown */
+  if (p + 4 <= size && le32p(blk + p) == 0xFFFFFFFFu) p += 4;   /* no description */
+  else if (nki_ascii_at(blk, size, p, desc, sizeof desc, &q)) p = q;
+  if (!nki_parse_ext_source(blk, size, p, src, sizeof src, &stype, &cc, &curve)) {
+    n->ig_other_mod = 1; return;
   }
-  if (src_off == (size_t)-1) { n->ig_other_mod = 1; return; }
-  if (stype == 4 && src_off >= 512 + 18) curve = blk + src_off - 512;
-  nki_handle_external_mod(n, g, target, stype, cc, inten, flags, curve);
+  nki_handle_external_mod(n, g, target, stype, cc, inten, flags, stype == 4 ? curve : NULL);
 }
 
 static char *nki_dup(const char *s) {
@@ -1028,12 +1067,19 @@ static void nki_ccvol_opcode(SfzBuild *b, const NkiGroup *g) {
 }
 
 /* group modulators as SFZ flex envelopes, LFOs and controller/velocity/key modulation opcodes */
-static void nki_emit_mods(SfzBuild *b, const NkiGroup *g) {
+static void nki_emit_mods(SfzBuild *b, const NkiGroup *g, int script) {
   int i, eg = 0, lfo = 0;
+  double cgain = 1.0, cpan = 0.0, ccents = 0.0;
   char nm[64];
   if (!g) return;
   for (i = 0; i < g->nmods; i++) {
     const NkiMod *m = &g->mods[i];
+    if (m->source == NKIM_S_CONSTANT) {
+      if (m->target == NKIM_T_VOLUME) cgain *= nki_clampd(1.0 - m->intensity, 0.0, 4.0);
+      else if (m->target == NKIM_T_PAN) cpan += nki_clampd(m->intensity, -1.0, 1.0) * 100.0;
+      else if (m->target == NKIM_T_CUTOFF) ccents += nki_clampd(-m->intensity * 12000.0, -12000.0, 12000.0);
+      continue;
+    }
     if (m->source == NKIM_S_ENV) {
       double depth, times[4], levels[4];
       int points, sustain, cv, j;
@@ -1071,7 +1117,7 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g) {
       snprintf(nm, sizeof nm, "eg%d_sustain", eg); nki_opi(b, nm, sustain);
     } else if (m->source == NKIM_S_LFO) {
       double depth = 0, db = 0;
-      int swwave;
+      int swwave = 1;
       if (m->target == NKIM_T_PITCH) depth = m->intensity * 1200.0;
       else if (m->target == NKIM_T_CUTOFF) depth = m->intensity * 12000.0;
       else if (m->target == NKIM_T_PAN) depth = m->intensity * 100.0;
@@ -1086,15 +1132,21 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g) {
       if (!isfinite(m->lfo_freq) || m->lfo_freq <= 0) continue;
       if (!isfinite(depth) || fabs(depth) < 1e-9 || lfo >= SMP_FLEX_MAX) continue;
       lfo++;
-      switch (m->lfo_wave) {
-        case 0: swwave = 1; break;             /* sine */
-        case 1: swwave = 3; break;             /* square */
-        case 2: swwave = 0; break;             /* triangle */
-        case 3: swwave = 7; break;             /* sawtooth down */
-        default: swwave = 1; break;
+      if (m->lfo_wave != 4) {
+        switch (m->lfo_wave) {
+          case 0: swwave = 1; break;             /* sine */
+          case 1: swwave = 3; break;             /* square */
+          case 2: swwave = 0; break;             /* triangle */
+          case 3: swwave = 7; break;             /* sawtooth down */
+          default: swwave = 1; break;
+        }
       }
       snprintf(nm, sizeof nm, "lfo%d_freq", lfo); nki_opd(b, nm, m->lfo_freq);
-      snprintf(nm, sizeof nm, "lfo%d_wave", lfo); nki_opi(b, nm, swwave);
+      if (m->lfo_wave == 4) {
+        snprintf(nm, sizeof nm, "lfo%d_samplosis_random", lfo); nki_opi(b, nm, 1);
+      } else {
+        snprintf(nm, sizeof nm, "lfo%d_wave", lfo); nki_opi(b, nm, swwave);
+      }
       if (m->lfo_delay > 0) { snprintf(nm, sizeof nm, "lfo%d_delay", lfo); nki_opd(b, nm, m->lfo_delay); }
       if (m->lfo_phase > 0) { snprintf(nm, sizeof nm, "lfo%d_phase", lfo); nki_opd(b, nm, m->lfo_phase); }
       if (m->target == NKIM_T_VOLUME) {
@@ -1131,20 +1183,31 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g) {
           }
           break;
         case NKIM_T_AHDSR_ATTACK: case NKIM_T_AHDSR_HOLD: case NKIM_T_AHDSR_DECAY:
-        case NKIM_T_AHDSR_SUSTAIN: case NKIM_T_AHDSR_RELEASE:
+        case NKIM_T_AHDSR_SUSTAIN: case NKIM_T_AHDSR_RELEASE: {
+          const char *stg = m->target == NKIM_T_AHDSR_ATTACK ? "attack" :
+                            m->target == NKIM_T_AHDSR_HOLD ? "hold" :
+                            m->target == NKIM_T_AHDSR_DECAY ? "decay" :
+                            m->target == NKIM_T_AHDSR_SUSTAIN ? "sustain" : "release";
           if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
-            const char *stg = m->target == NKIM_T_AHDSR_ATTACK ? "attack" :
-                              m->target == NKIM_T_AHDSR_HOLD ? "hold" :
-                              m->target == NKIM_T_AHDSR_DECAY ? "decay" :
-                              m->target == NKIM_T_AHDSR_SUSTAIN ? "sustain" : "release";
-            double amt = m->target == NKIM_T_AHDSR_SUSTAIN ? m->intensity * 100.0 : m->intensity * 15.0;
-            snprintf(nm, sizeof nm, "ampeg_%s_oncc%d", stg, m->cc);
-            nki_opd(b, nm, amt);
+            snprintf(nm, sizeof nm, "samplosis_ktime_%s_cc%d", stg, m->cc);
+            nki_opd(b, nm, m->intensity);
+          } else if (m->source == NKIM_S_VELOCITY) {
+            snprintf(nm, sizeof nm, "samplosis_ktime_%s_vel", stg);
+            nki_opd(b, nm, m->intensity);
+          } else if (m->source == NKIM_S_KEYPOS) {
+            snprintf(nm, sizeof nm, "samplosis_ktime_%s_key", stg);
+            nki_opd(b, nm, m->intensity);
           }
           break;
+        }
         default: break;
       }
     }
+  }
+  if (!script) {
+    if (fabs(cgain - 1.0) > 1e-9) nki_opd(b, "amplitude", nki_clampd(cgain, 0.0, 4.0) * 100.0);
+    if (fabs(cpan) > 1e-9) nki_opd(b, "samplosis_const_pan", nki_clampd(cpan, -200.0, 200.0));
+    if (fabs(ccents) > 1e-9) nki_opd(b, "samplosis_const_cutoff", nki_clampd(ccents, -12000.0, 12000.0));
   }
 }
 
@@ -1200,7 +1263,7 @@ static int nki_feed_raw(SfzBuild *b, Nki *n, int script) {
       nki_opi(b, "bend_down", -cents);
     }
     if (!script) nki_ccvol_opcode(b, g);
-    nki_emit_mods(b, g);
+    nki_emit_mods(b, g, script);
     for (i = 0; i < n->nz; i++) {
       const NkiZone *z = &n->z[i];
       const NkiSample *s;
@@ -1844,6 +1907,7 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
   if (!z) return;
   z->group = group_pos;
   z->sample = sid;
+  { const char *zn = kx_attr(d, ze, "name"); if (zn) nki_copy(z->name, sizeof z->name, zn); }
   z->root = kx_i(d, pars, "rootKey", 60);
   z->lokey = kx_i(d, pars, "lowKey", 0); z->hikey = kx_i(d, pars, "highKey", 127);
   z->lovel = kx_i(d, pars, "lowVelocity", 0); z->hivel = kx_i(d, pars, "highVelocity", 127);
@@ -1874,10 +1938,11 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
   {
     int sl = kx_child(d, ze, "Slices");
     if (sl >= 0) {
-      struct K2SliceEnt { int idx, pos; } *ent = NULL;
+      struct K2SliceEnt { int idx, pos; uint32_t flags; } *ent = NULL;
       int nent = 0, capent = 0, c, i, j;
       for (c = d->el[sl].first_child; c >= 0; c = d->el[c].next) {
         int idx, pos = 0, p, pars, have_pos = 0;
+        uint32_t flags = 0;
         static const char *pos_names[] = { "pos", "position", "start", "sampleStart" };
         if (strcmp(kx_ename(d, c), "Slice")) continue;
         pars = kx_child(d, c, "Parameters");
@@ -1889,10 +1954,18 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
           if (kx_num(v, &dv)) { pos = (int)floor(dv + (dv >= 0 ? 0.5 : -0.5)); have_pos = 1; }
         }
         if (!have_pos) continue;
+        {
+          const char *fv = kx_v(d, c, "flags");
+          double fvd;
+          if (!fv && pars >= 0) fv = kx_v(d, pars, "flags");
+          if (!fv) fv = kx_attr(d, c, "flags");
+          if (fv && kx_num(fv, &fvd))
+            flags = (uint32_t)(int32_t)floor(fvd + (fvd >= 0 ? 0.5 : -0.5));
+        }
         idx = kx_ai(d, c, "index", -1000000);
         if (idx <= -1000000) idx = kx_i(d, c, "index", kx_i(d, pars >= 0 ? pars : c, "index", nent));
         if (!nki_grow((void **)&ent, &capent, nent + 1, sizeof *ent)) break;
-        ent[nent].idx = idx; ent[nent].pos = pos; nent++;
+        ent[nent].idx = idx; ent[nent].pos = pos; ent[nent].flags = flags; nent++;
       }
       for (i = 1; i < nent; i++) {
         struct K2SliceEnt e = ent[i];
@@ -1907,6 +1980,7 @@ static void k2_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
           if (end < start) end = start;
           n->slices[n->nslices].start = start;
           n->slices[n->nslices].end = end;
+          n->slices[n->nslices].flags = ent[i].flags;
           n->nslices++;
         }
         z->nslices = nent;
@@ -1923,6 +1997,7 @@ static int nki_xml_source_stype(const char *src) {
   if (!_stricmp(src, "midiCC") || !_stricmp(src, "midicc")) return 4;
   if (!_stricmp(src, "keyPosition") || !_stricmp(src, "keyposition") || !_stricmp(src, "keyPos")) return 5;
   if (!_stricmp(src, "releaseTrigger") || !_stricmp(src, "releaseTriggerCounter")) return 8;
+  if (!_stricmp(src, "constant")) return 9;
   return -1;
 }
 static int nki_xml_lfo_wave(const char *type) {
@@ -2004,7 +2079,7 @@ static void k2_parse_target_env(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
       int wave = nki_xml_lfo_wave(wavetype);
       NkiMod *m;
       if (intensity == 0) continue;
-      if (wave < 0 || wave > 3) { n->ig_other_mod = 1; continue; }
+      if (wave < 0 || wave > 4) { n->ig_other_mod = 1; continue; }
       if (!freqs) freqs = kx_v(d, lfo, "frequency");
       if (!kx_num(freqs, &freq)) freq = kx_d(d, lfo, "frequency", -1);
       if (!(freq > 0)) continue;
@@ -2060,33 +2135,202 @@ static void k2_parse_scripts(Nki *n, const KxDoc *d, int prg) {
   }
 }
 
-/* K2 XML saved effect racks: ProgramInsertFX/ProgramSendFX/ProgramMainFX hold K2_Effect entries. The old
-   Send Levels effect (classID 0, or any K2_Effect with a SendLevels block) maps to KSP Send Levels; other
-   effect classes have no known XML schema and are left alone. */
+/* K2 XML saved effect racks: ProgramInsertFX/ProgramSendFX/ProgramMainFX hold K2_Effect entries. Its child
+   element names the effect (SendLevels, Filter, Gainer, Compressor, ...) and its V tags carry the parameters. */
+static int k2_fx_version(const KxDoc *d, int e) {
+  const char *v = kx_v(d, e, "version");
+  if (!v) v = kx_attr(d, e, "version");
+  if (!v) return 0;
+  { unsigned maj = 0, min = 0; if (sscanf(v, "%x.%x", &maj, &min) == 2) return (int)((maj << 8) | (min & 0xff)); }
+  return 0;
+}
+static int k2_fx_bool(const KxDoc *d, int e, const char *nm, int def) {
+  const char *v = kx_v(d, e, nm);
+  if (!v) return def;
+  return !_stricmp(v, "yes") || !_stricmp(v, "true") || atoi(v) != 0;
+}
+static double k2_fx_norm(const KxDoc *d, int e, const char *nm, double def) {
+  double v = kx_d(d, e, nm, def);
+  return nki_clampd(v, 0.0, 1.0) * 1000000.0;
+}
+static int k2_fx_filter_kind(const char *t) {
+  if (!t) return 12;
+  if (!_stricmp(t, "lp1pole")) return 10;
+  if (!_stricmp(t, "hp1pole")) return 11;
+  if (!_stricmp(t, "lp2pole")) return 12;
+  if (!_stricmp(t, "hp2pole")) return 13;
+  if (!_stricmp(t, "bp2pole")) return 18;
+  if (!_stricmp(t, "lp4pole")) return 14;
+  if (!_stricmp(t, "hp4pole")) return 15;
+  if (!_stricmp(t, "bp4pole")) return 19;
+  if (!_stricmp(t, "br4pole")) return 22;
+  return 12;
+}
 static void k2_parse_effect(Nki *n, const KxDoc *d, int e, int rack, int defslot, int group) {
+  static const char *const names[] = {
+    "SendLevels", "Filter", "Gainer", "Inverter", "Stereo", "Compressor", "Limiter", "LoFi",
+    "Distortion", "Skreamer", "Rotator", "Twang", "Cabinet", "Shaper", "Dyx", "Chorus", "Flanger",
+    "Phaser", "Reverb", "Delay", "IRC", "SurroundPanner", NULL
+  };
   int slot = kx_ai(d, e, "index", defslot);
   int cls = kx_i(d, e, "classID", -1);
   int bypass = kx_yes(d, e, "bypass", 0);
-  int send = kx_child(d, e, "SendLevels");
-  int bus_arg = rack == 0 ? KSP_NI_INSERT_BUS : rack == 1 ? KSP_NI_SEND_BUS :
-                rack == 2 ? KSP_NI_MAIN_BUS : -1;
-  int out_par = rack == 1 ? KSP_EP_SEND_OUTPUT_GAIN : KSP_EP_INSERT_OUTPUT_GAIN;
+  int child = -1, kind = KSP_EFX_SEND_LEVELS, i, fi, bus_arg, out_par;
+  const char *kn = NULL;
   if (slot < 0 || slot >= 8) return;
-  if (send < 0 && cls != 0) return;
-  nki_add_init_ep(n, KSP_EP_EFFECT_TYPE, (double)KSP_EFX_SEND_LEVELS, group, slot, bus_arg);
-  if (send >= 0) {
-    int i;
-    for (i = 0; i < 8; i++) {
-      char nm[24]; double v;
-      snprintf(nm, sizeof nm, "level_%d", i);
-      v = kx_d(d, send, nm, 1.0);
-      nki_add_init_ep(n, KSP_EP_SENDLEVEL0 + i, nki_clampd(v, 0.0, 1.0) * 1000000.0, group, slot, bus_arg);
-    }
+  for (i = 0; names[i]; i++) {
+    int c = kx_child(d, e, names[i]);
+    if (c >= 0) { child = c; kn = names[i]; break; }
   }
+  if (!kn) {
+    if (cls == 0) { kind = KSP_EFX_SEND_LEVELS; kn = "SendLevels"; }
+    else return;
+  }
+  if (!strcmp(kn, "SendLevels")) kind = KSP_EFX_SEND_LEVELS;
+  else if (!strcmp(kn, "Filter")) kind = KSP_EFX_FILTER;
+  else if (!strcmp(kn, "Gainer")) kind = KSP_EFX_GAINER;
+  else if (!strcmp(kn, "Inverter")) kind = KSP_EFX_INVERTER;
+  else if (!strcmp(kn, "Stereo")) kind = KSP_EFX_STEREO;
+  else if (!strcmp(kn, "Compressor")) kind = KSP_EFX_COMPRESSOR;
+  else if (!strcmp(kn, "Limiter")) kind = KSP_EFX_LIMITER;
+  else if (!strcmp(kn, "LoFi")) kind = KSP_EFX_LOFI;
+  else if (!strcmp(kn, "Distortion")) kind = KSP_EFX_DISTORTION;
+  else if (!strcmp(kn, "Skreamer")) kind = KSP_EFX_SKREAMER;
+  else if (!strcmp(kn, "Chorus")) kind = KSP_EFX_CHORUS;
+  else if (!strcmp(kn, "Flanger")) kind = KSP_EFX_FLANGER;
+  else if (!strcmp(kn, "Phaser")) kind = KSP_EFX_PHASER;
+  else if (!strcmp(kn, "Reverb")) kind = KSP_EFX_REVERB;
+  else if (!strcmp(kn, "Delay")) kind = KSP_EFX_DELAY;
+  else if (!strcmp(kn, "IRC")) kind = KSP_EFX_IRC;
+  else kind = KSP_EFX_OTHER;
+
+  bus_arg = rack == 0 ? KSP_NI_INSERT_BUS : rack == 1 ? KSP_NI_SEND_BUS :
+            rack == 2 ? KSP_NI_MAIN_BUS : -1;
+  out_par = rack == 1 ? KSP_EP_SEND_OUTPUT_GAIN : KSP_EP_INSERT_OUTPUT_GAIN;
+  nki_add_init_ep(n, KSP_EP_EFFECT_TYPE, (double)kind, group, slot, bus_arg);
   nki_add_init_ep(n, KSP_EP_EFFECT_BYPASS, bypass ? 1.0 : 0.0, group, slot, bus_arg);
   nki_add_init_ep(n, out_par, fx_gain_param((float)kx_d(d, e, "outLevel", 1.0)), group, slot, bus_arg);
   nki_add_init_ep(n, KSP_EP_SEND_DRY_LEVEL, fx_gain_param((float)kx_d(d, e, "outLevelDry", 1.0)),
                   group, slot, bus_arg);
+  if (child < 0) return;
+  fi = k2_fx_version(d, child);
+  if (kind == KSP_EFX_SEND_LEVELS) {
+    for (i = 0; i < 8; i++) {
+      char nm[24]; double v;
+      snprintf(nm, sizeof nm, "level_%d", i);
+      v = kx_d(d, child, nm, 1.0);
+      nki_add_init_ep(n, KSP_EP_SENDLEVEL0 + i, nki_clampd(v, 0.0, 1.0) * 1000000.0, group, slot, bus_arg);
+    }
+  } else if (kind == KSP_EFX_FILTER) {
+    nki_add_init_ep(n, KSP_EP_EFFECT_SUBTYPE, (double)k2_fx_filter_kind(kx_v(d, child, "type")),
+                    group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_CUTOFF, k2_fx_norm(d, child, "cutoff", 1.0), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_RESONANCE, k2_fx_norm(d, child, "resonance", 0.0), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_GAINER) {
+    nki_add_init_ep(n, KSP_EP_GN_GAIN, k2_fx_norm(d, child, "gain", 0.5), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_INVERTER) {
+    nki_add_init_ep(n, KSP_EP_PHASE_INVERT, k2_fx_bool(d, child, "phase", 0) ? 1.0 : 0.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_LR_SWAP, k2_fx_bool(d, child, "panorama", 0) ? 1.0 : 0.0, group, slot, bus_arg);
+  } else if (kind == KSP_EFX_STEREO) {
+    double sp = kx_d(d, child, "spread", 0.0);
+    nki_add_init_ep(n, KSP_EP_STEREO, nki_clampd(500000.0 + sp * 500000.0, 0.0, 1000000.0),
+                    group, slot, bus_arg);
+  } else if (kind == KSP_EFX_COMPRESSOR) {
+    const char *model = kx_v(d, child, "model");
+    int mt = model && !_stricmp(model, "pro") ? 2 : model && !_stricmp(model, "enhanced") ? 1 : 0;
+    double th = kx_d(d, child, "threshold", 0.5), db;
+    if (fi > 0 && fi < 0x70 && th > 0) db = 6.0 * log2(th); else db = th;
+    nki_add_init_ep(n, KSP_EP_COMP_THRESHOLD,
+                    nki_clampd((db + 60.0) / 60.0, 0.0, 1.0) * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_COMP_RATIO, k2_fx_norm(d, child, "ratio", 0.3), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_COMP_ATTACK, k2_fx_norm(d, child, "attack", 0.3), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_COMP_RELEASE, k2_fx_norm(d, child, "release", 0.3), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_COMP_TYPE, (double)mt, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_COMP_LINK, k2_fx_bool(d, child, "stereoLink", 1) ? 1.0 : 0.0,
+                    group, slot, bus_arg);
+  } else if (kind == KSP_EFX_LIMITER) {
+    double g = kx_d(d, child, "inGain", 0.5), db;
+    if (fi > 0 && fi < 0x60 && g > 0) db = 6.0 * log2(g); else db = g;
+    nki_add_init_ep(n, KSP_EP_LIM_IN_GAIN,
+                    nki_clampd((db / 18.0 + 1.0) * 0.5, 0.0, 1.0) * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_LIM_RELEASE, k2_fx_norm(d, child, "rlsTime", 0.3), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_LOFI) {
+    nki_add_init_ep(n, KSP_EP_LOFI_BITS, k2_fx_norm(d, child, "bits", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_FREQUENCY, k2_fx_norm(d, child, "downSample", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_AMP_NOISE, k2_fx_norm(d, child, "noiseLevel", 0.0), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_AMP_NOISECOLOR, k2_fx_norm(d, child, "noiseColor", 0.0), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_DISTORTION) {
+    const char *t = kx_v(d, child, "type");
+    nki_add_init_ep(n, KSP_EP_DRIVE, k2_fx_norm(d, child, "drive", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_SHAPE, k2_fx_norm(d, child, "damping", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_SHAPE_TYPE, t && !_stricmp(t, "transistor") ? 1.0 : 0.0, group, slot, bus_arg);
+  } else if (kind == KSP_EFX_SKREAMER) {
+    nki_add_init_ep(n, KSP_EP_AMP_TONE, k2_fx_norm(d, child, "tone", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_AMP_DRIVE, k2_fx_norm(d, child, "drive", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_AMP_BASS, k2_fx_norm(d, child, "bass", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_AMP_TREBLE, k2_fx_norm(d, child, "bright", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_AMP_MIX, k2_fx_norm(d, child, "mix", 1.0), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_CHORUS) {
+    nki_add_init_ep(n, KSP_EP_CH_DEPTH, k2_fx_norm(d, child, "depth", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_CH_SPEED, k2_fx_norm(d, child, "speed", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_CH_PHASE, k2_fx_norm(d, child, "phase", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_CH_SPEED_UNIT, 0.0, group, slot, bus_arg);
+  } else if (kind == KSP_EFX_FLANGER) {
+    nki_add_init_ep(n, KSP_EP_FL_DEPTH, k2_fx_norm(d, child, "depth", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_FL_FEEDBACK, k2_fx_norm(d, child, "feedback", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_FL_SPEED, k2_fx_norm(d, child, "speed", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_FL_PHASE, k2_fx_norm(d, child, "phase", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_FL_COLOR, k2_fx_norm(d, child, "color", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_FL_SPEED_UNIT, 0.0, group, slot, bus_arg);
+  } else if (kind == KSP_EFX_PHASER) {
+    nki_add_init_ep(n, KSP_EP_PH_DEPTH, k2_fx_norm(d, child, "depth", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_PH_FEEDBACK, k2_fx_norm(d, child, "feedback", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_PH_SPEED, k2_fx_norm(d, child, "speed", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_PH_PHASE, k2_fx_norm(d, child, "phase", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_PH_SPEED_UNIT, 0.0, group, slot, bus_arg);
+  } else if (kind == KSP_EFX_DELAY) {
+    nki_add_init_ep(n, KSP_EP_DL_TIME, nki_clampd(kx_d(d, child, "time", 0.0) * 1000.0, 0.0, 1000000.0),
+                    group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_DL_TIME_UNIT, 0.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_DL_FEEDBACK, k2_fx_norm(d, child, "feedback", 0.3), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_DL_DAMPING, k2_fx_norm(d, child, "damping", 0.5), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_REVERB) {
+    nki_add_init_ep(n, KSP_EP_RV2_PREDELAY,
+                    nki_clampd(kx_d(d, child, "preDelay", 0.0) / 1000.0 / 0.25, 0.0, 1.0) * 1000000.0,
+                    group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_RV2_SIZE, k2_fx_norm(d, child, "roomsize", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_RV2_TIME, k2_fx_norm(d, child, "roomsize", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_RV_STEREO, k2_fx_norm(d, child, "stereo", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_RV_COLOUR, k2_fx_norm(d, child, "color", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_RV2_DAMPING, k2_fx_norm(d, child, "filter", 0.5), group, slot, bus_arg);
+  } else if (kind == KSP_EFX_IRC) {
+    double pred = kx_d(d, child, "preDelay", 0.0);
+    double er_len = kx_d(d, child, "lengthRatio_ER", 0.5), lr_len = kx_d(d, child, "lengthRatio_LR", 0.5);
+    double hp_er = nki_clampd((kx_d(d, child, "freqHighPass_ER", 20.0) - 20.0) / 1980.0, 0.0, 1.0);
+    double lp_er = kx_d(d, child, "freqLowPass_ER", 20000.0) > 0 ?
+                   nki_clampd(log(kx_d(d, child, "freqLowPass_ER", 20000.0) / 500.0) / log(40.0), 0.0, 1.0) : 0.0;
+    double hp_lr = nki_clampd((kx_d(d, child, "freqHighPass_LR", 20.0) - 20.0) / 1980.0, 0.0, 1.0);
+    double lp_lr = kx_d(d, child, "freqLowPass_LR", 20000.0) > 0 ?
+                   nki_clampd(log(kx_d(d, child, "freqLowPass_LR", 20000.0) / 200.0) / log(100.0), 0.0, 1.0) : 0.0;
+    nki_add_init_ep(n, KSP_EP_IRC_PREDELAY, nki_clampd(pred / 1000.0 / 0.25, 0.0, 1.0) * 1000000.0,
+                    group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_LEN_ER, nki_clampd(er_len, 0.0, 1.0) * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_LP_ER, lp_er * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_HP_ER, hp_er * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_LEN_LR, nki_clampd(lr_len, 0.0, 1.0) * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_LP_LR, lp_lr * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_HP_LR, hp_lr * 1000000.0, group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_ER_LR_BOUNDARY,
+                    k2_fx_norm(d, child, "er_lr_XPoint", 0.5), group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_REVERSE, k2_fx_bool(d, child, "reverse", 0) ? 1.0 : 0.0,
+                    group, slot, bus_arg);
+    nki_add_init_ep(n, KSP_EP_IRC_AUTO_GAIN, k2_fx_bool(d, child, "autoGain", 0) ? 1000000.0 : 0.0,
+                    group, slot, bus_arg);
+    {
+      const char *ir = kx_v(d, child, "irFile");
+      if (ir && *ir) nki_add_init_ir(n, ir, group, slot, bus_arg);
+    }
+  }
 }
 static void k2_parse_fx_rack(Nki *n, const KxDoc *d, int prg, const char *tag, int rack, int group) {
   int node = kx_child(d, prg, tag), c, i = 0;
@@ -2305,7 +2549,7 @@ static void k1_parse_intmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
     NkiMod *m;
     if (freq <= 0) freq = k1_d(d, lfo, "frequency", -1);
     if (!(freq > 0)) return;
-    if (wave < 0 || wave > 3) { n->ig_other_mod = 1; return; }
+    if (wave < 0 || wave > 4) { n->ig_other_mod = 1; return; }
     if (target_id != NKIM_T_VOLUME && target_id != NKIM_T_PITCH && target_id != NKIM_T_CUTOFF && target_id != NKIM_T_PAN) {
       n->ig_other_mod = 1; return;
     }
@@ -2403,6 +2647,7 @@ static void k1_parse_zone(Nki *n, const KxDoc *d, int ze, int group_pos) {
   if (!z) return;
   z->group = group_pos;
   z->sample = sid;
+  { const char *zn = kx_attr(d, ze, "name"); if (zn) nki_copy(z->name, sizeof z->name, zn); }
   z->root = k1_i(d, ze, "rootKey", 60);
   z->lokey = k1_i(d, ze, "lowKey", 0); z->hikey = k1_i(d, ze, "highKey", 127);
   z->lovel = k1_i(d, ze, "lowVelocity", 0); z->hivel = k1_i(d, ze, "highVelocity", 127);
@@ -4490,16 +4735,17 @@ static void k5_group(Nki *n, const KPChunk *c, const NkiGroup *inherit) {
    count (includes the end boundary), header value, then count entries of i32 position + f32 position
    (zones newer than 0x93) + u32 value.  Slices are the count-1 intervals between positions. */
 static void k5_parse_zone_slices(Nki *n, NkiZone *z, const uint8_t *b, size_t len, int zone_ver) {
-  Rd r; uint32_t u, count, i; int32_t orig, prev = 0; int have = 0; size_t eb;
+  Rd r; uint32_t u, count, i; int32_t orig, prev = 0; uint32_t prev_flags = 0; int have = 0; size_t eb;
   r.p = b; r.n = len; r.at = 0;
   if (!rd_u8(&r, &u) || u != 0) return;
   if (!rd_u16(&r, &u) || u != 0x10) return;
   if (!rd_u8(&r, &u)) return;                       /* sample flag */
   if (!rd_i32(&r, &orig)) return;                   /* original file table index */
-  if (!rd_u32(&r, &count) || count < 2 || count > 100000) return;
+  if (!rd_u32(&r, &count) || count < 1 || count > 100000) return;
   if (!rd_u32(&r, &u)) return;                      /* header value (usually the end position) */
   eb = zone_ver > 0x93 ? 12 : 8;
   if (count > (r.n - r.at) / eb) return;
+  if (count < 2) { z->slice_off = -1; z->nslices = 0; return; }
   if (!nki_grow((void **)&n->slices, &n->capslices, n->nslices + (int)count - 1, sizeof *n->slices)) return;
   z->slice_off = n->nslices;
   for (i = 0; i < count; i++) {
@@ -4510,9 +4756,10 @@ static void k5_parse_zone_slices(Nki *n, NkiZone *z, const uint8_t *b, size_t le
     if (have) {
       n->slices[n->nslices].start = prev;
       n->slices[n->nslices].end = pos;
+      n->slices[n->nslices].flags = prev_flags;
       n->nslices++;
     }
-    prev = pos; have = 1;
+    prev = pos; prev_flags = val; have = 1;
   }
   z->nslices = (int)count - 1;
   return;
@@ -5261,7 +5508,7 @@ static void snap_group_header(SfzBuild *b, Nki *n, const NkiSnap *s, int gi, dou
     nki_opi(b, "bend_up", cents); nki_opi(b, "bend_down", -cents);
   }
   nki_ccvol_opcode(b, g);
-  nki_emit_mods(b, g);
+  nki_emit_mods(b, g, 0);
 }
 
 /* a snapshot whose instrument has no script state: its groups with the snapshot's mutes, volumes and pans */
@@ -5993,10 +6240,15 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
         int max_id = -1;
         p->zone_frames = calloc((size_t)p->nzones, sizeof *p->zone_frames);
         p->zone_ids = malloc((size_t)p->nzones * sizeof *p->zone_ids);
-        if (!p->zone_frames || !p->zone_ids) { ksp_font_free(kf); return 0; }
+        p->zone_names = calloc((size_t)p->nzones, sizeof *p->zone_names);
+        if (!p->zone_frames || !p->zone_ids || !p->zone_names) { ksp_font_free(kf); return 0; }
         for (i = 0; i < p->nzones; i++) {
           p->zone_frames[i] = n->z[i].frames;
           p->zone_ids[i] = n->z[i].id;
+          if (n->z[i].name[0]) {
+            p->zone_names[i] = _strdup(n->z[i].name);
+            if (!p->zone_names[i]) { ksp_font_free(kf); return 0; }
+          }
           if (n->z[i].id > max_id) max_id = n->z[i].id;
         }
         if (max_id >= 0) {

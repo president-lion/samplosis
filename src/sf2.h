@@ -10,6 +10,11 @@
 /* generator ids used by the parser (the SF2.04 numbers) */
 enum { SF_GEN_INSTRUMENT = 41, SF_GEN_KEYRANGE = 43, SF_GEN_VELRANGE = 44, SF_GEN_SAMPLEID = 53 };
 
+/* internal SmpSfMod destination codes (above SMP_SF_NGEN) for Kontakt-style envelope time modulation: the
+   amount is the signed intensity * 1000 and the source gives the normalized 0..1 input */
+enum { SF_DEST_AMP_K_DELAY = 0x100, SF_DEST_AMP_K_ATTACK, SF_DEST_AMP_K_HOLD,
+       SF_DEST_AMP_K_DECAY, SF_DEST_AMP_K_SUSTAIN, SF_DEST_AMP_K_RELEASE };
+
 /* the number of default modulators (SF2.04 section 8.4) that start every region's instrument list */
 #define SF_NDEFMOD 10
 

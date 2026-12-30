@@ -107,13 +107,14 @@ def k2_ext_mod(source="velocity", target="volume", intensity="1.", cc=None):
 
 def k2_zone(group=0, index=0, key=60, lo=None, hi=None, vel=(0, 127), root=60, vol="1.", pan="0.", tune="1.",
             start=0, end=0, loop=None, file="", frames=0, sample_el=None, slices=None, loop_count=0,
-            loop_xfade=0, loop_tuning="1.", alt_loop=False):
+            loop_xfade=0, loop_tuning="1.", alt_loop=False, name=None):
     lo = key if lo is None else lo
     hi = key if hi is None else hi
     p = {"sampleStart": str(start), "sampleEnd": str(end), "lowVelocity": str(vel[0]), "highVelocity": str(vel[1]),
          "lowKey": str(lo), "highKey": str(hi), "rootKey": str(root), "zoneVolume": str(vol),
          "zonePan": str(pan), "zoneTune": str(tune)}
-    x = '<K2_Zone index="%d" groupIdx="%d" version="0.92"><Parameters>' % (index, group)
+    x = '<K2_Zone index="%d" groupIdx="%d" version="0.92"%s><Parameters>' % (
+        index, group, ' name="%s"' % html.escape(name, quote=True) if name else '')
     for k, v in p.items():
         x += '<V name="%s" value="%s"/>' % (k, v)
     x += '</Parameters><Loops>'
@@ -133,11 +134,15 @@ def k2_zone(group=0, index=0, key=60, lo=None, hi=None, vel=(0, 127), root=60, v
     x += '</Sample>'
     x += '<Slices>'
     for i, pos in enumerate(slices or ()):
+        flags = 0
         if isinstance(pos, tuple):
-            idx, val = pos
+            if len(pos) >= 3:
+                idx, val, flags = pos
+            else:
+                idx, val = pos
         else:
             idx, val = i, pos
-        x += '<Slice index="%d"><V name="pos" value="%d"/></Slice>' % (idx, val)
+        x += '<Slice index="%d"><V name="pos" value="%d"/><V name="flags" value="%d"/></Slice>' % (idx, val, flags)
     x += '</Slices></K2_Zone>'
     return x
 
@@ -295,11 +300,11 @@ def internal_lfo_blob(target="pitch", wave=0, freq=1.0, delay=0.0, phase=0.0, in
     return pub
 
 
-def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None, flags=0x10):
+def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None, flags=0x10, name="SRC"):
     # block: count, first modulated parameter, source
     blk = u32(1) + ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
     blk += ascii_u32("VEL_VOLUME") + b"\x00"                 # no modulation shaper
-    blk += ascii_u32("SRC") + u32(1) + u32(source_type)
+    blk += ascii_u32(name) + u32(1) + u32(source_type)
     if source_type == 4:
         blk += bytes([cc if cc is not None else 1])
     pub = b"\x01\x00\x00" + u32(len(blk)) + blk
@@ -1981,7 +1986,115 @@ def test_nki_k5_envelopes_lfos_and_external_modulators(lib, tmp_path):
         assert any(dest == 59 and src == 0x0002 and amt == 600 for src, dest, amt in ms), ms
         assert any(dest == 59 and (src & 0x7F) == 2 and amt == 600 for src, dest, amt in ms), ms
         assert any(dest == 17 and (src & 0x7F) == 3 and amt == 250 for src, dest, amt in ms), ms
-        assert any(dest == 34 and (src & 0x7F) == 16 for src, dest, amt in ms), ms
+        assert any(dest == 0x100 + 1 and (src & 0x7F) == 16 and amt == 1000 for src, dest, amt in ms), ms
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_constant_modulators_and_zero_intensity(lib, tmp_path):
+    """Constant type-9 external modulators apply static gain/pan/cutoff modulation; zero-intensity modulators
+    with an unknown source are harmless and don't report ignored modulators."""
+    base = _mod_nki(tmp_path, "ConstBase", b"")
+    f = opened(lib, base)
+    try:
+        assert ignored(lib, f) == (0, "")
+        ref, nv = note(lib, f, 69, n=int(0.3 * OUT))
+        assert nv == 1 and np.max(np.abs(ref)) > 0.01
+        base_rms = float(np.sqrt(np.mean(ref[int(0.02 * OUT):int(0.2 * OUT)] ** 2)))
+    finally:
+        lib.smp_sf_close(f)
+
+    vol = _mod_nki(tmp_path, "ConstVol", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(9, "volume", 0.5, name="TABLE_VOL")),
+        (1, 0x0C, external_mod_blob(7, "volume", 0.0, name="UNKNOWN_ZERO")),
+    ], slots=32)))
+    f = opened(lib, vol)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, nv = note(lib, f, 69, n=int(0.3 * OUT))
+        assert nv == 1
+        rms = float(np.sqrt(np.mean(x[int(0.02 * OUT):int(0.2 * OUT)] ** 2)))
+        assert 0.4 * base_rms < rms < 0.65 * base_rms, (base_rms, rms)
+    finally:
+        lib.smp_sf_close(f)
+
+    pan = _mod_nki(tmp_path, "ConstPan", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(9, "pan", 0.5, name="TABLE_PAN")),
+    ], slots=32)))
+    f = opened(lib, pan)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, _ = note(lib, f, 69, n=int(0.3 * OUT))
+        seg = x[int(0.02 * OUT):int(0.2 * OUT)]
+        l = float(np.sqrt(np.mean(seg[:, 0] ** 2))); r = float(np.sqrt(np.mean(seg[:, 1] ** 2)))
+        assert r > l * 1.8, (l, r)
+    finally:
+        lib.smp_sf_close(f)
+
+    cut = _mod_nki(tmp_path, "ConstCut", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(9, "filterCutoff", 0.8, name="TABLE_CUTOFF")),
+    ], slots=32)))
+    f = opened(lib, cut)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, _ = note(lib, f, 69, n=int(0.3 * OUT))
+        rms = float(np.sqrt(np.mean(x[int(0.05 * OUT):int(0.25 * OUT)] ** 2)))
+        assert rms < base_rms * 0.2, (base_rms, rms)
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_kontakt_envelope_time_modulation(lib, tmp_path):
+    """Key-position, velocity and CC external modulators on the volume envelope use Kontakt's cubic log-knob
+    time scaling: positive intensity is longest at the source maximum."""
+    env = internal_mod_blob(attack=0, hold=0, decay=2000, sustain=0, release=100, intensity=1.0,
+                            target="volume", source_name="ENV_AHDSR", source_index=2)
+    keydec = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(5, "ahdsr_decay", 1.0, name="KP_DECAY"))]))
+    nki = _mod_nki(tmp_path, "KeyDecay", pchunk(0x3B, fixed_array([(0, 0x0D, env)])) + keydec, root=127)
+    f = opened(lib, nki)
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)[0]
+        ms = [(r.imod[i].src, r.imod[i].dest, r.imod[i].amount) for i in range(r.nimod)]
+        assert (0x0003, 0x100 + 3, 1000) in ms, ms
+        low, _ = note(lib, f, 100, n=int(0.45 * OUT))
+        high, _ = note(lib, f, 127, n=int(0.45 * OUT))
+        w = slice(int(0.12 * OUT), int(0.42 * OUT))
+        lr = float(np.sqrt(np.mean(low[w] ** 2))); hr = float(np.sqrt(np.mean(high[w] ** 2)))
+        assert hr > lr * 3.0, (lr, hr)
+    finally:
+        lib.smp_sf_close(f)
+
+    att = internal_mod_blob(attack=1000, hold=0, decay=0, sustain=1, release=100, intensity=1.0,
+                            target="volume", source_name="ENV_AHDSR", source_index=2)
+    velatt = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(6, "ahdsr_attack", 1.0, name="VEL_ATTACK"))]))
+    nki = _mod_nki(tmp_path, "VelAttack", pchunk(0x3B, fixed_array([(0, 0x0D, att)])) + velatt)
+    f = opened(lib, nki)
+    try:
+        assert ignored(lib, f) == (0, "")
+        slow, _ = note(lib, f, 69, vel=127, n=int(0.3 * OUT))
+        fast, _ = note(lib, f, 69, vel=48, n=int(0.3 * OUT))
+        w = slice(int(0.04 * OUT), int(0.2 * OUT))
+        sr = float(np.sqrt(np.mean(slow[w] ** 2))); fr = float(np.sqrt(np.mean(fast[w] ** 2)))
+        assert fr > sr * 3.0, (sr, fr)
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_random_lfo_wave(lib, tmp_path):
+    """Kontakt's random LFO wave is played as a sample-and-hold random value each cycle."""
+    lfo = internal_lfo_blob("pitch", wave=4, freq=4.0, intensity=0.5)
+    nki = _mod_nki(tmp_path, "RandomLfo", pchunk(0x3B, fixed_array([(0, 0x0D, lfo)])))
+    f = opened(lib, nki)
+    try:
+        assert ignored(lib, f) == (0, "")
+        r = regions(lib, f, 0)[0]
+        assert r.cond.nflex == 1
+        x, nv = note(lib, f, 69, n=int(1.1 * OUT))
+        assert nv == 1
+        hs = [peak_hz(x[int((0.05 + 0.25 * k) * OUT):int((0.2 + 0.25 * k) * OUT), 0], OUT)
+              for k in range(4)]
+        assert max(hs) - min(hs) > 40.0, hs
     finally:
         lib.smp_sf_close(f)
 

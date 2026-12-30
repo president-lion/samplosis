@@ -2702,6 +2702,9 @@ static const char *host_zone_sample(void *ctx, int zone, int which) {
 static int host_find_zone(void *ctx, const char *name) {
   ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part; int z;
   if (!kp || !name || !name[0]) return -1;
+  for (z = 0; z < kp->nzones; z++)
+    if (kp->zone_names && kp->zone_names[z] && !_stricmp(kp->zone_names[z], name))
+      return kp->zone_ids ? kp->zone_ids[z] : z;
   for (z = 0; z < kp->nzones; z++) {
     int zid = kp->zone_ids ? kp->zone_ids[z] : z;
     const char *s = host_zone_sample(sc, zid, KSP_FILE_NAME);

@@ -136,6 +136,37 @@ static void add_mods(double *sum, const SmpSfMod *list, int n, const ModCtx *m, 
   }
 }
 
+/* Kontakt scales an envelope time knob (ln((ms + 2) / 2)) by (1 - |intensity| * distance)^3: positive
+   intensity is longest at source 1, negative at source 0. */
+static double kontakt_env_time(double sec, double intensity, double x) {
+  double knob, dist, factor, t;
+  if (intensity == 0 || !isfinite(sec)) return sec;
+  if (intensity > 1) intensity = 1; else if (intensity < -1) intensity = -1;
+  if (sec < 0) sec = 0;
+  knob = log((sec * 1000.0 + 2.0) / 2.0);
+  dist = intensity > 0 ? 1.0 - x : x;
+  factor = 1.0 - fabs(intensity) * dist;
+  if (factor < 0) factor = 0;
+  factor = factor * factor * factor;
+  t = 2.0 * (exp(knob * factor) - 1.0) / 1000.0;
+  return clampd(t, 0.001, 100.0);
+}
+static void kontakt_env_mods(const SmpSfRegion *r, const ModCtx *m, double *times, double *sus_pct) {
+  const SmpSfMod *lists[2] = { r->imod, r->pmod };
+  int counts[2] = { r->nimod, r->npmod }, n, i;
+  for (n = 0; n < 2; n++) for (i = 0; i < counts[n]; i++) {
+    const SmpSfMod *d = &lists[n][i];
+    int stage;
+    double x, I;
+    if (d->dest < SF_DEST_AMP_K_DELAY || d->dest > SF_DEST_AMP_K_RELEASE) continue;
+    stage = (int)d->dest - SF_DEST_AMP_K_DELAY;
+    x = clampd(source(d->src, m) * 128.0 / 127.0, 0.0, 1.0);
+    I = clampd((double)d->amount / 1000.0, -1.0, 1.0);
+    if (stage == 4) *sus_pct = clampd(*sus_pct + I * x * 100.0, 0.0, 100.0);
+    else if (stage >= 0 && stage < 6) times[stage] = kontakt_env_time(times[stage], I, x);
+  }
+}
+
 static double xf_in(int x, int lo, int hi);
 static double xf_out(int x, int lo, int hi);
 
@@ -227,16 +258,28 @@ static double lfo_wave(int w, double x) {
 
 /* an LFO (kind 1) n samples on: t its phase, from the samples since note-on, len[0] its delay and len[1] its fade
    (samples), len[2] its rate now (Hz, fx_depths) */
+static double lfo_random_val(unsigned cyc, int key, int vel, int k) {
+  uint32_t h = cyc * 0x9E3779B1u ^ (uint32_t)(key + 1) * 0x85EBCA6Bu ^
+               (uint32_t)(vel + 1) * 0xC2B2AE35u ^ (uint32_t)(k + 1) * 0x27D4EB2Fu;
+  h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+  return ((double)(h & 0xFFFFFFu) / 8388607.5) - 1.0;
+}
 static void flfo_step(SmpSfVoice *v, int k, double n) {
   const SmpSfFlexEg *g = &v->reg->cond.flex[k];
-  double f = v->fx[k].len[2], amt;
+  double f = v->fx[k].len[2], amt, raw;
   if (g->fsrc >= 0 && g->fsrc < v->nfx) f += g->famount * v->fx[g->fsrc].val;
   v->fx[k].from += n;
   if (v->fx[k].from <= v->fx[k].len[0]) { v->fx[k].val = 0; return; }
   if (f > 0) v->fx[k].t += f * n / v->rate;
   v->fx[k].t -= floor(v->fx[k].t);
   amt = v->fx[k].len[1] > 0 ? (v->fx[k].from - v->fx[k].len[0]) / v->fx[k].len[1] : 1;
-  v->fx[k].val = lfo_wave(g->wave, v->fx[k].t) * (amt < 1 ? amt : 1);
+  if (g->wave == 8) {                         /* Kontakt random LFO: a new value each cycle */
+    double elapsed = (v->fx[k].from - v->fx[k].len[0]) / v->rate;
+    double cyc_d = f > 0 ? elapsed * f : 0;
+    unsigned cyc = cyc_d > 0 ? (unsigned)floor(cyc_d) : 0u;
+    raw = lfo_random_val(cyc, v->key, v->vel, k);
+  } else raw = lfo_wave(g->wave, v->fx[k].t);
+  v->fx[k].val = raw * (amt < 1 ? amt : 1);
 }
 
 /* each envelope n samples on: along its segment toward point pt, from point to point; at the sustain point it holds
@@ -438,6 +481,17 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
     if (!isnan(v->lx[5])) v->v_decay = clampd(v->lx[5], 0.0001, 100) * rate;
     if (!isnan(v->lx[6])) v->v_sus_db = v->lx[6] > 1e-7 ? (v->lx[6] < 1 ? 20 * log10(v->lx[6]) : 0) : -144;
     if (!isnan(v->lx[7])) v->v_release = clampd(v->lx[7], 0.0156, 100) * rate;
+  }
+  if (r->nimod || r->npmod) {     /* Kontakt-style envelope time/sustain modulation */
+    double kt[6], sus, base_sus;
+    kt[0] = v->v_delay / rate; kt[1] = v->v_attack / rate; kt[2] = v->v_hold / rate;
+    kt[3] = v->v_decay / rate; kt[4] = 0; kt[5] = v->v_release / rate;
+    base_sus = sus = 100.0 * pow(10.0, -clampd(g[G_SUSTAIN_VOLENV], 0, 1440) / 200.0);
+    kontakt_env_mods(r, &m, kt, &sus);
+    v->v_delay = kt[0] * rate; v->v_attack = kt[1] * rate; v->v_hold = kt[2] * rate;
+    v->v_decay = kt[3] * rate; v->v_release = kt[5] * rate;
+    if (fabs(sus - base_sus) > 1e-9)
+      v->v_sus_db = sus > 0.0001 ? 20.0 * log10(sus / 100.0) : -144.0;
   }
   v->m_delay = tc_samples(g[G_DELAY_MODENV], -12000, 5000, rate);
   v->m_attack = tc_samples(g[G_ATTACK_MODENV], -12000, 8000, rate);

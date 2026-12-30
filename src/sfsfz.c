@@ -152,7 +152,7 @@ typedef struct {
   } flex[SMP_FLEX_MAX];
   /* LFOs by number (lfoN is lfo[N - 1]), as SmpSfFlexEg has them (kind 1); fsrc: lfoN_freq_lfoM's M, 0 none */
   struct LfoO {
-    uint8_t set, wave, ndm, nlm; int fsrc;
+    uint8_t set, wave, ndm, nlm, random; int fsrc;
     double freq, delay, fade, phase, famount, depth[5];
     struct { uint8_t cc, target; double amount; } dm[4];
     struct { uint8_t cc, what; double amount; } lm[6];
@@ -191,6 +191,9 @@ typedef struct {
      5 sqrt x, 6 sqrt (1 - x); others (and any a <curve> redefines) the file's own */
   int nccm; struct { uint8_t cc, target, curve; double amount; } ccm[MAX_CCM];
   int layer;                                   /* samplosis_layer (Decent Sampler's knobs): cond.layer */
+  /* NKI Kontakt envelope time modulation (samplosis_ktime_*) and constant modulators */
+  int nkmod; struct { uint8_t stage; uint16_t src; double amount; } kmod[16];
+  double const_pan, const_cutoff;              /* percent, cents */
 } Opts;
 
 /* where a sample start head begins, and its sample per channel */
@@ -454,6 +457,28 @@ static int env_stage(const char *s) {
   return -1;
 }
 
+/* samplosis_ktime_<stage>_<vel|key|ccN>=<intensity>: Kontakt's log-knob envelope time modulation */
+static void ktime_opcode(Opts *o, const char *s, const char *v) {
+  char stage[16]; const char *us; size_t n; double d; int st, src = -1;
+  us = strchr(s, '_');
+  if (!us || (n = (size_t)(us - s)) == 0 || n >= sizeof stage) return;
+  memcpy(stage, s, n); stage[n] = 0;
+  if ((st = env_stage(stage)) < 0) return;
+  us++;
+  if (!strcmp(us, "vel")) src = 0x0002;
+  else if (!strcmp(us, "key")) src = 0x0003;
+  else if (!strncmp(us, "cc", 2) && us[2] >= '0' && us[2] <= '9') {
+    char *e; long k = strtol(us + 2, &e, 10);
+    if (*e || k < 0 || k > 127) return;
+    src = 0x0080 | (int)k;
+  } else return;
+  if (!num(v, &d) || o->nkmod >= 16) return;
+  o->kmod[o->nkmod].stage = (uint8_t)st;
+  o->kmod[o->nkmod].src = (uint16_t)src;
+  o->kmod[o->nkmod].amount = d;
+  o->nkmod++;
+}
+
 /* an LFO opcode's last part: freq, delay, pitch, volume, cutoff */
 static double *lfo_field(Lfo *l, const char *s) {
   if (!strcmp(s, "freq")) return &l->freq;
@@ -640,6 +665,7 @@ static int lfo_opcode(P *p, Opts *o, const char *nm, const char *v) {
   if (!strcmp(e, "samplosis_unipolar")) { if (inum(v, &i)) { x->unipolar = i != 0; x->set = 1; } return 1; }
   if (!strcmp(e, "samplosis_cc")) { if (inum(v, &i)) { x->srccc = clampi(i, 0, 127) + 1; x->set = 1; } return 1; }
   if (!strcmp(e, "wave")) { if (inum(v, &i)) { x->wave = (uint8_t)clampi(i, 0, 7); x->set = 1; } return 1; }
+  if (!strcmp(e, "samplosis_random")) { if (inum(v, &i)) { x->random = i != 0; x->set = 1; } return 1; }
   for (i = 0; i < 5; i++) {
     size_t L = strlen(tgn[i]);
     if (!strncmp(e, tgn[i], L)) {
@@ -757,10 +783,13 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
       if (c >= 0 && c <= 127) p->own_cc[c >> 3] |= (uint8_t)(1 << (c & 7));
     }
   }
-  if (!strncmp(nm, "samplosis_", 10)) {      /* the builder's own, fed by sfds.c for Decent Sampler's knobs */
+  if (!strncmp(nm, "samplosis_", 10)) {      /* the builder's own, fed by sfds.c/NKI for SFZ extensions */
     if (IS("samplosis_layer") && num(v, &d)) o->layer = clampi((int)d, 0, 65535);
     else if (IS("samplosis_unbind_cc") && num(v, &d) && d >= 0 && d <= 127) p->unbound[(int)d >> 3] |= (uint8_t)(1 << ((int)d & 7));
     else if (IS("samplosis_no_reverb_send")) p->no_rev_send = 1;
+    else if (IS("samplosis_const_pan") && num(v, &d)) o->const_pan = d;
+    else if (IS("samplosis_const_cutoff") && num(v, &d)) o->const_cutoff = d;
+    else if (!strncmp(nm, "samplosis_ktime_", 16)) ktime_opcode(o, nm + 16, v);
     return;
   }
   if (!strncmp(nm, "xfin_", 5) || !strncmp(nm, "xfout_", 6)) {   /* controller crossfades: xfin_locc67=64 */
@@ -1897,7 +1926,7 @@ static int add_flex(P *p, const Opts *o, int *n) {
       memset(g, 0, sizeof *g);
       g->depth2 = (float)x->depth2; g->dsmod = x->dsmod; g->unipolar = x->unipolar;
       if (x->srccc) { g->kind = 2; g->cc = (uint8_t)(x->srccc - 1); g->fsrc = -1; for (j = 0; j < 5; j++) g->depth[j] = (float)x->depth[j]; at[i] = m++; continue; }
-      g->kind = 1; g->wave = x->wave; g->fsrc = -1; g->famount = (float)x->famount;
+      g->kind = 1; g->wave = x->random ? 8 : x->wave; g->fsrc = -1; g->famount = (float)x->famount;
       g->freq = (float)x->freq; g->delay = (float)x->delay; g->fade = (float)x->fade; g->phase = (float)x->phase;
       for (j = 0; j < 5; j++) g->depth[j] = (float)x->depth[j];
       g->ndm = x->ndm; g->nlm = x->nlm;
@@ -1974,7 +2003,7 @@ static void finish_region(P *p) {
   int64_t start, endx, ls_abs, le_abs;
   uint32_t at = 0, hf, rate;
   SmpSfRegion r;
-  SmpSfMod m[16 + MAX_CCM];
+  SmpSfMod m[16 + MAX_CCM + 24];
   double db, fc_raw;
   if (p->collect) { if (o->sample[0]) sample_file(p, o->sample); return; }
   fold_static(p, &p->region);
@@ -2223,6 +2252,25 @@ static void finish_region(P *p) {
           SmpSfMod w = {(uint16_t)(src >= 0 ? src : 0x0080 | cc), (uint16_t)dest, (int16_t)clampi((int)floor(amt + 0.5), -32768, 32767), 0, 0};
           m[nmod++] = w;
         }
+      }
+    }
+    {
+      int k;
+      for (k = 0; k < o->nkmod; k++) {
+        SmpSfMod w = {o->kmod[k].src, (uint16_t)(SF_DEST_AMP_K_DELAY + o->kmod[k].stage),
+                      (int16_t)clampi((int)floor(clampd(o->kmod[k].amount, -1.0, 1.0) * 1000.0 +
+                                                 (o->kmod[k].amount >= 0 ? 0.5 : -0.5)), -1000, 1000), 0, 0};
+        m[nmod++] = w;
+      }
+      if (o->const_pan != 0) {
+        SmpSfMod w = {0, 17, (int16_t)clampi((int)floor(clampd(o->const_pan, -200.0, 200.0) * 5.0 + 0.5),
+                                              -32768, 32767), 0, 0};
+        m[nmod++] = w;
+      }
+      if (o->const_cutoff != 0) {
+        SmpSfMod w = {0, 8, (int16_t)clampi((int)floor(clampd(o->const_cutoff, -12000.0, 12000.0) + 0.5),
+                                             -32768, 32767), 0, 0};
+        m[nmod++] = w;
       }
     }
     if ((moff = add_mods(p, m, nmod)) < 0) return;
