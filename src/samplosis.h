@@ -340,6 +340,9 @@ typedef struct {
   uint8_t reverse;             /* play the region backwards (Kontakt reversed groups, SFZ direction=reverse) */
   uint8_t alt_loop;            /* alternate loop: ping-pong between loop start and end (KSP user zones) */
   uint32_t loop_count;         /* non-zero: repeat the loop this many times, then continue past its end */
+  uint32_t loop_xfade_frames;  /* crossfade length in sample frames (NKI loop xfade) */
+  float loop_xfade;            /* crossfade length in seconds (SFZ loop_crossfade) */
+  float loop_tuning;           /* loop pitch offset in cents (Kontakt loop tuning / SFZ loop_tuning) */
 } SmpSfCond;
 
 /* SFZ's second filter (fil2_type, cutoff2, resonance2) and three EQ bands (eqN_freq, eqN_bw, eqN_gain), run in that
@@ -524,6 +527,11 @@ SMP_API int smp_synth_load(SmpSynth *s, const char *path, char *err, int cap); /
 SMP_API void smp_synth_midi(SmpSynth *s, const uint8_t *msg, int len, int at);  /* audio thread, queued like
                                     note_on: note on and off, CC, program, pressure, poly pressure, bend, and the GM,
                                     GS and XG reset SysEx; at is the frame offset in the next block */
+SMP_API void smp_synth_ump(SmpSynth *s, const uint32_t *words, int nwords, int at);  /* external UMP / MIDI 2.0
+                                    channel voice input: notes, controllers, bend, program/bank and per-note
+                                    controllers reach scripts' on note_controller callbacks */
+SMP_API void smp_synth_note_controller(SmpSynth *s, int channel, int controller, int note, int value, int at);
+SMP_API void smp_synth_note_expression(SmpSynth *s, int channel, int note, int expression, double value, int at);
 SMP_API void smp_synth_process(SmpSynth *s, float *const *outs /* 32: L,R per output */, int n);  /* audio thread */
 SMP_API void smp_synth_reset(SmpSynth *s);       /* audio thread: every voice off (5 ms), the effect tails faded
                                     out (10 ms), controllers reset, and the sf_used presets let go */
@@ -549,7 +557,7 @@ SMP_API void smp_synth_knob_set(SmpSynth *s, int i, double v);
 SMP_API int smp_synth_knob_by_preset(SmpSynth *s, int preset, int knob, double *v, int set);
 /* KSP script UI controls (ui_slider, ui_knob, ui_switch, ui_menu) of a script-driven preset, in script slot order.
    Only visible controls are listed. Main thread; set is queued to the audio thread (and saved in the state). */
-enum { SMP_KSP_UI_SLIDER = 0, SMP_KSP_UI_SWITCH = 1, SMP_KSP_UI_MENU = 2 };
+enum { SMP_KSP_UI_SLIDER = 0, SMP_KSP_UI_SWITCH = 1, SMP_KSP_UI_MENU = 2, SMP_KSP_UI_METER = 3 };
 typedef struct {
   char label[128];             /* the control's label (falling back to help text or its variable name) */
   char name[64];               /* script variable, e.g. "$gain" */

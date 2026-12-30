@@ -130,6 +130,7 @@ typedef struct {
   int busy, inflight, failed, rec, fb;   /* busy: the slot is taken (in flight, or finished and not yet applied) */
   int64_t p; long n, got;                /* the read's first path frame, frames asked and frames that came */
   uint8_t *raw;                          /* where its bytes land */
+  int back;                              /* the read is ascending sample frames for a descending path stretch */
   HANDLE h;
   double t0;                             /* when it was issued */
 } Io;
@@ -224,7 +225,8 @@ static int pairable(const Rec *a, const Rec *b) {
       pa->enc != pb->enc || pa->channels != 2 || pb->channels != 2 || pa->channel == pb->channel || pa->frames != pb->frames)
     return 0;
   return a->m.p0 == b->m.p0 && a->m.end == b->m.end && a->m.ls == b->m.ls && a->m.le == b->m.le &&
-         a->m.loopy == b->m.loopy && a->m.hf == b->m.hf && a->m.t0 == b->m.t0 && a->m.t1 == b->m.t1 && a->fill == b->fill;
+         a->m.loopy == b->m.loopy && a->m.alt == b->m.alt && a->m.loop_count == b->m.loop_count &&
+         a->m.hf == b->m.hf && a->m.t0 == b->m.t0 && a->m.t1 == b->m.t1 && a->fill == b->fill;
 }
 
 static void drain(SfStream *st) {
@@ -251,9 +253,12 @@ static void drain(SfStream *st) {
   }
 }
 
-/* path frames from p that map to consecutive sample frames, and the first of them in *s; 0 past the path's end */
-static int64_t run_at(const Rec *r, int64_t p, int64_t *s) {
+/* path frames from p that map to consecutive sample frames (in path order), the ascending sample range start in
+   *s, and *back set when the path order is descending (the read is reversed into the ring); 0 past the end */
+static int64_t run_at(const Rec *r, int64_t p, int64_t *s, int *back) {
   int64_t ls = r->m.ls, le = r->m.le, L = le - ls, end = r->m.end;
+  int alt = r->m.alt && L > 1;
+  if (back) *back = 0;
   if (r->m.rev) {
     *s = 0;   /* the caller works out the low frame after clamping the run length */
     if (!r->m.loopy || p < le) return (r->m.loopy ? le : end) - p;
@@ -268,12 +273,31 @@ static int64_t run_at(const Rec *r, int64_t p, int64_t *s) {
     }
   }
   if (!r->m.loopy || p < le) { *s = p; return (r->m.loopy ? le : end) - p; }
-  if (r->rel >= 0 && p >= le + r->rel * L) { *s = p - r->rel * L; return *s < end ? end - *s : 0; }
+  if (alt) {
+    int64_t P = 2 * (L - 1), stop = sf_path_stop(ls, le, 1, r->rel, 1, r->m.loop_count), off;
+    if (stop != INT64_MAX && p >= stop) {
+      int64_t m = le + (p - stop);
+      *s = m;
+      return m < end ? end - m : 0;
+    }
+    off = (p - ls) % P; if (off < 0) off += P;
+    if (off <= L - 1) {
+      *s = ls + off;
+      return L - off;
+    }
+    *s = ls + 1;
+    if (back) *back = 1;
+    return P - off;
+  }
   {
-    int64_t k = (p - le) % L, n = L - k;
-    *s = ls + k;
-    if (r->rel >= 0 && p + n > le + r->rel * L) n = le + r->rel * L - p;
-    return n;
+    int64_t stop = sf_path_stop(ls, le, 1, r->rel, 0, r->m.loop_count);
+    if (stop != INT64_MAX && p >= stop) { *s = p - (stop - le); return *s < end ? end - *s : 0; }
+    {
+      int64_t k = (p - le) % L, n = L - k;
+      *s = ls + k;
+      if (stop != INT64_MAX && p + n > stop) n = stop - p;
+      return n;
+    }
   }
 }
 
@@ -283,8 +307,10 @@ static void skip_mem(Rec *r, int64_t limit) {
   int k;
   if (r->m.rev) return;   /* reversed paths read every frame into the ring */
   for (k = 0; k < 8 && r->fill < limit; k++) {
-    int64_t s, n = run_at(r, r->fill, &s);
+    int64_t s, n; int back = 0;
+    n = run_at(r, r->fill, &s, &back);
     if (n <= 0) { r->fill = limit; return; }
+    if (back) return;                         /* reversed stretches are read normally */
     if (r->m.loopy && r->rel < 0 && r->m.le <= r->m.hf && r->fill >= r->m.le) { r->fill = limit; return; }   /* round a loop in the head */
     if (n > limit - r->fill) n = limit - r->fill;
     if (s < r->m.hf) { r->fill += s + n <= r->m.hf ? n : r->m.hf - s; continue; }
@@ -317,7 +343,7 @@ static int prep(SfStream *st, int i) {
   rl = InterlockedCompareExchange(&sl->rel, 0, 0);
   if (sl->live != g) { drop(st, r); return 0; }   /* rel may belong to a newer voice: read it while g still lives */
   if (rl >= 0 && r->rel < 0 && r->m.loopy) {        /* let go: the path goes on to the end from that lap */
-    int64_t b = r->m.le + (int64_t)rl * L;
+    int64_t b = sf_path_stop(r->m.ls, r->m.le, 1, rl, r->m.alt, r->m.loop_count);
     r->rel = rl;
     if (r->fill > b) r->fill = b;
     nd = sl->need;
@@ -327,7 +353,7 @@ static int prep(SfStream *st, int i) {
   if (SF_TAGGEN(nd) != (g & 0x7FFFFF)) return 0;
   r->need = SF_VAL(nd);
   if (r->fill < r->need) r->fill = r->need;         /* the voice ran ahead (an underrun): skip forward */
-  r->total = !r->m.loopy ? (int64_t)r->m.end : r->rel >= 0 ? (int64_t)r->m.end + (int64_t)r->rel * L : INT64_MAX;
+  r->total = sf_path_total((int64_t)r->m.end, r->m.ls, r->m.le, r->m.loopy, r->rel, r->m.alt, r->m.loop_count);
   if (r->fill >= r->total) { publish(st, r); return 0; }
   r->limit = r->need + SF_RING - 1;
   if (r->limit > r->total) r->limit = r->total;
@@ -362,24 +388,26 @@ static int issue(SfStream *st, Rec *r, int64_t upto) {
   LONG gen = r->m.gen;
   while (r->ifill < upto) {
     Io *io = NULL;
-    int k;
-    int64_t s, n, wrap, save = r->fill;
+    int k, back = 0;
+    int64_t s, n, nfull, wrap, save = r->fill;
     uint64_t off;
     r->fill = r->ifill; skip_mem(r, upto); r->ifill = r->fill; r->fill = save;   /* frames in memory: not read */
     if (r->ifill >= upto) break;
     for (k = 0; k < NIO; k++) if (!st->io[k].busy) { io = &st->io[k]; break; }
     if (!io) break;
-    n = run_at(r, r->ifill, &s);
+    n = nfull = run_at(r, r->ifill, &s, &back);
     if (n > upto - r->ifill) n = upto - r->ifill;
     if (n <= 0) break;
-    if (!r->m.rev && s < r->m.t0 && s + n > r->m.t0) n = r->m.t0 - s;   /* the post-loop head's frames are in memory */
+    if (!r->m.rev && !back && s < r->m.t0 && s + n > r->m.t0) n = r->m.t0 - s;   /* the post-loop head's frames are in memory */
     if (n > MAX_READ) n = MAX_READ;
     if (!(feat & SFS_F_BIGREAD) && n * fb > SMALL_READ) n = SMALL_READ / fb;
     wrap = SF_RING - (r->ifill & SF_RMASK);
     if (n > wrap) n = wrap;
     if (r->m.rev) {
-      int64_t mapped = sf_path_frame(r->ifill, r->m.ls, r->m.le, r->m.loopy, r->rel);
+      int64_t mapped = sf_path_frame(r->ifill, r->m.ls, r->m.le, r->m.loopy, r->rel, 0, 0);
       s = (int64_t)r->m.rev_end - mapped - n;
+    } else if (back) {
+      s += nfull - n;                        /* the first n frames of a descending run are its highest frames */
     }
     if (fb <= 4) {
       /* in place: the bytes land at the end of the ring stretch they become, and are converted front to back */
@@ -388,8 +416,13 @@ static int issue(SfStream *st, Rec *r, int64_t upto) {
       size_t piece = POOL_BYTES / NIO;
       if (!st->pool && !(st->pool = (uint8_t *)malloc(POOL_BYTES))) break;
       io->raw = st->pool + (size_t)k * piece;
-      if ((size_t)n * (size_t)fb > piece) n = (int64_t)(piece / (size_t)fb);
+      if ((size_t)n * (size_t)fb > piece) {
+        int64_t nn = (int64_t)(piece / (size_t)fb);
+        if (!r->m.rev && back) s += n - nn;
+        n = nn;
+      }
     }
+    io->back = r->m.rev ? 1 : back;
     off = p->offset + (uint64_t)s * (uint64_t)fb;
     {
       HANDLE ev = io->o.hEvent;
@@ -461,10 +494,10 @@ static void complete(SfStream *st, int k) {
   frames = (long)(got / (DWORD)io->fb);
   if (frames > io->n) frames = io->n;
   io->got = frames;
-  if (r->m.rev && frames < io->n) { frames = 0; io->got = 0; }
+  if (io->back && frames < io->n) { frames = 0; io->got = 0; }
   if (!r->dead && !r->bad && st->slot[io->rec].live == r->m.gen && frames > 0) {
     fo = r->lead >= 0 ? &st->rec[r->lead] : NULL;
-    if (r->m.rev && st->revbuf) {
+    if (io->back && st->revbuf) {
       /* the read was ascending frames; the path plays them high to low */
       if (fo && fo->on && !fo->dead && fo->m.gen == r->fgen) {
         float *ring = sfs_ring(st, fo->m.slot); int j;

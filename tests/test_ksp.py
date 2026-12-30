@@ -1523,6 +1523,49 @@ end on
 """
 
 
+def test_ksp_button_level_meter_and_array_widget_kinds(lib, tmp_path):
+    """ui_button and ui_level_meter appear as interactive/read-only controls, and waveform/wavetable/xy/table
+    declarations parse and keep their array values."""
+    source = """{ Compiled on test }
+on init
+  declare ui_button $go
+  set_text($go, "Go")
+  declare ui_level_meter $meter
+  set_text($meter, "Peak")
+  $meter := 42
+  declare ui_waveform $wf
+  declare ui_wavetable $wt
+  declare ui_xy $xy
+  declare ui_table %tbl[4] (4, 1)
+  set_control_par_arr(get_ui_id(%tbl), $CONTROL_PAR_VALUE, 77, 2)
+  declare $ok := 0
+  if (get_control_par_arr(get_ui_id(%tbl), $CONTROL_PAR_VALUE, 2) = 77)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 1)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    _bind_ui(lib)
+    nki = _simple_scripted_nki(tmp_path, "UiKinds", source)
+    err = ctypes.create_string_buffer(1024)
+    state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 0\n' % str(nki)).encode()
+    s = lib.smp_synth_new(float(OUT), 256)
+    try:
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        ui = [(x.label.decode(), x.name.decode(), x.kind, x.value) for x in _ui_list(lib, s)]
+        assert ("Go", "$go", 1, 0.0) in ui, ui
+        assert ("Peak", "$meter", 3, 42.0) in ui, ui
+        _ui_render(lib, s, tmp_path / "uikinds.wav")
+        assert _rms(_ui_render(lib, s, tmp_path / "uikinds2.wav")) > 0.01
+    finally:
+        lib.smp_synth_free(s)
+
+
 def test_ksp_ui_controls_and_ui_update_callbacks(lib, tmp_path):
     """on ui_update runs after init, and on ui_controls runs for any control change."""
     _bind_ui(lib)
@@ -1975,7 +2018,7 @@ end on
     assert float(np.mean(np.abs(y - dry))) < 1e-4
 
 
-def _saved_fx_k42_nki(tmp_path, name, script, groups=None, prog_extra=b""):
+def _saved_fx_k42_nki(tmp_path, name, script, groups=None, prog_extra=b"", irs=()):
     libdir = tmp_path / "Library"
     inst = libdir / "Instruments"
     inst.mkdir(parents=True, exist_ok=True)
@@ -1987,7 +2030,7 @@ def _saved_fx_k42_nki(tmp_path, name, script, groups=None, prog_extra=b""):
         name, groups=groups,
         zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
                             num_frames=n, filename_id=0, version=0x93), pchunk(0x39, loop_array(0)))],
-        files=["a.wav"], source=script, desc=name, prog_extra=prog_extra)
+        files=["a.wav"], source=script, desc=name, prog_extra=prog_extra, irs=irs)
     p = inst / (name + ".nki")
     comp = fastlz_literals(stream)
     p.write_bytes(k42_header(len(comp), len(stream)) + comp)
@@ -2129,17 +2172,20 @@ end on
     assert abs(right_rms - dry_rms * 0.5) < dry_rms * 0.12
 
 
-def _saved_fx_unscripted_nki(tmp_path, name, groups=None, prog_extra=b"", irs=(), zone_group=0):
+def _saved_fx_unscripted_nki(tmp_path, name, groups=None, prog_extra=b"", irs=(), zone_group=0,
+                             filelist_v3=False):
     inst = tmp_path / "Library" / "Instruments"
     inst.mkdir(parents=True, exist_ok=True)
     n = RATE // 2
     write_wav(inst / "a.wav", sine(n, 440.0))
     if groups is None:
         groups = [(group_pub("G0"), b"")]
+    fid = (2 + len(irs)) if filelist_v3 else 0
     return write_k5_nki(inst / (name + ".nki"), name=name, groups=groups,
                         zones=[(zone_group, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
-                                                     num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
-                        files=["a.wav"], script=None, prog_extra=prog_extra, irs=irs)
+                                                     num_frames=n, filename_id=fid), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=None, prog_extra=prog_extra, irs=irs,
+                        filelist_v3=filelist_v3)
 
 
 def test_saved_nki_fx_state_applies_to_unscripted_instruments(lib, tmp_path):
@@ -2208,6 +2254,59 @@ def test_saved_nki_irc_file_list_index_loads_impulse_response(lib, tmp_path):
     assert float(np.mean(np.abs(x - y))) > 0.002
     tail = x[int(0.2 * OUT):int(0.45 * OUT)]
     assert float(np.sqrt(np.mean(np.square(tail)))) > 0.001
+
+
+def test_saved_nki_irc_file_list_v3_index_loads_impulse_response(lib, tmp_path):
+    """A modern version-3 file list carries its IR entry in the main table and the saved IRC index points at
+    that full-table position; the IR loads and the sample zone still resolves at its shifted index."""
+    ir_dir = tmp_path / "Library" / "Resources" / "ir_samples"
+    ir_dir.mkdir(parents=True, exist_ok=True)
+    ir_wave = np.zeros(RATE // 4)
+    ir_wave[RATE // 5] = 0.8
+    write_wav(ir_dir / "TestIR.wav", ir_wave)
+    send_groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }))]
+    send_fx = _k5_fx_array_chunk({}) + _k5_fx_array_chunk({
+        0: _k5_irc_fx(out=1.0, dry=1.0, file_idx=2)})
+    irs = ["Resources/ir_samples/TestIR.wav"]
+    with_ir = _saved_fx_unscripted_nki(tmp_path, "IrV3With", groups=send_groups,
+                                       prog_extra=send_fx, irs=irs, filelist_v3=True)
+    without = _saved_fx_unscripted_nki(tmp_path, "IrV3Without", groups=send_groups,
+                                       prog_extra=send_fx, filelist_v3=True)
+    x = _render(lib, with_ir, 0, tmp_path, "ir_v3_with", secs=0.55, events="midi 144 60 100 0\n")
+    y = _render(lib, without, 0, tmp_path, "ir_v3_without", secs=0.55, events="midi 144 60 100 0\n")
+    assert float(np.max(np.abs(x[:int(0.12 * OUT)]))) > 0.02
+    assert float(np.mean(np.abs(x - y))) > 0.002
+
+
+def test_saved_nki_k42_compact_ir_file_list_resolves_irc(lib, tmp_path):
+    """Compact Kontakt 4.2 path list 4 holds the IR sample names and resolves a saved IRC effect's file index."""
+    ir_dir = tmp_path / "Library" / "Resources" / "ir_samples"
+    ir_dir.mkdir(parents=True, exist_ok=True)
+    ir_wave = np.zeros(RATE // 4)
+    ir_wave[RATE // 5] = 0.8
+    write_wav(ir_dir / "TestIR.wav", ir_wave)
+    plain = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,300000)
+end on
+"""
+    send_groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }))]
+    send_fx = _k5_fx_array_chunk({}) + _k5_fx_array_chunk({
+        0: _k5_irc_fx(out=1.0, dry=1.0, file_idx=0)})
+    irs = ["Resources/ir_samples/TestIR.wav"]
+    with_ir = _saved_fx_k42_nki(tmp_path, "K42IrWith", plain, groups=send_groups,
+                                prog_extra=send_fx, irs=irs)
+    without = _saved_fx_k42_nki(tmp_path, "K42IrWithout", plain, groups=send_groups,
+                                prog_extra=send_fx)
+    x = _render(lib, with_ir, 0, tmp_path, "k42_ir_with", secs=0.55, events="midi 144 60 100 0\n")
+    y = _render(lib, without, 0, tmp_path, "k42_ir_without", secs=0.55, events="midi 144 60 100 0\n")
+    assert float(np.max(np.abs(x[:int(0.12 * OUT)]))) > 0.02
+    assert float(np.mean(np.abs(x - y))) > 0.002
 
 
 def test_saved_nki_insert_and_main_effect_arrays_load_in_order(lib, tmp_path):
@@ -2914,6 +3013,46 @@ end on
     nki = write_k5_nki(inst / "NoteCtrl.nki", name="NoteCtrl", groups=groups, zones=zones, files=files,
                        raw_scripts=[(slot0, []), (slot1, [])])
     x = _render(lib, nki, 0, tmp_path, "notectrl", secs=0.12, events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.01
+
+
+def test_ksp_external_midi2_ump_note_controllers(lib, tmp_path):
+    """External UMP channel voice events reach scripts: per-note controllers and per-note pitch bend deliver to
+    on note_controller with KSP numbering, and MIDI 2.0 note on plays the instrument."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    script = """on init
+  pgs_create_key(NC_GOT, 2)
+end on
+on note_controller
+  if ($NC_NUM = 74 and $NC_NOTE = 60)
+    pgs_set_key_val(NC_GOT, 0, $NC_VALUE)
+  end if
+  if ($NC_NUM = $VNC_PITCH_BEND and $NC_NOTE = 62)
+    pgs_set_key_val(NC_GOT, 1, $NC_VALUE)
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($EVENT_NOTE = 60 and pgs_get_key_val(NC_GOT, 0) = 64 and pgs_get_key_val(NC_GOT, 1) = 4096)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "UmpCtrl.nki", name="UmpCtrl", groups=groups, zones=zones, files=files,
+                       raw_scripts=[(script, [])])
+    def word(stat, ch, d1, d2):
+        return (4 << 28) | (stat << 20) | (ch << 16) | ((d1 & 0xFF) << 8) | (d2 & 0xFF)
+    registered = word(0x0, 0, 60, 74)
+    pn_bend = word(0x6, 0, 62, 0)
+    note_on = word(0x9, 0, 60, 0)
+    events = ("ump %d %d 0 0 0\n" % (registered, 64 << 25) +
+              "ump %d %d 0 0 0\n" % (pn_bend, 0xC0000000) +
+              "ump %d %d 0 0 0\n" % (note_on, 100 << 25))
+    x = _render(lib, nki, 0, tmp_path, "ump_ctrl", secs=0.12, events=events)
     assert _rms(x) > 0.01
 
 

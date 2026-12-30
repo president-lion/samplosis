@@ -113,13 +113,13 @@
 #define G_MODES 54                /* sampleModes */
 
 enum { V_FREE, V_PENDING, V_LIVE };
-enum { EV_MSG, EV_SYSRESET, EV_RESET };
+enum { EV_MSG, EV_SYSRESET, EV_RESET, EV_NOTE_CTRL };
 enum { MODE_ONE = 0, MODE_ALL = 1 };
 /* who has the sf_used presets: nobody, held (either side may release), the main thread or the audio thread
    releasing them right now */
 enum { U_NONE = 0, U_HELD = 1, U_MAIN = 3, U_AUDIO = 4 };
 
-typedef struct { int at, kind; uint8_t b[3]; } Ev;
+typedef struct { int at, kind; uint8_t b[3]; int x, y, z; } Ev;
 
 /* KSP UI control values saved with the project: one immutable snapshot per change is published through Cfg
    (main thread writes, audio thread reads at script configuration). Entries are a script slot, control name and value. */
@@ -974,6 +974,13 @@ static void script_start_user_voice(SmpSynth *s, int c, ScriptCtx *sc, ScriptEve
     int lc = uz->loop[0][KSP_LP_COUNT];
     t->dyn.cond.alt_loop = 0;
     t->dyn.cond.loop_count = lc > 0 ? (uint32_t)lc : 0;
+    t->dyn.cond.loop_tuning = (float)uz->loop[0][KSP_LP_TUNING];
+    t->dyn.cond.loop_xfade_frames = 0;
+    {
+      int lx = uz->loop[0][KSP_LP_XFADE];
+      if (lx > 0 && uz->rate > 0)
+        t->dyn.cond.loop_xfade_frames = (uint32_t)llround((double)lx * (double)uz->rate / 1000000.0);
+    }
     if (on) {
       if (ls < 0) ls = 0;
       if (ls >= frames) ls = 0;
@@ -4210,7 +4217,9 @@ static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const 
     for (sym = 0; sym < nv; sym++) {
       const char *name = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE;
       if (!ksp_prog_var_info(prog, sym, &name, &type, &is_int, &kind, NULL, NULL, NULL)) continue;
-      if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
+      if (kind == KSP_UI_BUTTON) kind = KSP_UI_SWITCH;
+      if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU &&
+          kind != KSP_UI_LEVEL_METER)
         continue;
       nctl++;
       if (kind == KSP_UI_MENU) nitem += ksp_state_ui_item_count(st, sym);
@@ -4233,7 +4242,9 @@ static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const 
     for (sym = 0; sym < nv; sym++) {
       const char *name = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE; double lo = 0, hi = 0, step = 1;
       if (!ksp_prog_var_info(prog, sym, &name, &type, &is_int, &kind, &lo, &hi, &step)) continue;
-      if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
+      if (kind == KSP_UI_BUTTON) kind = KSP_UI_SWITCH;
+      if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU &&
+          kind != KSP_UI_LEVEL_METER)
         continue;
       KspUiCtlSnap *c = &snap->ctl[ci++];
       char lab[128], help[128], nm[64], dlab[128] = "";
@@ -4252,9 +4263,11 @@ static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const 
       ksp_ui_trim_copy(nm, sizeof nm, name ? name : "");
       if (!c->label[0] && nm[0] && strchr("$~%?@!", nm[0]) && isupper((unsigned char)nm[1]))
         snprintf(c->label, sizeof c->label, "%s", nm + 1);
-      c->kind = kind; c->script = sl; c->sym = sym; c->is_int = (is_int || kind == KSP_UI_SWITCH || kind == KSP_UI_MENU);
+      c->kind = kind; c->script = sl; c->sym = sym;
+      c->is_int = (is_int || kind == KSP_UI_SWITCH || kind == KSP_UI_MENU || kind == KSP_UI_LEVEL_METER);
       if (kind == KSP_UI_SWITCH) { lo = 0; hi = 1; step = 1; }
       else if (kind == KSP_UI_MENU) { lo = hi = 0; step = 1; }
+      else if (kind == KSP_UI_LEVEL_METER) { lo = hi = 0; step = 1; }
       c->lo = lo; c->hi = hi; c->step = step;
       c->value = ksp_state_ui_value(st, sym);
       c->item_start = ii; c->item_count = 0;
@@ -4602,7 +4615,9 @@ SMP_API int smp_synth_ksp_ui_info(SmpSynth *s, int i, SmpKspUiInfo *out) {
   snprintf(out->label, sizeof out->label, "%s", c->label);
   snprintf(out->name, sizeof out->name, "%s", c->name);
   snprintf(out->script_title, sizeof out->script_title, "%s", c->script_title);
-  out->kind = c->kind == KSP_UI_SWITCH ? SMP_KSP_UI_SWITCH : c->kind == KSP_UI_MENU ? SMP_KSP_UI_MENU : SMP_KSP_UI_SLIDER;
+  out->kind = c->kind == KSP_UI_SWITCH ? SMP_KSP_UI_SWITCH :
+              c->kind == KSP_UI_MENU ? SMP_KSP_UI_MENU :
+              c->kind == KSP_UI_LEVEL_METER ? SMP_KSP_UI_METER : SMP_KSP_UI_SLIDER;
   out->script = c->script; out->is_int = c->is_int;
   out->lo = c->lo; out->hi = c->hi; out->value = c->value;
   return 1;
@@ -4678,6 +4693,137 @@ static void push(SmpSynth *s, int kind, const uint8_t *b, int at) {
   e = &s->ev[s->nev++];
   e->kind = kind; e->at = at < 0 ? 0 : at;
   e->b[0] = b ? b[0] : 0; e->b[1] = b ? b[1] : 0; e->b[2] = b ? b[2] : 0;
+  e->x = e->y = e->z = 0;
+}
+
+static void push_note_ctrl(SmpSynth *s, int channel, int controller, int note, int value, int at) {
+  Ev *e;
+  if (!s || s->nev >= MAXEV) return;
+  e = &s->ev[s->nev++];
+  e->kind = EV_NOTE_CTRL; e->at = at < 0 ? 0 : at;
+  e->b[0] = (uint8_t)(channel & 15); e->b[1] = e->b[2] = 0;
+  e->x = controller; e->y = note; e->z = value;
+}
+
+SMP_API void smp_synth_note_controller(SmpSynth *s, int channel, int controller, int note, int value, int at) {
+  if (!s || channel < 0 || channel > 15 || note < 0 || note > 127) return;
+  push_note_ctrl(s, channel, controller, note, value, at);
+}
+
+SMP_API void smp_synth_note_expression(SmpSynth *s, int channel, int note, int expression, double value, int at) {
+  int v;
+  if (!s || note < 0 || note > 127) return;
+  if (channel < 0 || channel > 15) channel = 0;
+  switch (expression) {
+    case 0: /* CLAP volume: amplitude factor 0..4, map the top to a 7-bit per-note volume */
+      v = (int)(floor(sqrt(value > 0 ? value : 0) * 63.5 + 0.5));
+      if (v < 0) v = 0; if (v > 127) v = 127;
+      push_note_ctrl(s, channel, 7, note, v, at); break;
+    case 1: /* pan 0..1 -> CC 10 style 7-bit value */
+      v = (int)(floor((value < 0 ? 0 : value > 1 ? 1 : value) * 127.0 + 0.5));
+      push_note_ctrl(s, channel, 10, note, v, at); break;
+    case 2: /* tuning in semitones: full scale 2 semitones = 14-bit bend range */
+      {
+        double semis = value < -120 ? -120 : value > 120 ? 120 : value;
+        double f = semis / 2.0 * 8192.0;
+        v = (int)(f < -8192 ? -8192 : f > 8191 ? 8191 : (f >= 0 ? f + 0.5 : f - 0.5));
+      }
+      push_note_ctrl(s, channel, 512, note, v, at); break;
+    case 3: /* vibrato -> modulation */
+    case 4: /* expression */
+    case 5: /* brightness */
+      v = (int)(floor((value < 0 ? 0 : value > 1 ? 1 : value) * 127.0 + 0.5));
+      push_note_ctrl(s, channel, expression == 3 ? 1 : expression == 4 ? 11 : 74, note, v, at); break;
+    case 6: /* pressure: polyphonic aftertouch path */
+      v = (int)(floor((value < 0 ? 0 : value > 1 ? 1 : value) * 127.0 + 0.5));
+      {
+        uint8_t m[3]; m[0] = (uint8_t)(0xA0 | channel); m[1] = (uint8_t)note; m[2] = (uint8_t)v;
+        smp_synth_midi(s, m, 3, at);
+      }
+      break;
+  }
+}
+
+static void ump_midi1(SmpSynth *s, int status, int d1, int d2, int at) {
+  uint8_t m[3];
+  m[0] = (uint8_t)status; m[1] = (uint8_t)(d1 & 127); m[2] = (uint8_t)(d2 & 127);
+  smp_synth_midi(s, m, 3, at);
+}
+
+SMP_API void smp_synth_ump(SmpSynth *s, const uint32_t *words, int nwords, int at) {
+  int i = 0;
+  if (!s || !words) return;
+  while (i < nwords) {
+    uint32_t w = words[i], mt = w >> 28;
+    if (mt == 0x2) {                              /* MIDI 1.0 channel voice in UMP */
+      int status = (int)((w >> 16) & 0xFF);
+      if (status >= 0x80 && status <= 0xEF) ump_midi1(s, status, (int)((w >> 8) & 0x7F), (int)(w & 0x7F), at);
+      i++;
+    } else if (mt == 0x4) {                       /* MIDI 2.0 channel voice */
+      int status, ch, d1, d2; uint32_t val;
+      if (i + 1 >= nwords) break;
+      status = (int)((w >> 20) & 0xF); ch = (int)((w >> 16) & 0xF);
+      d1 = (int)((w >> 8) & 0xFF); d2 = (int)(w & 0xFF);
+      val = words[i + 1];
+      switch (status) {
+        case 0x8: ump_midi1(s, 0x80 | ch, d1 & 127, 0, at); break;
+        case 0x9: {
+          int note = d1 & 127, vel = (int)(val >> 25);
+          if (note >= 0 && note <= 127)
+            ump_midi1(s, (vel ? 0x90 : 0x80) | ch, note, vel, at);
+          break;
+        }
+        case 0xA: ump_midi1(s, 0xA0 | ch, d1 & 127, (int)(val >> 25), at); break;
+        case 0xB: ump_midi1(s, 0xB0 | ch, d1 & 127, (int)(val >> 25), at); break;
+        case 0xC: {
+          int program = (int)((val >> 24) & 0x7F);
+          if (w & 1) {                              /* bank select valid */
+            ump_midi1(s, 0xB0 | ch, 0, (int)((val >> 8) & 0x7F), at);
+            ump_midi1(s, 0xB0 | ch, 32, (int)(val & 0x7F), at);
+          }
+          ump_midi1(s, 0xC0 | ch, program, 0, at);
+          break;
+        }
+        case 0xD: ump_midi1(s, 0xD0 | ch, (int)(val >> 25), 0, at); break;
+        case 0xE: {
+          unsigned v14 = (unsigned)(val >> 18);
+          ump_midi1(s, 0xE0 | ch, (int)(v14 & 0x7F), (int)((v14 >> 7) & 0x7F), at);
+          break;
+        }
+        case 0x0: /* registered per-note controller */
+          if ((d1 & 127) <= 127) push_note_ctrl(s, ch, d2, d1 & 127, (int)(val >> 25), at);
+          break;
+        case 0x1: /* assignable per-note controller (KSP 256..511) */
+          if ((d1 & 127) <= 127) push_note_ctrl(s, ch, 256 + d2, d1 & 127, (int)(val >> 25), at);
+          break;
+        case 0x6: { /* per-note pitch bend: 32-bit around 0x80000000 -> -8192..8191 */
+          int64_t d = (int64_t)val - 0x80000000LL;
+          int v = (int)(d >> 18);
+          if (v < -8192) v = -8192; if (v > 8191) v = 8191;
+          push_note_ctrl(s, ch, 512, d1 & 127, v, at);
+          break;
+        }
+        case 0xF: /* per-note management: only note detach affects active notes; ignored for controller state */
+          break;
+        case 0x2: case 0x3: { /* registered/assignable controller -> RPN/NRPN CC stream for on rpn/on nrpn */
+          int nn = status == 0x3;
+          int addr = ((d1 & 0x7F) << 7) | (d2 & 0x7F);
+          int v14 = (int)(val >> 18);
+          ump_midi1(s, 0xB0 | ch, nn ? 99 : 101, (addr >> 7) & 0x7F, at);
+          ump_midi1(s, 0xB0 | ch, nn ? 98 : 100, addr & 0x7F, at);
+          ump_midi1(s, 0xB0 | ch, 6, (v14 >> 7) & 0x7F, at);
+          ump_midi1(s, 0xB0 | ch, 38, v14 & 0x7F, at);
+          break;
+        }
+      }
+      i += 2;
+    } else {
+      /* other UMP message types have no channel-voice meaning here */
+      uint32_t sz = mt == 0 ? 1 : mt == 1 ? 1 : mt == 2 ? 1 : mt == 3 ? 2 : mt == 4 ? 2 : 4;
+      if (mt == 0x0 || mt == 0x1 || mt == 0x2) sz = 1;
+      i += (int)sz;
+    }
+  }
 }
 
 SMP_API void smp_synth_midi(SmpSynth *s, const uint8_t *msg, int len, int at) {
@@ -4699,6 +4845,12 @@ static void handle(SmpSynth *s, const Ev *e) {
   Chan *h = &s->ch[c];
   if (e->kind == EV_SYSRESET) { system_reset(s); return; }
   if (e->kind == EV_RESET) { reset_now(s); return; }
+  if (e->kind == EV_NOTE_CTRL) {
+    ScriptCtx *sc = s->ch[c].scr; int j;
+    if (sc && !sc->fx_only)
+      for (j = 0; j < sc->nst; j++) ksp_state_note_controller(sc->sts[j], e->x, e->y, e->z);
+    return;
+  }
   switch (e->b[0] & 0xF0) {
     case 0x80: note_off(s, c, d1); break;
     case 0x90:
@@ -5581,18 +5733,21 @@ SMP_API int smp_synth_render_test(SmpSynth *s, const char *events, long frames, 
     const char *lend = nl ? nl : p + strlen(p);
     memset(&t, 0, sizeof t);
     if (sscanf(p, "%15s%n", word, &used) == 1 && p + used <= lend) {
-      long nums[40]; int nn = 0; const char *q = p + used;
+      unsigned long nums[40]; int nn = 0; const char *q = p + used;
       while (q < lend && nn < 40) {
-        char *e; long x;
+        char *e; unsigned long x;
         while (q < lend && isspace((unsigned char)*q)) q++;
         if (q >= lend) break;
-        x = strtol(q, &e, 10);
+        x = strtoul(q, &e, 10);
         if (e == q) { free(ev); return 2; }
         nums[nn++] = x; q = e;
       }
       if (!strcmp(word, "midi") && nn >= 2 && nn - 1 <= 32) {
-        t.kind = EV_MSG; t.len = nn - 1; t.frame = nums[nn - 1];
+        t.kind = EV_MSG; t.len = nn - 1; t.frame = (long)nums[nn - 1];
         for (i = 0; i < t.len; i++) t.b[i] = (uint8_t)nums[i];
+      } else if (!strcmp(word, "ump") && nn >= 3 && nn - 1 <= 8) {
+        t.kind = 1; t.len = nn - 1; t.frame = (long)nums[nn - 1];
+        for (i = 0; i < t.len; i++) { uint32_t v = (uint32_t)nums[i]; memcpy(t.b + i * 4, &v, 4); }
       } else if (!strcmp(word, "reset") && nn == 1) {
         t.kind = EV_RESET; t.frame = nums[0];
       } else { free(ev); return 2; }
@@ -5636,7 +5791,10 @@ SMP_API int smp_synth_render_test(SmpSynth *s, const char *events, long frames, 
       int at = (int)(ev[k].frame - b);
       if (at < 0) at = 0;
       if (ev[k].kind == EV_RESET) push(s, EV_RESET, NULL, at);   /* smp_synth_reset, at its frame */
-      else smp_synth_midi(s, ev[k].b, ev[k].len, at);
+      else if (ev[k].kind == 1) {
+        uint32_t w[8]; memcpy(w, ev[k].b, sizeof w);
+        smp_synth_ump(s, w, ev[k].len, at);
+      } else smp_synth_midi(s, ev[k].b, ev[k].len, at);
     }
     smp_synth_process(s, outs, n);
     for (j = 0; j < n; j++) for (i = 0; i < nch; i++) il[(size_t)j * (size_t)nch + (size_t)i] = outs[i][j];

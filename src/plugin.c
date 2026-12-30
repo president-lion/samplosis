@@ -416,6 +416,36 @@ static void set_value(Plug *P, int id, double v) {
   else if (id >= SMP_NPARAMS && id < SMP_NALLPARAMS) smp_synth_set_param(P->s, id, v);
 }
 
+/* the sampler engine is MIDI 1.0 only: take notes, bends and all-notes-off from external UMP streams */
+static void multi_ump(SmpMulti *e, const uint32_t *w, int nwords, int at) {
+  int i = 0;
+  while (i < nwords) {
+    uint32_t a = w[i], mt = a >> 28;
+    if (mt == 0x2) {
+      int status = (int)((a >> 16) & 0xF0), d1 = (int)((a >> 8) & 0x7F), d2 = (int)(a & 0x7F);
+      if (status == 0x90 && d2) smp_multi_note_on(e, d1, d2, at);
+      else if (status == 0x80 || status == 0x90) smp_multi_note_off(e, d1, at);
+      else if (status == 0xE0) smp_multi_bend(e, (((d2 << 7) | d1) - 8192) / 8192.0, at);
+      else if (status == 0xB0 && (d1 == 123 || d1 == 120)) all_off(e, at);
+      i++;
+    } else if (mt == 0x4) {
+      int status = (int)((a >> 20) & 0xF), d1 = (int)((a >> 8) & 0x7F);
+      uint32_t val;
+      if (i + 1 >= nwords) break;
+      val = w[i + 1];
+      if (status == 0x9) { int vel = (int)(val >> 25); if (vel) smp_multi_note_on(e, d1, vel, at); else smp_multi_note_off(e, d1, at); }
+      else if (status == 0x8) smp_multi_note_off(e, d1, at);
+      else if (status == 0xE) {
+        unsigned v14 = (unsigned)(val >> 18);
+        smp_multi_bend(e, ((double)v14 - 8192.0) / 8192.0, at);
+      } else if (status == 0xB && (d1 == 123 || d1 == 120)) all_off(e, at);
+      i += 2;
+    } else {
+      i += (mt == 3 || mt == 4) ? 2 : (mt >= 5 ? 4 : 1);
+    }
+  }
+}
+
 /* one event for the SoundFont player at offset `at` in its next block: CLAP notes become MIDI on their channel */
 static void synth_event(Plug *P, const clap_event_header_t *h, int at) {
   SmpSynth *s = P->s;
@@ -438,6 +468,16 @@ static void synth_event(Plug *P, const clap_event_header_t *h, int at) {
     case CLAP_EVENT_MIDI:
       smp_synth_midi(s, ((const clap_event_midi_t *)h)->data, 3, at);
       break;
+    case CLAP_EVENT_MIDI2:
+      smp_synth_ump(s, ((const clap_event_midi2_t *)h)->data, 4, at);
+      break;
+    case CLAP_EVENT_NOTE_EXPRESSION: {
+      const clap_event_note_expression_t *x = (const clap_event_note_expression_t *)h;
+      int ch = x->channel >= 0 && x->channel < 16 ? x->channel : 0;
+      if (x->key >= 0 && x->key < 128)
+        smp_synth_note_expression(s, ch, x->key, (int)x->expression_id, x->value, at);
+      break;
+    }
     case CLAP_EVENT_MIDI_SYSEX: {
       const clap_event_midi_sysex_t *x = (const clap_event_midi_sysex_t *)h;
       if (x->buffer && x->size) smp_synth_midi(s, x->buffer, (int)x->size, at);
@@ -478,6 +518,9 @@ static void event(Plug *P, const clap_event_header_t *h, int at, int plays) {
       else if (st == 0xB0 && (d[1] == 123 || d[1] == 120)) all_off(e, at);   /* all notes off, all sound off */
       break;
     }
+    case CLAP_EVENT_MIDI2:
+      multi_ump(e, ((const clap_event_midi2_t *)h)->data, 4, at);
+      break;
   }
 }
 

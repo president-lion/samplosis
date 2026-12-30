@@ -295,6 +295,119 @@ def test_sfz_envelope_and_filter(lib, tmp_path):
         lib.smp_sf_close(f)
 
 
+def test_sfz_streaming_alternating_loop_and_loop_count(lib, tmp_path):
+    """Alternating loops and finite loop counts stream from disk like whole-held samples, including the reversed
+    direction of a ping-pong stretch."""
+    n = RATE
+    ramp = np.linspace(-0.5, 0.5, n)
+    write_wav(tmp_path / "ramp.wav", ramp)
+    ls, le = int(RATE * 0.3), int(RATE * 0.6)
+    alt = write_sfz(tmp_path / "alt.sfz",
+                    "<region> sample=ramp.wav key=60 pitch_keycenter=60 loop_mode=loop_continuous "
+                    "loop_start=%d loop_end=%d loop_alt=1\n" % (ls, le))
+    cnt = write_sfz(tmp_path / "cnt.sfz",
+                    "<region> sample=ramp.wav key=60 pitch_keycenter=60 loop_mode=loop_continuous "
+                    "loop_start=%d loop_end=%d loop_count=2\n" % (ls, le))
+    frames = OUT * 2
+    try:
+        lib.smp_sf_test_whole(1)
+        f = opened(lib, alt)
+        try:
+            ref, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        lib.smp_sf_test_whole(0)
+        f = opened(lib, alt)
+        try:
+            got, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        late = got[int(0.8 * OUT):int(1.8 * OUT), 0]
+        blocks = late[:len(late) // 200 * 200].reshape(-1, 200).mean(axis=1)
+        trend = np.diff(blocks)
+        assert float(np.max(trend) > 1e-4) and float(np.min(trend) < -1e-4)
+        err = float(np.sqrt(np.mean((ref - got) ** 2)))
+        assert err < rms(ref) * 0.01
+
+        lib.smp_sf_test_whole(1)
+        f = opened(lib, cnt)
+        try:
+            refc, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        lib.smp_sf_test_whole(0)
+        f = opened(lib, cnt)
+        try:
+            gotc, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        early = rms(gotc[int(0.5 * OUT):int(1.1 * OUT)])
+        tail = rms(gotc[int(1.75 * OUT):int(1.98 * OUT)])
+        assert early > 0.02
+        assert tail < 0.002
+        errc = float(np.sqrt(np.mean((refc - gotc) ** 2)))
+        assert errc < rms(refc) * 0.01
+    finally:
+        lib.smp_sf_test_whole(0)
+
+
+def test_sfz_loop_tuning_shifts_pitch_inside_loop(lib, tmp_path):
+    """loop_tuning in cents retunes the pitch once playback is inside the loop area."""
+    n = RATE // 2
+    write_wav(tmp_path / "tone.wav", 0.3 * np.sin(2 * np.pi * 220.0 * np.arange(n) / RATE))
+    ls, le = int(RATE * 0.3), n - 1
+    sfz = write_sfz(tmp_path / "tune.sfz",
+                    "<region> sample=tone.wav key=60 pitch_keycenter=60 loop_mode=loop_continuous "
+                    "loop_start=%d loop_end=%d loop_tuning=1200\n" % (ls, le))
+    f = opened(lib, sfz)
+    try:
+        x, _ = note(lib, f, 60, n=int(1.0 * OUT))
+    finally:
+        lib.smp_sf_close(f)
+    def freq(seg):
+        seg = seg - seg.mean()
+        zc = np.sum((seg[:-1] < 0) & (seg[1:] >= 0))
+        return zc * OUT / len(seg)
+    before = freq(x[int(0.05 * OUT):int(0.12 * OUT), 0])
+    after = freq(x[int(0.55 * OUT):int(0.95 * OUT), 0])
+    assert 150 < before < 300, before
+    assert 330 < after < 550, after
+
+
+def test_sfz_loop_crossfade_smooths_loop_joint(lib, tmp_path):
+    """SFZ loop_crossfade blends the loop tail into its start, removing the click of a hard loop jump."""
+    n = int(RATE * 0.4)
+    ls, le = int(RATE * 0.05), int(RATE * 0.3)
+    wave = np.full(n, 0.4)
+    wave[ls:le] = np.linspace(0.4, -0.4, le - ls)
+    write_wav(tmp_path / "jump.wav", wave)
+    plain = write_sfz(tmp_path / "plain.sfz",
+                      "<region> sample=jump.wav key=60 pitch_keycenter=60 loop_mode=loop_continuous "
+                      "loop_start=%d loop_end=%d\n" % (ls, le))
+    xf = write_sfz(tmp_path / "xf.sfz",
+                   "<region> sample=jump.wav key=60 pitch_keycenter=60 loop_mode=loop_continuous "
+                   "loop_start=%d loop_end=%d loop_crossfade=0.05\n" % (ls, le))
+    frames = int(1.0 * OUT)
+    try:
+        f = opened(lib, plain)
+        try:
+            a, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        f = opened(lib, xf)
+        try:
+            b, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        late_a = a[int(0.5 * OUT):int(0.95 * OUT), 0]
+        late_b = b[int(0.5 * OUT):int(0.95 * OUT), 0]
+        assert float(np.max(np.abs(np.diff(late_a)))) > 0.1
+        assert float(np.max(np.abs(np.diff(late_b)))) < 0.02
+        assert float(np.sqrt(np.mean(late_b ** 2))) > 0.02
+    finally:
+        pass
+
+
 def test_sfz_loop_modes(lib, tmp_path):
     """loop_mode: the default follows the file's smpl loop (loop_continuous) or its absence (no_loop); one_shot
     ignores note-off; loop_sustain plays on past the loop after release; loop_start, loop_end, offset and end

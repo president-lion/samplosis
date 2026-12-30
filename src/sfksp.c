@@ -556,6 +556,7 @@ static const NamedConst g_consts[] = {
    generic controls in the runtime, so scripts can set/query them per effect slot with round-trip values. */
 static int ksp_amp_par_lookup(const char *name) {
   static const struct { const char *n; int id; } pars[] = {
+  /* names in scripts carry the $ENGINE_PAR_ prefix, like the entries in g_consts */
     {"AC_BASS", KSP_EP_AMP_BASS}, {"AC_BRILLIANTVOLUME", KSP_EP_AMP_GAIN},
     {"AC_MONO", KSP_EP_AMP_MONO}, {"AC_NORMALVOLUME", KSP_EP_AMP_GAIN},
     {"AC_TONECUT", KSP_EP_AMP_TONE}, {"AC_TREBLE", KSP_EP_AMP_TREBLE},
@@ -1435,6 +1436,12 @@ static int ui_kind_of_word(const char *w) {
   if (!_stricmp(w, "ui_label")) return KSP_UI_LABEL;
   if (!_stricmp(w, "ui_button")) return KSP_UI_BUTTON;
   if (!_stricmp(w, "ui_table")) return KSP_UI_TABLE;
+  if (!_stricmp(w, "ui_waveform")) return KSP_UI_WAVEFORM;
+  if (!_stricmp(w, "ui_wavetable")) return KSP_UI_WAVETABLE;
+  if (!_stricmp(w, "ui_xy")) return KSP_UI_XY;
+  if (!_stricmp(w, "ui_level_meter")) return KSP_UI_LEVEL_METER;
+  if (!_stricmp(w, "ui_mouse_area")) return KSP_UI_MOUSE_AREA;
+  if (!_stricmp(w, "ui_panel")) return KSP_UI_PANEL;
   if (!_stricmp(w, "ui_value_edit")) return KSP_UI_SLIDER;   /* numeric edit box: expose like an editable slider */
   return KSP_UI_OTHER;
 }
@@ -2130,7 +2137,10 @@ static int arr_size_of(KspState *st, const Expr *e) {
 
 /* ---- UI control metadata and values ---- */
 static int ui_supported_kind(int k) {
-  return k == KSP_UI_SLIDER || k == KSP_UI_KNOB || k == KSP_UI_SWITCH || k == KSP_UI_MENU;
+  return k == KSP_UI_SLIDER || k == KSP_UI_KNOB || k == KSP_UI_SWITCH || k == KSP_UI_MENU ||
+         k == KSP_UI_LABEL || k == KSP_UI_BUTTON || k == KSP_UI_TABLE || k == KSP_UI_VALUE_EDIT ||
+         k == KSP_UI_WAVEFORM || k == KSP_UI_WAVETABLE || k == KSP_UI_XY ||
+         k == KSP_UI_LEVEL_METER || k == KSP_UI_MOUSE_AREA || k == KSP_UI_PANEL;
 }
 static int ui_sym_direct(KspState *st, const Expr *e) {
   if (e && e->kind == EX_VAR) {
@@ -2176,7 +2186,7 @@ static void ui_var_put(KspState *st, int sym, double val) {
   } else if (v->type == V_REAL || v->type == V_RARR) st->rv[v->base] = val;
 }
 static double ui_clamp(const Var *v, double value) {
-  if (v->ui_kind == KSP_UI_SWITCH) return value != 0 ? 1 : 0;
+  if (v->ui_kind == KSP_UI_SWITCH || v->ui_kind == KSP_UI_BUTTON) return value != 0 ? 1 : 0;
   if (v->ui_kind == KSP_UI_SLIDER || v->ui_kind == KSP_UI_KNOB) {
     if (v->ui_range) {
       if (value < v->ui_lo) value = v->ui_lo;

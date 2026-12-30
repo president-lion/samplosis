@@ -43,6 +43,7 @@ typedef struct SmpSfVoice {
   int64_t start, end, ls, le;
   int mode, looping, released, ending;
   int alt_loop;                          /* ping-pong loop (non-streaming): path pos bounces between ls and le */
+  uint32_t xf;                           /* loop crossfade length in frames (non-streaming) */
   int loop_iters;                        /* completed loop wraps/repeats for cond.loop_count */
   int looped;                            /* the loop has wrapped at least once (the point before ls is then le-1) */
   int rev; int64_t rev_start, rev_end;   /* reversed region: path frame p reads sample frame rev_end-1-p */

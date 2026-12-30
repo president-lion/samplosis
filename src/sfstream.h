@@ -37,19 +37,60 @@ typedef struct SfMsg {
   uint32_t end, ls, le;                  /* the voice's end and loop */
   int64_t p0;                            /* the first path frame the voice reads */
   int loopy;                             /* the voice loops (sample mode 1 or 3, with a loop) */
+  int alt;                               /* alternating (ping-pong) loop */
+  uint32_t loop_count;                   /* 0 infinite, else number of repeats */
   int rev;                               /* play backwards from rev_end-1 down to rev_start: path p is sample frame rev_end-1-p */
   uint32_t rev_start, rev_end;
   LONG speed;                            /* sample frames per second, estimated at the start */
 } SfMsg;
 
-/* The sample frame at path frame p. A voice's path is its frames in the order it plays them: straight to the loop
-   end, then round the loop (forever, or until the laps given by rel when a loop-until-release lets go, then on
-   to the end). The voice and the streamer both map path frames with this, so they always agree. */
-static __inline int64_t sf_path_frame(int64_t p, int64_t ls, int64_t le, int loopy, int64_t rel) {
+/* The path coordinate where looping stops (loops continue to the sample end after it), or INT64_MAX when the
+   loop is infinite. Standard loops count repeated forward blocks of L after le; alternating loops count ping-pong
+   periods 2*(L-1) anchored at ls. rel is the completed-laps count given when a loop-until-release lets go. */
+static __inline int64_t sf_path_stop(int64_t ls, int64_t le, int loopy, int64_t rel, int alt, int64_t count) {
   int64_t L = le - ls;
-  if (!loopy || p < le) return p;
-  if (rel >= 0 && p >= le + rel * L) return p - rel * L;
+  if (!loopy || L <= 0) return INT64_MAX;
+  if (alt && L > 1) {
+    int64_t P = 2 * (L - 1), periods = -1;
+    if (count > 0) periods = count + 1;
+    if (rel >= 0 && (periods < 0 || rel + 1 < periods)) periods = rel + 1;
+    return periods < 0 ? INT64_MAX : ls + periods * P;
+  } else {
+    int64_t blocks = -1;
+    if (count > 0) blocks = count;
+    if (rel >= 0 && (blocks < 0 || rel < blocks)) blocks = rel;
+    return blocks < 0 ? INT64_MAX : le + blocks * L;
+  }
+}
+
+/* The sample frame at path frame p. A voice's path is its frames in the order it plays them: straight to the loop
+   end, then round the loop (forever, or until a loop count or the laps given by rel when a loop-until-release lets
+   go, then on to the end). The voice and the streamer both map path frames with this, so they always agree. */
+static __inline int64_t sf_path_frame(int64_t p, int64_t ls, int64_t le, int loopy, int64_t rel, int alt,
+                                      int64_t count) {
+  int64_t L = le - ls, stop;
+  if (!loopy || L <= 0 || p < le) return p;
+  stop = sf_path_stop(ls, le, 1, rel, alt, count);
+  if (alt && L > 1) {
+    int64_t P = 2 * (L - 1), off;
+    if (stop != INT64_MAX && p >= stop) return le + (p - stop);
+    off = (p - ls) % P;
+    if (off < 0) off += P;
+    return ls + (off <= L - 1 ? off : P - off);
+  }
+  if (stop != INT64_MAX && p >= stop) return p - (stop - le);
   return ls + (p - le) % L;
+}
+
+/* Number of path frames a looped voice will play at most, or INT64_MAX when infinite. */
+static __inline int64_t sf_path_total(int64_t end, int64_t ls, int64_t le, int loopy, int64_t rel, int alt,
+                                      int64_t count) {
+  int64_t stop;
+  if (!loopy) return end;
+  stop = sf_path_stop(ls, le, loopy, rel, alt, count);
+  if (stop == INT64_MAX) return INT64_MAX;
+  if (alt && le - ls > 1) return stop + (end - le);
+  return stop + (end - le);
 }
 
 typedef struct SfStream SfStream;

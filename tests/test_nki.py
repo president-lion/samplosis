@@ -363,25 +363,48 @@ def k42_header(comp_len, declen, monolith=False, patch_type=1):
     return bytes(h)
 
 
-def filelist_k42(paths):
-    out = u32(0)                                            # special files
-    out += u32(len(paths))
-    for p in paths:
+def filelist_k5_v3(paths, irs=(), stem="Test"):
+    def encode(p):
+        segs = []
+        parts = p.replace("\\", "/").split("/")
+        for part in parts[:-1]:
+            segs.append(b"\x02" + utf16(part))
+        segs.append(b"\x04" + utf16(parts[-1]))
+        return u32(len(segs)) + b"".join(segs)
+    entries = [stem + ".nkr", stem + ".nki"] + list(irs) + list(paths)
+    out = u16(3)
+    out += u32(len(entries) + 1)                            # one sentinel slot
+    out += b"\x00" * 8
+    for p in entries:
+        out += encode(p) + b"\x00" * 28
+    out += b"\x00" * 24
+    return out
+
+
+def filelist_k42(paths, irs=()):
+    def encode(p):
         parts = p.replace("\\", "/").split("/")
         segs = b""
         for part in parts[:-1]:
             segs += b"\x02" + utf16(part)
         segs += b"\x04" + utf16(parts[-1])
-        out += u32(len(parts)) + segs
+        return u32(len(parts)) + segs
+    out = u32(0)                                            # special files
+    out += u32(len(paths))
+    for p in paths:
+        out += encode(p)
+    out += u32(0) + u32(0)                                  # two empty lists
+    out += u32(len(irs)) + b"".join(encode(p) for p in irs) # list 4: IR samples
+    out += u32(0)
     return out
 
 
-def k42_stream(name="Compact", prog_vol=1.0, transpose=0, groups=(), zones=(), files=()):
+def k42_stream(name="Compact", prog_vol=1.0, transpose=0, groups=(), zones=(), files=(), irs=()):
     gchunks = [structured(0x90, gp, b"", gc) for gp, gc in groups]
     zchunks = [(gi, structured(0x93, zp, b"", zc)) for gi, zp, zc in zones]
     children = pchunk(0x33, array(gchunks)) + pchunk(0x34, array(zchunks, ref=True))
     prog = pchunk(0x28, structured(0x80, program_pub(name, volume=prog_vol, transpose=transpose), b"", children))
-    return prog + pchunk(0x3D, filelist_k42(list(files)))
+    return prog + pchunk(0x3D, filelist_k42(list(files), irs))
 
 
 def k42_standalone(stream):
@@ -479,9 +502,9 @@ def k42_scripted_program(name="Scripted", groups=(), zones=(), source=None, desc
 
 
 def k42_scripted_stream(name="Scripted", groups=(), zones=(), files=(), source=None, desc="", records=(),
-                        prog_extra=b""):
+                        prog_extra=b"", irs=()):
     prog = pchunk(0x28, k42_scripted_program(name, groups, zones, source, desc, records, prog_extra))
-    return prog + pchunk(0x3D, filelist_k42(list(files)))
+    return prog + pchunk(0x3D, filelist_k42(list(files), irs))
 
 
 def k42_program_struct(name, prog_vol=1.0, transpose=0, groups=(), zones=()):
@@ -563,7 +586,7 @@ def preset_note(lib, f, preset, key, vel=100, n=24000):
 
 def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=False, compressed=True, prog_vol=1.0,
                  stream_table=None, script=None, banked=False, raw_script=None, raw_records=(), raw_scripts=(),
-                 raw_script_block=None, prog_extra=b"", irs=()):
+                 raw_script_block=None, prog_extra=b"", irs=(), filelist_v3=False):
     """groups: (group chunks children bytes, group public[, group private bytes]); zones: (group_index, public,
     children); files: paths. stream_table (65536 bytes) encrypts the compressed subtree stream with the library's
     resource table. script: embedded KSP source text (in a synthetic PAR_SCRIPT-like chunk). banked: wrap the
@@ -608,7 +631,7 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
             extra += u32(len(r)) + r
         pub = b"\x60\x00" + u32(len(rb)) + rb + extra
         prog_children += pchunk(0x06, b"\x00" + pub)
-    fl = pchunk(0x4B, filelist_v2(list(files), irs))
+    fl = pchunk(0x4B, filelist_k5_v3(list(files), irs, stem=name) if filelist_v3 else filelist_v2(list(files), irs))
     if banked:
         prog_struct = structured(0x95, program_pub(name, volume=prog_vol), b"", prog_children)
         plist = u32(1) + prog_struct

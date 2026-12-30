@@ -107,8 +107,9 @@ typedef struct {
   float ph_z[2][4], ph_fb[2];
   double lofi_phase;
   /* guitar amp / transient shaper state */
-  double amp_lp[2], amp_hp[2], amp_mid[2];
-  double tr_fast[2], tr_slow[2];
+  double amp_lp[2], amp_hp[2], amp_mid[2], amp_tone[2], amp_air[2], amp_hp2[2];
+  double amp_phase, amp_noise_lp[2], lofi_noise_lp[2];
+  double tr_fast[2], tr_slow[2], tr_gain[2];
   /* reverb */
   KfxComb comb[2][KFX_NCOMB];
   KfxAp ap[2][KFX_NAP];
@@ -1602,14 +1603,28 @@ static void seqeq_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   }
 }
 
-/* Lo-Fi: bit-depth reduction and sample-and-hold rate reduction. */
+/* Lo-Fi: bit-depth reduction, sample-and-hold rate reduction, and optional noise with a colour control. */
 static void lofi_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   double bits = 1.0 + 15.0 * kclamp(s->p[P_LOFI_BITS] / 1000000.0, 0.0, 1.0);
   double q = pow(2.0, bits - 1.0);
   double step = 0.02 + 0.98 * kclamp(s->p[P_LOFI_FREQ] / 1000000.0, 0.0, 1.0);
+  double noise = kclamp(s->p[P_AMP_NOISE] / 1000000.0, 0.0, 1.0) * 0.35;
+  double color = kclamp(s->p[P_AMP_NOISECOLOR] / 1000000.0, 0.0, 1.0);
+  double nlp = exp(-2.0 * KFX_PI * (180.0 + 12000.0 * color) / rate);
   int i;
   for (i = 0; i < n; i++) {
     double a = l[i], b = r[i];
+    if (noise > 0.0) {
+      double ns;
+      s->dl_rng = s->dl_rng * 1664525u + 1013904223u;
+      ns = ((double)(s->dl_rng >> 8) / 16777216.0) * 2.0 - 1.0;
+      s->lofi_noise_lp[0] = s->lofi_noise_lp[0] * nlp + ns * (1.0 - nlp);
+      s->dl_rng = s->dl_rng * 1664525u + 1013904223u;
+      ns = ((double)(s->dl_rng >> 8) / 16777216.0) * 2.0 - 1.0;
+      s->lofi_noise_lp[1] = s->lofi_noise_lp[1] * nlp + ns * (1.0 - nlp);
+      a += s->lofi_noise_lp[0] * noise;
+      b += s->lofi_noise_lp[1] * noise;
+    }
     s->lofi_phase += step;
     if (s->lofi_phase >= 1.0) {
       s->lofi_phase -= floor(s->lofi_phase);
@@ -1620,7 +1635,34 @@ static void lofi_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   }
 }
 
-/* Guitar amp/cabinet family approximation: shared drive, tone and mix controls. */
+/* Distortion / Skreamer: drive, damping shape control and model curves. */
+static double dist_curve(double x, int model) {
+  switch (model) {
+    case 1: return x > 0 ? tanh(x) : 0.7 * tanh(1.4 * x);              /* asymmetric tube */
+    case 2: return x < -1.0 ? -1.0 : x > 1.0 ? 1.0 : x;                 /* hard clip */
+    case 3: { double s = x >= 0 ? 1.0 : -1.0; return s * (1.0 - exp(-fabs(x) * 1.5)); } /* fuzz */
+    case 4: return x / (1.0 + fabs(x));                                /* soft transistor */
+    default: return tanh(x);
+  }
+}
+static void distortion_run(KFxSlot *s, float *l, float *r, int n, double rate) {
+  double drive = pow(10.0, (kclamp(s->p[P_DRIVE] / 1000000.0, 0.0, 1.0) - 0.5) * 30.0 / 20.0);
+  double damp = kclamp(s->p[P_SHAPE] / 1000000.0, 0.0, 1.0);
+  int model = (int)(s->p[P_SHAPE_TYPE] + 0.5);
+  double lp = exp(-2.0 * KFX_PI * (700.0 + 14000.0 * damp) / rate);
+  double makeup = 1.0 / (1.0 + 0.35 * drive);
+  int i;
+  for (i = 0; i < n; i++) {
+    double a = dist_curve(l[i] * (1.0 + drive * 4.0), model);
+    double b = dist_curve(r[i] * (1.0 + drive * 4.0), model);
+    s->tp_lp[0] = s->tp_lp[0] * lp + a * (1.0 - lp);
+    s->tp_lp[1] = s->tp_lp[1] * lp + b * (1.0 - lp);
+    l[i] = (float)(s->tp_lp[0] * makeup);
+    r[i] = (float)(s->tp_lp[1] * makeup);
+  }
+}
+
+/* Guitar amp/cabinet family approximation: shared drive, tone, filter, air, tremolo, noise and mix controls. */
 static void amp_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   double drive = pow(10.0, eq_norm_db(s->p[P_AMP_DRIVE], 24.0) / 20.0);
   double gain = pow(10.0, eq_norm_db(s->p[P_AMP_GAIN], 18.0) / 20.0);
@@ -1635,42 +1677,83 @@ static void amp_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   double air_c = 1.0 - exp(-2.0 * KFX_PI * 8000.0 / rate);
   double cab_lp = 1.0 - exp(-2.0 * KFX_PI * (2200.0 + 6000.0 * kclamp(s->p[P_AMP_CAB_SIZE] / 1000000.0, 0, 1)) / rate);
   double mix = kclamp(s->p[P_AMP_MIX] / 1000000.0, 0.0, 1.0);
-  int mono = s->p[P_AMP_MONO] > 0.5, i, ch;
+  double tone_hz = 450.0 + 15500.0 * kclamp(s->p[P_AMP_TONE] / 1000000.0, 0.0, 1.0);
+  double tone_c = 1.0 - exp(-2.0 * KFX_PI * tone_hz / rate);
+  double filter_hz = 30.0 + 2400.0 * kclamp(s->p[P_AMP_FILTER] / 1000000.0, 0.0, 1.0);
+  double filt_c = 1.0 - exp(-2.0 * KFX_PI * filter_hz / rate);
+  double cab_air = kclamp(s->p[P_AMP_CAB_AIR] / 1000000.0, 0.0, 1.0);
+  double air_hz = 3000.0 + 9000.0 * cab_air, air_hp = 1.0 - exp(-2.0 * KFX_PI * air_hz / rate);
+  double trem_d = kclamp(s->p[P_AMP_TREMDEPTH] / 1000000.0, 0.0, 1.0);
+  double trem_hz = 0.3 + 15.0 * kclamp(s->p[P_AMP_TREMSPEED] / 1000000.0, 0.0, 1.0);
+  double trem_step = 2.0 * KFX_PI * trem_hz / rate;
+  double noise = kclamp(s->p[P_AMP_NOISE] / 1000000.0, 0.0, 1.0) * 0.25;
+  double ncolor = kclamp(s->p[P_AMP_NOISECOLOR] / 1000000.0, 0.0, 1.0);
+  double nlp = exp(-2.0 * KFX_PI * (120.0 + 11000.0 * ncolor) / rate);
+  int mono = s->p[P_AMP_MONO] > 0.5, model = (int)(s->p[P_AMP_SHAPE_TYPE] + 0.5), i, ch;
   double shape = 0.25 + 2.5 * kclamp(s->p[P_AMP_SHAPE] / 1000000.0, 0.0, 1.0);
+  if (model < 0 || model > 4) model = 0;
   for (i = 0; i < n; i++) {
     double dryl = l[i], dryr = r[i];
     double a = dryl * drive * gain * shape, b = dryr * drive * gain * shape;
     if (mono) { double m = (a + b) * 0.5; a = b = m; }
-    a = tanh(a); b = tanh(b);
-    for (ch = 0; ch < 2; ch++) {
-      double x = ch ? b : a;
-      double ylo, yhp, ymid, yair, y;
-      s->amp_lp[ch] += lo_c * (x - s->amp_lp[ch]);
-      s->amp_hp[ch] += hi_c * (x - s->amp_hp[ch]);
-      s->amp_mid[ch] += air_c * (x - s->amp_mid[ch]);
-      ylo = s->amp_lp[ch];
-      yhp = x - s->amp_hp[ch];
-      ymid = s->amp_hp[ch] - s->amp_lp[ch];
-      yair = x - s->amp_mid[ch];
-      y = ylo * gb + ymid * gm + yhp * gt + yair * (gp - 1.0) * 0.5;
-      y *= master;
-      y = y * (1.0 - kclamp(0.9 * cab_lp, 0.0, 0.9)) + (ch ? b : a) * kclamp(0.9 * cab_lp, 0.0, 0.9);
-      if (ch == 0) l[i] = (float)(dryl * pro + y * mix);
-      else r[i] = (float)(dryr * pro + y * mix);
+    a = dist_curve(a, model); b = dist_curve(b, model);
+    if (noise > 0.0) {
+      double ns;
+      s->dl_rng = s->dl_rng * 1664525u + 1013904223u;
+      ns = ((double)(s->dl_rng >> 8) / 16777216.0) * 2.0 - 1.0;
+      s->amp_noise_lp[0] = s->amp_noise_lp[0] * nlp + ns * (1.0 - nlp);
+      s->dl_rng = s->dl_rng * 1664525u + 1013904223u;
+      ns = ((double)(s->dl_rng >> 8) / 16777216.0) * 2.0 - 1.0;
+      s->amp_noise_lp[1] = s->amp_noise_lp[1] * nlp + ns * (1.0 - nlp);
+    } else s->amp_noise_lp[0] = s->amp_noise_lp[1] = 0.0;
+    s->amp_phase += trem_step;
+    if (s->amp_phase > 2.0 * KFX_PI) s->amp_phase -= 2.0 * KFX_PI;
+    {
+      double trem = 1.0 - trem_d * 0.5 * (1.0 + sin(s->amp_phase));
+      for (ch = 0; ch < 2; ch++) {
+        double x = ch ? b : a;
+        double ylo, yhp, ymid, yair, y;
+        s->amp_lp[ch] += lo_c * (x - s->amp_lp[ch]);
+        s->amp_hp[ch] += hi_c * (x - s->amp_hp[ch]);
+        s->amp_mid[ch] += air_c * (x - s->amp_mid[ch]);
+        ylo = s->amp_lp[ch];
+        yhp = x - s->amp_hp[ch];
+        ymid = s->amp_hp[ch] - s->amp_lp[ch];
+        yair = x - s->amp_mid[ch];
+        y = ylo * gb + ymid * gm + yhp * gt + yair * (gp - 1.0) * 0.5;
+        y *= master;
+        y = y * (1.0 - kclamp(0.9 * cab_lp, 0.0, 0.9)) + (ch ? b : a) * kclamp(0.9 * cab_lp, 0.0, 0.9);
+        s->amp_tone[ch] += tone_c * (y - s->amp_tone[ch]);
+        y = s->amp_tone[ch];
+        s->amp_hp2[ch] += filt_c * (y - s->amp_hp2[ch]);
+        y -= s->amp_hp2[ch] * (0.25 + 0.75 * kclamp(s->p[P_AMP_FILTER] / 1000000.0, 0.0, 1.0));
+        if (cab_air > 0.0) {
+          double ah;
+          s->amp_air[ch] += air_hp * (y - s->amp_air[ch]);
+          ah = y - s->amp_air[ch];
+          y += ah * cab_air * 0.8;
+        }
+        y = y * trem + s->amp_noise_lp[ch] * noise;
+        if (ch == 0) l[i] = (float)(dryl * pro + y * mix);
+        else r[i] = (float)(dryr * pro + y * mix);
+      }
     }
   }
 }
 
-/* Transient Master approximation: fast/slow envelope difference drives attack shaping, slow envelope sustain. */
+/* Transient Master: fast/slow envelope difference drives attack shaping, slow envelope sustain; smooth reduces
+   the attack/sustain detector swing. */
 static void transient_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   double in = pow(10.0, eq_norm_db(s->p[P_TR_INPUT], 24.0) / 20.0);
   double att = (s->p[P_TR_ATTACK] - 500000.0) / 500000.0;
   double sus = (s->p[P_TR_SUSTAIN] - 500000.0) / 500000.0;
-  double fast_c = 1.0 - exp(-2.0 * KFX_PI * 60.0 / rate);
-  double slow_c = 1.0 - exp(-2.0 * KFX_PI * 8.0 / rate);
+  double smooth = kclamp(s->p[P_TR_SMOOTH] / 1000000.0, 0.0, 1.0);
+  double fast_c = 1.0 - exp(-2.0 * KFX_PI * (60.0 - 40.0 * smooth) / rate);
+  double slow_c = 1.0 - exp(-2.0 * KFX_PI * (8.0 - 4.5 * smooth) / rate);
+  double g_sm = 1.0 - exp(-2.0 * KFX_PI * (350.0 - 300.0 * smooth) / rate);
   int i;
   for (i = 0; i < n; i++) {
-    double a = l[i] * in, b = r[i] * in, outl, outr;
+    double a = l[i] * in, b = r[i] * in, outl, outr, target;
     double fa = fabs(a), fb = fabs(b), tr;
     s->tr_fast[0] += fast_c * (fa - s->tr_fast[0]);
     s->tr_fast[1] += fast_c * (fb - s->tr_fast[1]);
@@ -1678,10 +1761,14 @@ static void transient_run(KFxSlot *s, float *l, float *r, int n, double rate) {
     s->tr_slow[1] += slow_c * (s->tr_fast[1] - s->tr_slow[1]);
     tr = (s->tr_fast[0] - s->tr_slow[0]) * 2.5;
     if (tr < -0.9) tr = -0.9; else if (tr > 2.0) tr = 2.0;
-    outl = a * (1.0 + att * tr) * (1.0 + sus * kclamp(s->tr_slow[0] * 1.5, 0.0, 0.6));
+    target = (1.0 + att * tr) * (1.0 + sus * kclamp(s->tr_slow[0] * 1.5, 0.0, 0.6));
+    s->tr_gain[0] += g_sm * (target - s->tr_gain[0]);
+    outl = a * s->tr_gain[0];
     tr = (s->tr_fast[1] - s->tr_slow[1]) * 2.5;
     if (tr < -0.9) tr = -0.9; else if (tr > 2.0) tr = 2.0;
-    outr = b * (1.0 + att * tr) * (1.0 + sus * kclamp(s->tr_slow[1] * 1.5, 0.0, 0.6));
+    target = (1.0 + att * tr) * (1.0 + sus * kclamp(s->tr_slow[1] * 1.5, 0.0, 0.6));
+    s->tr_gain[1] += g_sm * (target - s->tr_gain[1]);
+    outr = b * s->tr_gain[1];
     if (outl > 4.0) outl = 4.0; else if (outl < -4.0) outl = -4.0;
     if (outr > 4.0) outr = 4.0; else if (outr < -4.0) outr = -4.0;
     l[i] = (float)outl; r[i] = (float)outr;
@@ -1714,7 +1801,7 @@ static void kfx_run_slot(KFxSlot *s, float *l, float *r, int n, double bpm, doub
     case KSP_EFX_TRANS_MASTER: transient_run(s, l, r, n, rate); break;
     case KSP_EFX_OTHER: amp_run(s, l, r, n, rate); break;
     case KSP_EFX_DISTORTION: case KSP_EFX_DSTORTION: case KSP_EFX_SKREAMER:
-      tape_run(s, l, r, n, rate); break;
+      distortion_run(s, l, r, n, rate); break;
     default: break;
   }
 }

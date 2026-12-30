@@ -221,6 +221,52 @@ static char *nki_dup(const char *s) {
   return p;
 }
 
+static const char *nki_base(const char *p);
+static int nki_path_has_ci(const char *path, const char *needle) {
+  size_t n = strlen(needle), i;
+  if (!path || !n) return 0;
+  for (; *path; path++) {
+    for (i = 0; i < n; i++) {
+      char a = path[i], b = needle[i];
+      if (!a) return 0;
+      if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+      if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+      if (a != b) break;
+    }
+    if (i == n) return 1;
+  }
+  return 0;
+}
+static int nki_path_ends_ci(const char *path, const char *suffix) {
+  size_t n = strlen(path), m = strlen(suffix), i;
+  if (n < m) return 0;
+  path += n - m;
+  for (i = 0; i < m; i++) {
+    char a = path[i], b = suffix[i];
+    if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+    if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+    if (a != b) return 0;
+  }
+  return 1;
+}
+/* IR sample names from a Kontakt file list: basename only, kept in file-index order; an empty slot keeps
+   indices aligned when the surrounding table also holds non-IR entries (modern FILENAME_LIST version 3) */
+static int nki_add_ir_path(Nki *n, const char *path) {
+  const char *base;
+  char *s;
+  if (!n || !path) return 1;
+  base = nki_base(path);
+  if (!base[0]) path = "";
+  if (!nki_grow((void **)&n->ir_paths, &n->cap_ir_paths, n->nir_paths + 1, sizeof *n->ir_paths)) return 0;
+  s = nki_dup(base);
+  if (!s) return 0;
+  n->ir_paths[n->nir_paths++] = s;
+  return 1;
+}
+static int nki_add_ir_slot(Nki *n, const char *path, int is_ir) {
+  return nki_add_ir_path(n, is_ir ? path : "");
+}
+
 static const char *nki_base(const char *p) {
   const char *b = p, *q;
   for (q = p; *q; q++) if (*q == '\\' || *q == '/' || *q == ':') b = q + 1;
@@ -445,6 +491,18 @@ static void nki_emit_zone_fades(SfzBuild *b, const NkiZone *z, int lok, int hik,
 }
 static void nki_opf(SfzBuild *b, const char *name, double v) { char t[64]; snprintf(t, sizeof t, "%.6f", v); sfz_opcode(b, name, t); }
 static double fx_gain_param(float v);
+static void nki_emit_loop_extra(SfzBuild *b, const Nki *n, const NkiZone *z) {
+  if (z->loop_count > 0) nki_opi(b, "loop_count", z->loop_count);
+  if (z->alt_loop) nki_opi(b, "loop_alt", 1);
+  if (z->loop_off >= 0 && z->loop_off < n->nloops) {
+    const NkiLoop *l = &n->loops[z->loop_off];
+    if (l->present) {
+      if (l->xfade > 0) nki_opi(b, "loop_xfade_frames", l->xfade);
+      if (l->tuning > 0 && fabs((double)l->tuning - 1.0) > 1e-6)
+        nki_opd(b, "loop_tuning", 1200.0 * log((double)l->tuning) / log(2.0));
+    }
+  }
+}
 
 static double nki_tune_semis(double ratio) {
   if (!(ratio > 0)) return 0;
@@ -558,8 +616,6 @@ static void nki_scan_script_support(const char *src, int *fx, int *filt, int *mo
   }
 }
 static void nki_report_ignored(SfzBuild *b, const Nki *n) {
-  if (n->ig_altloop) sfz_ignored(b, "alternating loops");
-  if (n->ig_xfade) sfz_ignored(b, "loop crossfades");
   if (n->ig_other_mod || (n->ig_lfo_mod && !n->scripted)) sfz_ignored(b, "unsupported modulators");
   if (n->ig_other_env) sfz_ignored(b, "pitch and filter envelopes");
   if (n->ig_other_start) sfz_ignored(b, "other start criteria");
@@ -716,8 +772,7 @@ static int nki_feed_raw(SfzBuild *b, Nki *n, int script) {
           sfz_opcode(b, "loop_mode", mode == 2 ? "loop_sustain" : "loop_continuous");
           if (z->loop_end > z->loop_start) { nki_opi(b, "loop_start", z->loop_start); nki_opi(b, "loop_end", z->loop_end); }
           else sfz_loop_whole(b);
-          if (z->loop_count > 0) nki_opi(b, "loop_count", z->loop_count);
-          if (z->alt_loop) nki_opi(b, "loop_alt", 1);
+          nki_emit_loop_extra(b, n, z);
         } else if (mode == 3) sfz_opcode(b, "loop_mode", "one_shot");
         else sfz_opcode(b, "loop_mode", "no_loop");
       }
@@ -2108,13 +2163,27 @@ static int k4_read_path_list(K4Cur *c, K4Paths *out) {
   return 1;
 }
 
-static int k4_parse_filelist(const uint8_t *d, size_t n, K4Paths *out) {
+static int k4_parse_filelist(const uint8_t *d, size_t n, K4Paths *out, Nki *nk) {
   K4Cur c; K4Paths special;
   memset(&special, 0, sizeof special);
   c.p = d; c.n = n; c.at = 0;
   if (!k4_read_path_list(&c, &special)) return 0;
   k4_paths_free(&special);
-  return k4_read_path_list(&c, out);
+  if (!k4_read_path_list(&c, out)) return 0;
+  /* further path lists follow: list 4 is the IR sample list in compact files */
+  {
+    int li = 2;
+    while (c.at < c.n) {
+      K4Paths extra; int k;
+      memset(&extra, 0, sizeof extra);
+      if (!k4_read_path_list(&c, &extra)) { k4_paths_free(&extra); break; }
+      if (li == 4)
+        for (k = 0; k < extra.n; k++) if (!nki_add_ir_path(nk, extra.v[k])) { k4_paths_free(&extra); return 0; }
+      k4_paths_free(&extra);
+      li++;
+    }
+  }
+  return 1;
 }
 
 /* compact monolith directory: tables of typed entries pointing at embedded WAVs and the compact NKI */
@@ -2793,7 +2862,7 @@ static int k4_parse_program(K4Ctx *x, const K4Struct *ps) {
 
 static int k4_setup_files(K4Ctx *x, const uint8_t *fl_body, size_t fl_len) {
   size_t i;
-  if (fl_body && !k4_parse_filelist(fl_body, fl_len, &x->files)) return 0;
+  if (fl_body && !k4_parse_filelist(fl_body, fl_len, &x->files, x->n)) return 0;
   x->file_sid = malloc((size_t)(x->files.n ? x->files.n : 1) * sizeof *x->file_sid);
   if (!x->file_sid) return 0;
   for (i = 0; i < (size_t)x->files.n; i++) x->file_sid[i] = -2;
@@ -3375,15 +3444,7 @@ static int k5_read_files(Rd *r, Nki *n, int add, uint32_t *count_out) {
   return 1;
 }
 static int k5_add_ir_path(Nki *n, const char *path) {
-  const char *base = path, *p; char *s;
-  if (!n || !path || !path[0]) return 1;
-  for (p = path; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
-  if (!base[0]) return 1;
-  if (!nki_grow((void **)&n->ir_paths, &n->cap_ir_paths, n->nir_paths + 1, sizeof *n->ir_paths)) return 0;
-  s = nki_dup(base);
-  if (!s) return 0;
-  n->ir_paths[n->nir_paths++] = s;
-  return 1;
+  return nki_add_ir_path(n, path);
 }
 static int k5_read_ir_files(Rd *r, Nki *n) {
   uint32_t cnt, i;
@@ -3407,11 +3468,14 @@ static int k5_filelist(Nki *n, const KPChunk *fl) {
       if (!rd_u32(&r, &cnt) || (int32_t)cnt < 0 || cnt > NKI_MAX_PATHS) return 0;
       if (!rd_skip(&r, 8)) return 0;
       for (i = 0; i + 1 < cnt; i++) {
+        int is_ir;
         if (!k5_read_file(&r, path, sizeof path)) return 0;
+        is_ir = nki_path_has_ci(path, "ir_samples");
         if (path[0]) {
           size_t l; for (l = 0; path[l]; l++) if (path[l] == '/') path[l] = '\\';
           if (n->ns >= NKI_MAX_SAMPLES || nki_add_path(n, path, 0) < 0) return 0;
         }
+        if (!nki_add_ir_slot(n, path, is_ir)) return 0;
         if (r.at + 28 <= r.n) r.at += 28; else r.at = r.n;
       }
       if (r.at + 24 <= r.n) r.at += 24; else r.at = r.n;
@@ -4804,8 +4868,7 @@ static int snap_emit_region(SfzBuild *b, Nki *n, const NkiSnap *s, int gi, const
     sfz_opcode(b, "loop_mode", mode == 2 ? "loop_sustain" : "loop_continuous");
     if (z->loop_end > z->loop_start) { nki_opi(b, "loop_start", z->loop_start); nki_opi(b, "loop_end", z->loop_end); }
     else sfz_loop_whole(b);
-    if (z->loop_count > 0) nki_opi(b, "loop_count", z->loop_count);
-    if (z->alt_loop) nki_opi(b, "loop_alt", 1);
+    nki_emit_loop_extra(b, n, z);
   } else if (mode == 3) sfz_opcode(b, "loop_mode", "one_shot");
   else sfz_opcode(b, "loop_mode", "no_loop");
   if (trig == 1) sfz_opcode(b, "trigger", "release");

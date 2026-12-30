@@ -1131,6 +1131,9 @@ static void ksp_apply_visibility(Gui *g) {
       ShowWindow(k->label, SW_HIDE);
       ShowWindow(k->tb, SW_HIDE); ShowWindow(k->ed, SW_HIDE); ShowWindow(k->combo, SW_HIDE);
       ShowWindow(k->chk, SW_SHOW);
+    } else if (k->kind == SMP_KSP_UI_METER) {
+      ShowWindow(k->label, SW_SHOW);
+      ShowWindow(k->tb, SW_HIDE); ShowWindow(k->ed, SW_HIDE); ShowWindow(k->chk, SW_HIDE); ShowWindow(k->combo, SW_HIDE);
     } else {
       ShowWindow(k->label, SW_SHOW);
       ShowWindow(k->tb, SW_HIDE); ShowWindow(k->ed, SW_HIDE); ShowWindow(k->chk, SW_HIDE);
@@ -1215,6 +1218,11 @@ static void ksp_rebuild(Gui *g, int n) {
       SetWindowTextW(k->chk, w);
       SendMessageW(k->chk, BM_SETCHECK, k->info.value != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
       shown = k->chk;
+    } else if (k->kind == SMP_KSP_UI_METER) {
+      char mtxt[320];
+      snprintf(mtxt, sizeof mtxt, "%s: %.1f", label, k->info.value);
+      set_text(k->label, mtxt);
+      shown = k->label;
     } else {
       int mc = smp_plug_ksp_ui_menu_count(g->P, idx), j, sel = -1;
       set_text(k->label, label);
@@ -1249,6 +1257,13 @@ static void ksp_sync(Gui *g) {
     } else if (k->kind == SMP_KSP_UI_SWITCH) {
       LRESULT want = inf.value != 0 ? BST_CHECKED : BST_UNCHECKED;
       if (SendMessageW(k->chk, BM_GETCHECK, 0, 0) != want) SendMessageW(k->chk, BM_SETCHECK, want, 0);
+    } else if (k->kind == SMP_KSP_UI_METER) {
+      char mtxt[320], label[280];
+      if (inf.script_title[0] && strcmp(inf.label, inf.script_title))
+        snprintf(label, sizeof label, "%s: %s", inf.script_title, inf.label);
+      else snprintf(label, sizeof label, "%s", inf.label);
+      snprintf(mtxt, sizeof mtxt, "%s: %.1f", label, inf.value);
+      set_text(k->label, mtxt);
     } else {
       int mc = smp_plug_ksp_ui_menu_count(g->P, k->idx), j, sel = -1;
       for (j = 0; j < mc; j++) {
