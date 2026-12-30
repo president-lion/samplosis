@@ -449,13 +449,17 @@ def k42_script_slot(source=None, desc="", records=()):
     return out + b"\x00"
 
 
-def k42_scripted_stream(name="Scripted", groups=(), zones=(), files=(), source=None, desc="", records=()):
+def k42_scripted_program(name="Scripted", groups=(), zones=(), source=None, desc="", records=()):
     gchunks = [structured(0x90, gp, b"", gc) for gp, gc in groups]
     zchunks = [(gi, structured(0x93, zp, b"", zc)) for gi, zp, zc in zones]
     children = pchunk(0x33, array(gchunks)) + pchunk(0x34, array(zchunks, ref=True))
     slots = k42_script_slot(source, desc, records) + k42_script_slot() * 4
     priv = bytes(66) + slots + bytes(15)
-    prog = pchunk(0x28, structured(0x80, program_pub(name), priv, children))
+    return structured(0x80, program_pub(name), priv, children)
+
+
+def k42_scripted_stream(name="Scripted", groups=(), zones=(), files=(), source=None, desc="", records=()):
+    prog = pchunk(0x28, k42_scripted_program(name, groups, zones, source, desc, records))
     return prog + pchunk(0x3D, filelist_k42(list(files)))
 
 
@@ -614,7 +618,18 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
     return path
 
 
-def _k5_program_chunk(name, groups=(), zones=(), raw_script=None, raw_records=()):
+def _k5_script_block(source, desc, title, recs):
+    rb = source.encode("utf-8") if isinstance(source, str) else source
+    db = desc.encode("utf-8") if isinstance(desc, str) else desc
+    tb = title.encode("utf-8") if isinstance(title, str) else title
+    extra = bytes(7) + u32(len(db)) + db + u32(len(tb)) + tb + u32(len(recs))
+    for rec in recs:
+        r = rec.encode("utf-8") if isinstance(rec, str) else rec
+        extra += u32(len(r)) + r
+    return b"\x60\x00" + u32(len(rb)) + rb + extra
+
+
+def _k5_program_chunk(name, groups=(), zones=(), raw_script=None, raw_records=(), raw_script_block=None):
     g_chunks = [structured(0x96, gp, b"", gc) for gp, gc in groups]
     z_chunks = [(gi, structured(0x9C, zp, b"", zc)) for gi, zp, zc in zones]
     prog_children = pchunk(0x33, array(g_chunks)) + pchunk(0x34, array(z_chunks, ref=True))
@@ -626,6 +641,9 @@ def _k5_program_chunk(name, groups=(), zones=(), raw_script=None, raw_records=()
             extra += u32(len(r)) + r
         pub = b"\x60\x00" + u32(len(rb)) + rb + extra
         prog_children += pchunk(0x06, b"\x00" + pub)
+    if raw_script_block is not None:
+        pub = _k5_script_block(*raw_script_block)
+        prog_children += pchunk(0x06, b"\x00" + pub)
     return structured(0x95, program_pub(name), b"", prog_children)
 
 
@@ -635,7 +653,7 @@ def write_k5_nkm(path, programs, files=()):
     containers = []
     for pr in programs:
         prog = _k5_program_chunk(pr["name"], pr.get("groups", ()), pr.get("zones", ()),
-                                 pr.get("raw_script"), pr.get("raw_records", ()))
+                                 pr.get("raw_script"), pr.get("raw_records", ()), pr.get("raw_script_block"))
         plist = u32(1) + prog
         containers.append(pchunk(0x29, structured(0x50, b"\x00" * 12, b"",
                                                   pchunk(0x2B, b"") + pchunk(0x36, plist))))

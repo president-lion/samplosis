@@ -238,6 +238,7 @@ typedef struct { char *name; int size, is_str; int *vals; char *sval; } PgsKey;
 struct ScriptCtx {
   struct SmpSynth *s;
   int chan, preset, ngroups, mask_bytes;
+  const KspPart *part;            /* scripted part metadata for this channel's preset */
   KspState *sts[KSP_MAX_SCRIPT_SLOTS];
   int nst, cur_slot;
   char persist_buf[160];          /* an overridden persistent value, for read_persistent_var during init */
@@ -858,15 +859,15 @@ static void script_release_event(SmpSynth *s, ScriptCtx *sc, int ei, int kill) {
   if (ev->voice_count == 0) ev->active = 0;
 }
 static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
-  KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+  const KspPart *kp = sc->part;
   ScriptEvent *ev = &sc->ev[ei];
   int k;
-  if (!kf || !ev->active || ev->started) return;
+  if (!kp || !ev->active || ev->started) return;
   ev->started = 1;
   if (ev->length_us > 0) ev->stop_at = (double)(s->now ? s->now : s->clock) + ev->length_us * 1e-6 * s->rate;
-  for (k = 0; k < kf->nregions; k++) {
-    const SmpSfRegion *r = &kf->regions[k];
-    int g = kf->region_group[k];
+  for (k = 0; k < kp->nregions; k++) {
+    const SmpSfRegion *r = &kp->regions[k];
+    int g = kp->region_group[k];
     int at; Slot *t; float gg;
     if (g < 0 || g >= sc->ngroups) continue;
     if (!((ev->mask[g >> 3] >> (g & 7)) & 1)) continue;
@@ -877,8 +878,8 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     at = free_slot(s);
     if (at < 0) break;
     if (ev->voice_count == 0) {
-      int zi = kf->region_zone ? kf->region_zone[k] : 0;
-      ev->zone_id = (kf->zone_ids && zi >= 0 && zi < kf->nzones) ? kf->zone_ids[zi] : zi;
+      int zi = kp->region_zone ? kp->region_zone[k] : 0;
+      ev->zone_id = (kp->zone_ids && zi >= 0 && zi < kp->nzones) ? kp->zone_ids[zi] : zi;
     }
     t = &s->sl[at];
     memset(t, 0, sizeof *t);
@@ -888,8 +889,8 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     t->script_transpose = sc->master_tune + sc->group_tune[g] + sc->group_cvpitch[g] + ev->tune_semi;
     t->script_base_pan = r->gen[G_PAN];
     if (r->cond.pair) t->script_pair_side = 1;
-    else if (k + 1 < kf->nregions && kf->regions[k + 1].cond.pair &&
-             kf->region_group[k + 1] == g && kf->region_zone[k + 1] == kf->region_zone[k])
+    else if (k + 1 < kp->nregions && kp->regions[k + 1].cond.pair &&
+             kp->region_group[k + 1] == g && kp->region_zone[k + 1] == kp->region_zone[k])
       t->script_pair_side = -1;
     t->dyn = *r; t->reg = &t->dyn;
     t->script_eq_base = r->cond.xdsp;
@@ -917,7 +918,7 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     }
     if (sc->group_pan) t->dyn.gen[G_PAN] = (int16_t)script_slot_pan(sc, t);
     /* link stereo pairs for voice counting and stealing (the follower follows the leader in the template bank) */
-    if (r->cond.pair && k > 0 && kf->regions[k - 1].sample >= 0) {
+    if (r->cond.pair && k > 0 && kp->regions[k - 1].sample >= 0) {
       int j2;
       for (j2 = sc->nslots - 1; j2 >= 0; j2--) {
         int pa = sc->slots[j2];
@@ -1501,19 +1502,19 @@ static float script_lfo_factor(const ScriptCtx *sc, int group) {
   return (float)(1.0 - (double)sc->group_lfo_depth[group] * sc->group_lfo_depth[group] * (0.5 - 0.5 * s));
 }
 static double script_cc_gain(const ScriptCtx *sc, int group) {
-  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  const KspPart *kp = sc->part;
   double g = 1.0; int i, n;
-  if (!kf || group < 0 || group >= kf->ngroups || !kf->group_nccvol || !kf->group_ccvol) return 1.0;
-  n = kf->group_nccvol[group];
+  if (!kp || group < 0 || group >= kp->ngroups || !kp->group_nccvol || !kp->group_ccvol) return 1.0;
+  n = kp->group_nccvol[group];
   if (n > KSP_MAX_GROUP_CCVOL) n = KSP_MAX_GROUP_CCVOL;
   for (i = 0; i < n; i++) {
-    const KspCcVol *m = &kf->group_ccvol[group * KSP_MAX_GROUP_CCVOL + i];
+    const KspCcVol *m = &kp->group_ccvol[group * KSP_MAX_GROUP_CCVOL + i];
     int cc = m->cc & 127, v;
     double c;
     if (!sc->s->ch[sc->chan].cc_set[cc]) continue;   /* a controller never given a value is neutral */
     v = sc->s->ch[sc->chan].c.cc[cc];
-    c = (m->curve >= 0 && m->curve < kf->ncc_curves && kf->cc_curves)
-          ? kf->cc_curves[m->curve][v] : (double)v / 127.0;
+    c = (m->curve >= 0 && m->curve < kp->ncc_curves && kp->cc_curves)
+          ? kp->cc_curves[m->curve][v] : (double)v / 127.0;
     g *= (double)m->depth * c;
   }
   return g;
@@ -1998,52 +1999,52 @@ static double host_get_engine_par(void *ctx, int par, int group, int slot, int b
   return 0;
 }
 static int script_zone_index(ScriptCtx *sc, int id) {
-  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  if (!kf || id < 0) return -1;
-  if (kf->zone_map) return id < kf->zone_map_n ? kf->zone_map[id] : -1;
-  return id < kf->nzones ? id : -1;
+  const KspPart *kp = sc->part;
+  if (!kp || id < 0) return -1;
+  if (kp->zone_map) return id < kp->zone_map_n ? kp->zone_map[id] : -1;
+  return id < kp->nzones ? id : -1;
 }
 static int host_get_sample_length(void *ctx, int zone) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part;
   int rate, zi;
-  if (!kf || kf->nzones <= 0) return 0;
+  if (!kp || kp->nzones <= 0) return 0;
   zi = script_zone_index(sc, zone);
   if (zi < 0) return 0;
-  rate = (kf->zone_rate && kf->zone_rate[zi] > 0) ? kf->zone_rate[zi] : (int)(sc->s->rate + 0.5);
-  if (rate <= 0 || kf->zone_frames[zi] == 0) return 0;
-  return (int)((double)kf->zone_frames[zi] * 1000000.0 / (double)rate);
+  rate = (kp->zone_rate && kp->zone_rate[zi] > 0) ? kp->zone_rate[zi] : (int)(sc->s->rate + 0.5);
+  if (rate <= 0 || kp->zone_frames[zi] == 0) return 0;
+  return (int)((double)kp->zone_frames[zi] * 1000000.0 / (double)rate);
 }
 static int host_zone_slice_start(void *ctx, int zone, int state) {
   (void)ctx; (void)zone; (void)state; return 0;
 }
 static int host_num_zones(void *ctx) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  return kf ? kf->nzones : 0;
+  ScriptCtx *sc = (ScriptCtx *)ctx;
+  return sc->part ? sc->part->nzones : 0;
 }
 static int script_zone_region(ScriptCtx *sc, int zone) {
-  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int i, zi;
-  if (!kf) return -1;
+  const KspPart *kp = sc->part; int i, zi;
+  if (!kp) return -1;
   zi = script_zone_index(sc, zone);
   if (zi < 0) return -1;
-  for (i = 0; i < kf->nregions; i++) if (kf->region_zone && kf->region_zone[i] == zi) return i;
+  for (i = 0; i < kp->nregions; i++) if (kp->region_zone && kp->region_zone[i] == zi) return i;
   return -1;
 }
 static int host_zone_get_par(void *ctx, int zone, int par) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part;
   int ri, zi; const SmpSfRegion *r;
-  if (!kf || par < 0 || par >= KSP_ZP_COUNT) return 0;
+  if (!kp || par < 0 || par >= KSP_ZP_COUNT) return 0;
   zi = script_zone_index(sc, zone);
   if (zi < 0) return 0;
   if (sc->zone_ov) { int v = sc->zone_ov[zi * KSP_ZP_COUNT + par]; if (v >= 0) return v; }
   ri = script_zone_region(sc, zone); if (ri < 0) return 0;
-  r = &kf->regions[ri];
+  r = &kp->regions[ri];
   switch (par) {
     case KSP_ZP_HIGH_KEY: return r->hikey;
     case KSP_ZP_LOW_KEY: return r->lokey;
     case KSP_ZP_HIGH_VELO: return r->hivel;
     case KSP_ZP_LOW_VELO: return r->lovel;
     case KSP_ZP_ROOT_KEY: return (r->gen[58] > 0 && r->gen[58] <= 127) ? r->gen[58] : 60;
-    case KSP_ZP_GROUP: return kf->region_group ? kf->region_group[ri] : 0;
+    case KSP_ZP_GROUP: return kp->region_group ? kp->region_group[ri] : 0;
     case KSP_ZP_VOLUME: return (int)(r->cond.gain * 630000.0 + 0.5);
     case KSP_ZP_PAN: return 500000;
     case KSP_ZP_TUNE: return 500000;
@@ -2060,20 +2061,20 @@ static int host_zone_get_par(void *ctx, int zone, int par) {
   }
 }
 static void host_zone_set_par(void *ctx, int zone, int par, int value) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part;
   int zi;
-  if (!kf || !sc->zone_ov || par < 0 || par >= KSP_ZP_COUNT) return;
+  if (!kp || !sc->zone_ov || par < 0 || par >= KSP_ZP_COUNT) return;
   zi = script_zone_index(sc, zone);
   if (zi < 0) return;
   sc->zone_ov[zi * KSP_ZP_COUNT + par] = value;
 }
 static const char *host_zone_sample(void *ctx, int zone, int which) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part;
   int ri, si; const SmpSfSample *sh;
   sc->zone_sample_buf[0] = 0;
   ri = script_zone_region(sc, zone); if (ri < 0) return (const char *)sc->zone_sample_buf;
-  if (!sc->s->cur || !sc->s->cur->shdr || kf->regions[ri].sample < 0) return (const char *)sc->zone_sample_buf;
-  si = kf->regions[ri].sample;
+  if (!sc->s->cur || !sc->s->cur->shdr || kp->regions[ri].sample < 0) return (const char *)sc->zone_sample_buf;
+  si = kp->regions[ri].sample;
   if (si >= sc->s->cur->nshdr) return (const char *)sc->zone_sample_buf;
   sh = &sc->s->cur->shdr[si];
   if (which == KSP_FILE_EXTENSION) {
@@ -2083,10 +2084,10 @@ static const char *host_zone_sample(void *ctx, int zone, int which) {
   return (const char *)sc->zone_sample_buf;
 }
 static int host_find_zone(void *ctx, const char *name) {
-  ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int z;
-  if (!kf || !name || !name[0]) return -1;
-  for (z = 0; z < kf->nzones; z++) {
-    int zid = kf->zone_ids ? kf->zone_ids[z] : z;
+  ScriptCtx *sc = (ScriptCtx *)ctx; const KspPart *kp = sc->part; int z;
+  if (!kp || !name || !name[0]) return -1;
+  for (z = 0; z < kp->nzones; z++) {
+    int zid = kp->zone_ids ? kp->zone_ids[z] : z;
     const char *s = host_zone_sample(sc, zid, KSP_FILE_NAME);
     if (s && !_stricmp(s, name)) return zid;
   }
@@ -2142,9 +2143,9 @@ static int host_get_purge_state(void *ctx, int group) {
 }
 static const char *host_group_name(void *ctx, int group) {
   ScriptCtx *sc = (ScriptCtx *)ctx;
-  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  if (!kf || group < 0 || group >= kf->ngroups || !kf->group_names) return "";
-  return kf->group_names[group] ? kf->group_names[group] : "";
+  const KspPart *kp = sc->part;
+  if (!kp || group < 0 || group >= kp->ngroups || !kp->group_names) return "";
+  return kp->group_names[group] ? kp->group_names[group] : "";
 }
 static int host_get_event_ids(void *ctx, int *out, int max) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i, n = 0;
@@ -2460,11 +2461,11 @@ static void host_pgs_set_str(void *ctx, const char *name, const char *value) {
 }
 static int host_find_group(void *ctx, const char *name) {
   ScriptCtx *sc = (ScriptCtx *)ctx;
-  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  const KspPart *kp = sc->part;
   int i;
-  if (!kf || !name) return -1;
-  for (i = 0; i < kf->ngroups; i++)
-    if (kf->group_names && kf->group_names[i] && !_stricmp(kf->group_names[i], name)) return i;
+  if (!kp || !name) return -1;
+  for (i = 0; i < kp->ngroups; i++)
+    if (kp->group_names && kp->group_names[i] && !_stricmp(kp->group_names[i], name)) return i;
   return -1;
 }
 static const char *host_persist_get(void *ctx, const char *name) {
@@ -2554,12 +2555,15 @@ static void script_ctx_dispose(ScriptCtx *sc) {
 }
 static void script_channel_configure(SmpSynth *s, int c) {
   Chan *h = &s->ch[c]; KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+  const KspPart *kp;
   ScriptCtx *sc; int mb, i, j, stride;
   if (!kf || h->preset < 0 || !ksp_font_is_scripted(kf, h->preset)) return;
+  kp = ksp_font_preset_part(kf, h->preset);
+  if (!kp) return;
   if (h->scr) script_channel_free(s, c);
   sc = calloc(1, sizeof *sc);
   if (!sc) return;
-  sc->s = s; sc->chan = c; sc->preset = h->preset; sc->ngroups = kf->ngroups;
+  sc->s = s; sc->chan = c; sc->preset = h->preset; sc->part = kp; sc->ngroups = kp->ngroups;
   mb = (sc->ngroups + 7) / 8; if (mb < 1) mb = 1;
   stride = s->max_block > 0 ? s->max_block : 1;
   sc->buf_stride = stride;
@@ -2606,10 +2610,10 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->group_phase_inv = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
   sc->group_lr_swap = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
   sc->gslot_send = calloc((size_t)(sc->ngroups ? sc->ngroups : 1) * 8 * 8, sizeof *sc->gslot_send);
-  if (kf->nzones > 0) {
+  if (kp->nzones > 0) {
     int zi;
-    sc->zone_ov = malloc((size_t)kf->nzones * KSP_ZP_COUNT * sizeof *sc->zone_ov);
-    if (sc->zone_ov) for (zi = 0; zi < kf->nzones * KSP_ZP_COUNT; zi++) sc->zone_ov[zi] = -1;
+    sc->zone_ov = malloc((size_t)kp->nzones * KSP_ZP_COUNT * sizeof *sc->zone_ov);
+    if (sc->zone_ov) for (zi = 0; zi < kp->nzones * KSP_ZP_COUNT; zi++) sc->zone_ov[zi] = -1;
   }
   sc->masks = malloc((size_t)KSP_MAX_EV * (size_t)mb);
   sc->kfx = kspfx_new(s->rate, s->max_block);
@@ -2646,7 +2650,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
       !sc->group_lfo_freq || !sc->group_lfo_depth || !sc->group_lfo_bypass ||
       !sc->gslot_type || !sc->gslot_sub || !sc->gslot_bypass || !sc->gslot_fc || !sc->gslot_q ||
       !sc->gslot_send || !sc->group_out || !sc->group_phase_inv || !sc->group_lr_swap ||
-      (kf->nzones > 0 && !sc->zone_ov) ||
+      (kp->nzones > 0 && !sc->zone_ov) ||
       !sc->group_stereo || !sc->group_eq_gain || !sc->group_eq_freq || !sc->group_eq_bw || !sc->group_eq_used ||
       !sc->kfx || !sc->mfx || !sc->sfx || !sc->bus_l || !sc->bus_r || !sc->send_l || !sc->send_r ||
       !sc->byp_l || !sc->byp_r || !sc->vox_l || !sc->vox_r ||
@@ -2685,10 +2689,10 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->next_id = 1; sc->nslots = 0;
   h->scr = sc;
   script_host_init(sc);
-  for (i = 0; i < kf->nprogs && i < KSP_MAX_SCRIPT_SLOTS; i++) {
+  for (i = 0; i < kp->nprogs && i < KSP_MAX_SCRIPT_SLOTS; i++) {
     KspState *st;
     sc->cur_slot = i;
-    st = ksp_state_new_shared(kf->progs[i], &sc->host, sc->nst > 0 ? sc->sts[0] : NULL);
+    st = ksp_state_new_shared(kp->progs[i], &sc->host, sc->nst > 0 ? sc->sts[0] : NULL);
     if (!st) { h->scr = NULL; script_ctx_dispose(sc); return; }
     sc->sts[sc->nst++] = st;
     for (j = 0; j < 128; j++) ksp_state_set_cc(st, j, h->c.cc[j]);
@@ -3611,13 +3615,16 @@ static void ksp_ui_item_append(char *dst, size_t cap, const char *src, int sep) 
 /* audio or main thread: build a snapshot from states (no host side effects beyond what init already did) */
 static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const SmpFont *font, int chan, int preset) {
   int sl, sym, nctl = 0, nitem = 0;
+  const KspPart *kp;
   if (!kf || !sts) return ksp_ui_snap_alloc_empty(font, chan, preset);
-  if (nst > kf->nprogs) nst = kf->nprogs;
+  kp = ksp_font_preset_part(kf, preset);
+  if (!kp) return ksp_ui_snap_alloc_empty(font, chan, preset);
+  if (nst > kp->nprogs) nst = kp->nprogs;
   if (nst > KSP_MAX_SCRIPT_SLOTS) nst = KSP_MAX_SCRIPT_SLOTS;
   for (sl = 0; sl < nst; sl++) {
     KspState *st = sts[sl];
     if (!st) continue;
-    KspProg *prog = kf->progs[sl];
+    KspProg *prog = kp->progs[sl];
     int nv = ksp_prog_var_count(prog);
     for (sym = 0; sym < nv; sym++) {
       const char *name = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE;
@@ -3637,7 +3644,7 @@ static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const 
   for (sl = 0; sl < nst; sl++) {
     KspState *st = sts[sl];
     if (!st) continue;
-    KspProg *prog = kf->progs[sl];
+    KspProg *prog = kp->progs[sl];
     int nv = ksp_prog_var_count(prog);
     char title[96];
     ksp_ui_trim_copy(title, sizeof title, ksp_state_ui_title(st));
@@ -3729,13 +3736,13 @@ static KspUiSnap *ksp_ui_snap_build(KspFont *kf, KspState **sts, int nst, const 
 /* audio thread: apply values restored from the project state to a freshly configured script channel */
 static void ksp_ui_apply_cfg_overrides(SmpSynth *s, ScriptCtx *sc) {
   const KspUiOverSnap *ov = s->cfg.uiover;
-  KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
+  const KspPart *kp = sc ? sc->part : NULL;
   int i;
-  if (!ov || !kf) return;
+  if (!ov || !kp) return;
   for (i = 0; i < ov->n; i++) {
     const KspUiOverEntry *e = &ov->e[i];
-    if (e->slot < 0 || e->slot >= sc->nst || e->slot >= kf->nprogs) continue;
-    KspProg *prog = kf->progs[e->slot];
+    if (e->slot < 0 || e->slot >= sc->nst || e->slot >= kp->nprogs) continue;
+    KspProg *prog = kp->progs[e->slot];
     int sym = ksp_prog_find_var(prog, e->name);
     if (sym < 0) continue;
     const char *nm = NULL; int type = 0, is_int = 0, kind = KSP_UI_NONE;
@@ -3768,6 +3775,11 @@ static int ksp_ui_apply_requests(SmpSynth *s) {
   if (!s || !s->kui_q) return 0;
   for (;;) {
     LONG rd = s->kui_rd, wr = s->kui_wr;
+    const KspPart *kp;
+    KspProg *prog;
+    KspState *st;
+    int sym = -1;
+    const char *nm = NULL; int kind = KSP_UI_NONE;
     if (rd == wr) break;
     MemoryBarrier();
     KspUiReq r = s->kui_q[(unsigned)rd % KUI_Q];
@@ -3776,22 +3788,19 @@ static int ksp_ui_apply_requests(SmpSynth *s) {
     ScriptCtx *sc = (r.chan >= 0 && r.chan < NCH) ? s->ch[r.chan].scr : NULL;
     if (!sc) { int c = ksp_ui_channel(s); sc = c >= 0 ? s->ch[c].scr : NULL; }
     if (!sc) continue;
-    KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
-    if (!kf || r.slot < 0 || r.slot >= sc->nst || r.slot >= kf->nprogs) continue;
-    KspProg *prog = kf->progs[r.slot];
-    int sym = -1;
+    kp = sc->part;
+    if (!kp || r.slot < 0 || r.slot >= sc->nst || r.slot >= kp->nprogs) continue;
+    prog = kp->progs[r.slot];
     if (r.name[0]) sym = ksp_prog_find_var(prog, r.name);
     if (sym < 0 && r.sym >= 0 && r.sym < ksp_prog_var_count(prog)) {
-      const char *nm = NULL;
       if (ksp_prog_var_info(prog, r.sym, &nm, NULL, NULL, NULL, NULL, NULL, NULL) && nm && !strcmp(nm, r.name))
         sym = r.sym;
     }
     if (sym < 0) continue;
-    const char *nm = NULL; int kind = KSP_UI_NONE;
     if (!ksp_prog_var_info(prog, sym, &nm, NULL, NULL, &kind, NULL, NULL, NULL)) continue;
     if (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU)
       continue;
-    KspState *st = sc->sts[r.slot];
+    st = sc->sts[r.slot];
     if (!st) continue;
     if (ksp_state_ui_value(st, sym) != r.value) {
       sc->cur_slot = r.slot;
@@ -3905,6 +3914,7 @@ static void ksp_ui_main_free(SmpSynth *s) {
 /* main thread: build the controls before the audio thread has configured the script channel (preview) */
 static KspUiSnap *ksp_ui_preview_build(SmpSynth *s) {
   KspFont *kf = s && s->font && s->font->ksp ? (KspFont *)s->font->ksp : NULL;
+  const KspPart *kp;
   int preset = -1, nst, sl;
   KspState *sts[KSP_MAX_SCRIPT_SLOTS];
   KspUiSnap *snap;
@@ -3916,10 +3926,12 @@ static KspUiSnap *ksp_ui_preview_build(SmpSynth *s) {
     else preset = lookup(s->font, 0, 0, 0);
   }
   if (preset < 0 || preset >= kf->npresets) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
-  nst = kf->nprogs < KSP_MAX_SCRIPT_SLOTS ? kf->nprogs : KSP_MAX_SCRIPT_SLOTS;
+  kp = ksp_font_preset_part(kf, preset);
+  if (!kp) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
+  nst = kp->nprogs < KSP_MAX_SCRIPT_SLOTS ? kp->nprogs : KSP_MAX_SCRIPT_SLOTS;
   memset(sts, 0, sizeof sts);
   for (sl = 0; sl < nst; sl++) {
-    sts[sl] = ksp_state_new(kf->progs[sl], NULL);
+    sts[sl] = ksp_state_new(kp->progs[sl], NULL);
     if (!sts[sl]) break;
     ksp_font_apply_preset(kf, preset, sl, sts[sl]);
     ksp_state_run_persist(sts[sl]);
@@ -3928,7 +3940,7 @@ static KspUiSnap *ksp_ui_preview_build(SmpSynth *s) {
       int i;
       for (i = 0; i < s->kuiover.n; i++) {
         if (s->kuiover.e[i].slot != sl) continue;
-        int sym = ksp_prog_find_var(kf->progs[sl], s->kuiover.e[i].name);
+        int sym = ksp_prog_find_var(kp->progs[sl], s->kuiover.e[i].name);
         if (sym >= 0) ksp_state_ui_set_value(sts[sl], sym, s->kuiover.e[i].value, 0);
       }
     }
@@ -4867,13 +4879,21 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
   s->kuiover.n = 0;
   {
     KspFont *kf = s->font && s->font->ksp ? (KspFont *)s->font->ksp : NULL;
+    const KspPart *kpv = NULL;
+    if (kf && s->font) {
+      int preset;
+      if (c.mode == MODE_ONE) preset = lookup(s->font, c.bank, c.program, c.bank >= 127);
+      else if (c.pin[0] >= 0) preset = lookup(s->font, c.pin[0] / 128, c.pin[0] % 128, c.pin[0] / 128 >= 127);
+      else preset = lookup(s->font, 0, 0, 0);
+      if (preset >= 0) kpv = ksp_font_preset_part(kf, preset);
+    }
     for (i = 0; i < parsed.n; i++) {
       int slot = parsed.e[i].slot, ok = 1;
       if (s->font) {
-        if (!kf || slot < 0 || slot >= kf->nprogs) ok = 0;
+        if (!kpv || slot < 0 || slot >= kpv->nprogs) ok = 0;
         else {
-          int sym = ksp_prog_find_var(kf->progs[slot], parsed.e[i].name), kind = KSP_UI_NONE;
-          if (sym < 0 || !ksp_prog_var_info(kf->progs[slot], sym, NULL, NULL, NULL, &kind, NULL, NULL, NULL) ||
+          int sym = ksp_prog_find_var(kpv->progs[slot], parsed.e[i].name), kind = KSP_UI_NONE;
+          if (sym < 0 || !ksp_prog_var_info(kpv->progs[slot], sym, NULL, NULL, NULL, &kind, NULL, NULL, NULL) ||
               (kind != KSP_UI_SLIDER && kind != KSP_UI_KNOB && kind != KSP_UI_SWITCH && kind != KSP_UI_MENU))
             ok = 0;
         }

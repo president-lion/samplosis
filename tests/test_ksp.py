@@ -6,7 +6,8 @@ import numpy as np
 import soundfile as sf
 
 from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub, pchunk, loop_array,
-                      k2_xml, k2_group, k2_zone, write_k2, k2path)
+                      k2_xml, k2_group, k2_zone, write_k2, k2path, write_k5_nkm,
+                      k42_scripted_program, k42_nkm_stream, k42_header, fastlz_literals)
 from test_sf2 import sf_open, presets, regions
 from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
 
@@ -632,6 +633,128 @@ end on
     x = _render(lib, nki, 0, tmp_path, "multi", secs=0.2, events="midi 144 60 100 0\nmidi 128 60 0 4000\n")
     assert _rms(x) > 0.02
     assert abs(_freq(x[:, 0], OUT) - 880.0) < 12.0       # find_group selected group 1, not group 0
+
+
+def test_scripted_modern_nkm_multi_parts_run_independently(lib, tmp_path):
+    """Each program of a modern .nkm multi keeps its own compiled KSP slots, saved records, groups and template
+    zones; a scripted part and an unscripted part can share one font."""
+    n = RATE // 2
+    write_wav(tmp_path / "a.wav", sine(n, 440.0))
+    write_wav(tmp_path / "b.wav", sine(n, 660.0))
+    write_wav(tmp_path / "c.wav", sine(n, 330.0))
+    script_a = """{ Compiled on test }
+on init
+  declare $off := 0
+  declare $g := -1
+end on
+on note
+  ignore_event($EVENT_ID)
+  $g := find_group("GA")
+  if ($g = 0 and $NUM_GROUPS = 1 and find_group("GC") = -1 and get_sample_length(0) > 0)
+    play_note($EVENT_NOTE + $off, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    script_b = """{ Compiled on test }
+on init
+  declare $off := 0
+  declare $g := -1
+end on
+on note
+  ignore_event($EVENT_ID)
+  $g := find_group("GB")
+  if ($g = 0 and $NUM_GROUPS = 1 and find_group("GA") = -1 and get_sample_length(0) > 0)
+    play_note($EVENT_NOTE + $off, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    nkm = write_k5_nkm(tmp_path / "MultiScript.nkm", [
+        dict(name="Part A", groups=[(group_pub("GA"), b"")],
+             zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=0),
+                     pchunk(0x39, loop_array(0)))],
+             raw_script_block=(script_a, "A", "part_a", ["$off 12"])),
+        dict(name="Part B", groups=[(group_pub("GB"), b"")],
+             zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=1),
+                     pchunk(0x39, loop_array(0)))],
+             raw_script_block=(script_b, "B", "part_b", ["$off 0"])),
+        dict(name="Part C", groups=[(group_pub("GC"), b"")],
+             zones=[(0, zone_pub(root_key=72, low_key=72, high_key=72, num_frames=n, filename_id=2),
+                     pchunk(0x39, loop_array(0)))]),
+    ], files=["a.wav", "b.wav", "c.wav"])
+    f, err = sf_open(lib, nkm)
+    assert f, err
+    try:
+        assert presets(lib, f) == [(0, 0, "Part A"), (0, 1, "Part B"), (0, 2, "Part C")]
+        assert ignored(lib, f) == (0, "")
+    finally:
+        lib.smp_sf_close(f)
+    xa = _render(lib, nkm, 0, tmp_path, "nkm_multi_a", secs=0.25)
+    xb = _render(lib, nkm, 1, tmp_path, "nkm_multi_b", secs=0.25)
+    xc = _render(lib, nkm, 2, tmp_path, "nkm_multi_c", secs=0.25,
+                 events="midi 144 72 100 0\nmidi 128 72 0 4000\n")
+    assert abs(_freq(xa[int(0.02 * OUT):int(0.20 * OUT), 0], OUT) - 880.0) < 15.0
+    assert abs(_freq(xb[int(0.02 * OUT):int(0.20 * OUT), 0], OUT) - 660.0) < 15.0
+    assert abs(_freq(xc[int(0.02 * OUT):int(0.20 * OUT), 0], OUT) - 330.0) < 15.0
+
+
+def test_scripted_k42_compact_nkm_multi_parts(lib, tmp_path):
+    """Compact K4.2 multi programs carry their own script slots and saved records; each part compiles and
+    plays with its own groups and zones."""
+    (tmp_path / "Samples").mkdir()
+    n = RATE // 2
+    write_wav(tmp_path / "Samples" / "one.wav", sine(n, 440.0))
+    write_wav(tmp_path / "Samples" / "two.wav", sine(n, 660.0))
+    script_a = """{ Compiled on test }
+on init
+  declare $off := 0
+  declare $g := -1
+end on
+on note
+  ignore_event($EVENT_ID)
+  $g := find_group("GA")
+  if ($g = 0 and $NUM_GROUPS = 1 and find_group("GB") = -1 and get_sample_length(0) > 0)
+    play_note($EVENT_NOTE + $off, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    script_b = """{ Compiled on test }
+on init
+  declare $off := 0
+  declare $g := -1
+end on
+on note
+  ignore_event($EVENT_ID)
+  $g := find_group("GB")
+  if ($g = 0 and $NUM_GROUPS = 1 and find_group("GA") = -1 and get_sample_length(0) > 0)
+    play_note($EVENT_NOTE + $off, $EVENT_VELOCITY, 0, -1)
+  end if
+end on
+"""
+    progs = [
+        k42_scripted_program("K42 A", groups=[(group_pub("GA"), b"")],
+                             zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n,
+                                                 filename_id=0, version=0x93), pchunk(0x39, loop_array(0)))],
+                             source=script_a, desc="A", records=["$off 12"]),
+        k42_scripted_program("K42 B", groups=[(group_pub("GB"), b"")],
+                             zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n,
+                                                 filename_id=1, version=0x93), pchunk(0x39, loop_array(0)))],
+                             source=script_b, desc="B", records=["$off 0"]),
+    ]
+    stream = k42_nkm_stream(progs, ["Samples/one.wav", "Samples/two.wav"])
+    comp = fastlz_literals(stream)
+    p = tmp_path / "MultiScriptK42.nkm"
+    p.write_bytes(k42_header(len(comp), len(stream), patch_type=0) + comp)
+    f = opened(lib, str(p))
+    try:
+        assert presets(lib, f) == [(0, 0, "K42 A"), (0, 1, "K42 B")]
+        assert ignored(lib, f) == (0, "")
+        assert lib.smp_sf_problem(f) in (None, b"")
+    finally:
+        lib.smp_sf_close(f)
+    xa = _render(lib, p, 0, tmp_path, "k42_multi_a", secs=0.25)
+    xb = _render(lib, p, 1, tmp_path, "k42_multi_b", secs=0.25)
+    assert abs(_freq(xa[int(0.02 * OUT):int(0.20 * OUT), 0], OUT) - 880.0) < 15.0
+    assert abs(_freq(xb[int(0.02 * OUT):int(0.20 * OUT), 0], OUT) - 660.0) < 15.0
 
 
 def test_compiled_k5_script_restores_saved_records(lib, tmp_path):

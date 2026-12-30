@@ -245,19 +245,19 @@ int ksp_state_ui_set_value(KspState *st, int sym, double value, int fire);
 const char *ksp_state_ui_title(const KspState *st);
 int ksp_state_take_ui_dirty(KspState *st);
 
-/* A script-driven font: the compiled program, each preset's snapshot records, and the raw NKI zones as voice
-   templates. Created by sfnki.c after its SFZ builder has made the font; sfsynth.c plays it through the host. */
+/* A script-driven font: one part per scripted NKI/K4 program (a multi .nkm contributes several), each preset's
+   snapshot records, and the raw NKI zones as voice templates. Created by sfnki.c after its SFZ builder has made
+   the font; sfsynth.c plays it through the host. */
 typedef struct {
   char **recs; int *rec_slot; int nrec;   /* persistent records of this snapshot (rec_slot -1: any slot) */
   int scripted;
+  int part;                               /* index into KspFont.parts, -1 when not scripted */
 } KspPresetData;
 #define KSP_MAX_SCRIPT_SLOTS 5
 #define KSP_MAX_GROUP_CCVOL 4
 typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
-typedef struct KspFont {
+typedef struct KspPart {
   KspProg **progs; int nprogs;
-  int npresets;
-  KspPresetData *presets;
   int ngroups;
   char **group_names;
   KspCcVol *group_ccvol;                /* ngroups * KSP_MAX_GROUP_CCVOL controller->volume modulators */
@@ -272,6 +272,11 @@ typedef struct KspFont {
   int *zone_rate;                       /* original sample rate of each zone, 0 unknown */
   int *zone_ids;                        /* Kontakt zone id of each NKI zone */
   int *zone_map; int zone_map_n;        /* Kontakt zone id -> internal zone index */
+} KspPart;
+typedef struct KspFont {
+  KspPart *parts; int nparts;
+  int npresets;
+  KspPresetData *presets;
   char *patch_dir;                      /* folder of the patch (.nki), slash separated, trailing slash */
   char *library_dir;                    /* library root (above Instruments), slash separated, trailing slash */
   char *rc_dir;                         /* folder containing the resource container, or NULL */
@@ -280,6 +285,7 @@ typedef struct KspFont {
 SMP_API void ksp_font_free(KspFont *kf);
 int ksp_font_apply_preset(KspFont *kf, int preset, int slot, KspState *st);
 int ksp_font_is_scripted(const KspFont *kf, int preset);
+const KspPart *ksp_font_preset_part(const KspFont *kf, int preset);
 
 /* test hooks (used by the test suite) */
 SMP_API void *smp_ksp_compile(const char *source, char *err, int cap);

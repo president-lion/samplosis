@@ -828,12 +828,13 @@ static DWORD pass(SmpFont *f) {
   }
   if (f->ksp) {
     const KspFont *kf = (const KspFont *)f->ksp;
-    for (p = 0; p < f->nphdr; p++) if (f->users[p] > 0) {
-      for (k = 0; k < kf->nregions; k++) {
-        int sm = kf->regions[k].sample;
+    for (p = 0; p < f->nphdr; p++) if (f->users[p] > 0 && ksp_font_is_scripted(kf, p)) {
+      const KspPart *kp = ksp_font_preset_part(kf, p);
+      if (!kp) continue;
+      for (k = 0; k < kp->nregions; k++) {
+        int sm = kp->regions[k].sample;
         if (sm >= 0 && sm < f->nshdr) f->need[sm] = 1;
       }
-      break;
     }
   }
   /* what the decode worker finished: published like any load */

@@ -3695,6 +3695,10 @@ static int k5_add_multi_part(Nki *parent, const KPChunk *fl, const KPChunk *prog
   memcpy(sub->fallback_name, parent->fallback_name, sizeof sub->fallback_name);
   nki_copy(sub->name, sizeof sub->name, parent->name);
   if (fl && !k5_filelist(sub, fl)) { snprintf(why, (size_t)wcap, "its sample list is damaged"); nki_free(sub); free(sub); return 0; }
+  if (prog->raw && prog->rawlen) {
+    k5_scan_scripts(sub, prog->raw, prog->rawlen);
+    k5_scan_controllers(sub, prog->raw, prog->rawlen);
+  }
   if (!k5_program_parse(sub, prog, why, wcap)) { nki_free(sub); free(sub); return 0; }
   if (!sub->nz) { snprintf(why, (size_t)wcap, "it has no zones"); nki_free(sub); free(sub); return 0; }
   na = realloc(parent->parts, (size_t)(parent->nparts + 1) * sizeof *na);
@@ -4751,115 +4755,134 @@ static int nki_find_nkr(const wchar_t *dir, const wchar_t *root, wchar_t *out, i
   return 0;
 }
 
-/* make the KspFont metadata for a script-driven NKI once the SFZ builder has made the font: the template
-   regions live in the first emitted preset (all presets share them), and each snapshot's records are its state. */
+/* make the KspFont metadata for script-driven NKI(s) once the SFZ builder has made the font: each scripted
+   part (a single NKI or one program of a multi) owns its compiled slots, group/zone metadata and template
+   regions, which live in the first preset that part emits; snapshot or saved-record state is per preset. */
 static int nki_make_ksp_font(SmpFont *f, Nki *x) {
-  KspFont *kf; int i, j, p0, r0, nr, zc = 0;
-  if (!f || !x->progs || x->nprogs <= 0) return 0;
+  KspFont *kf;
+  Nki *roots = x->nparts > 0 ? x->parts : x;
+  int nroots = x->nparts > 0 ? x->nparts : 1;
+  int ri, i, j, pi = 0;
+  if (!f || !roots || nroots <= 0) return 0;
   kf = calloc(1, sizeof *kf);
   if (!kf) return 0;
-  kf->progs = x->progs; kf->nprogs = x->nprogs; x->progs = NULL; x->nprogs = 0;
-  kf->ngroups = x->ng; kf->nzones = x->nz;
-  if (kf->ngroups > 0) {
-    kf->group_names = calloc((size_t)kf->ngroups, sizeof *kf->group_names);
-    kf->group_ccvol = calloc((size_t)kf->ngroups * KSP_MAX_GROUP_CCVOL, sizeof *kf->group_ccvol);
-    kf->group_nccvol = calloc((size_t)kf->ngroups, sizeof *kf->group_nccvol);
-    if (!kf->group_names || !kf->group_ccvol || !kf->group_nccvol) { ksp_font_free(kf); return 0; }
-    for (i = 0; i < kf->ngroups; i++) {
-      int k, ncv = x->g[i].nccvol;
-      kf->group_names[i] = _strdup(x->g[i].name);
-      if (!kf->group_names[i]) { ksp_font_free(kf); return 0; }
-      if (ncv > KSP_MAX_GROUP_CCVOL) ncv = KSP_MAX_GROUP_CCVOL;
-      kf->group_nccvol[i] = (uint8_t)ncv;
-      for (k = 0; k < ncv; k++) {
-        kf->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].cc = (uint8_t)x->g[i].ccvol[k].cc;
-        kf->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].depth = (float)x->g[i].ccvol[k].depth;
-        kf->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].curve = x->g[i].ccvol[k].curve;
-      }
-    }
-  }
-  kf->npresets = x->nsnaps ? x->nsnaps : 1;
+  kf->npresets = f->nphdr;
   kf->presets = calloc((size_t)kf->npresets, sizeof *kf->presets);
   if (!kf->presets) { ksp_font_free(kf); return 0; }
-  for (i = 0; i < kf->npresets; i++) {
-    NkiSnap *s = x->nsnaps ? &x->snaps[i] : NULL;
-    kf->presets[i].scripted = 1;
-    if (!s) {
-      if (i == 0 && x->nscript_recs > 0) {
-        kf->presets[i].nrec = x->nscript_recs;
-        kf->presets[i].recs = malloc((size_t)x->nscript_recs * sizeof *kf->presets[i].recs);
-        kf->presets[i].rec_slot = malloc((size_t)x->nscript_recs * sizeof *kf->presets[i].rec_slot);
-        if (!kf->presets[i].recs || !kf->presets[i].rec_slot) { ksp_font_free(kf); return 0; }
-        for (j = 0; j < x->nscript_recs; j++) {
-          kf->presets[i].recs[j] = x->script_recs[j].text;
-          kf->presets[i].rec_slot[j] = x->script_recs[j].script;
+  for (i = 0; i < kf->npresets; i++) kf->presets[i].part = -1;
+  for (ri = 0; ri < nroots; ri++) {
+    Nki *n = &roots[ri];
+    int cnt = n->nsnaps ? n->nsnaps : 1;
+    if (pi + cnt > kf->npresets) { ksp_font_free(kf); return 0; }
+    if (n->scripted) {
+      KspPart *p, *np;
+      int pidx = kf->nparts, nr = 0, r0 = 0, zc = 0;
+      np = realloc(kf->parts, (size_t)(kf->nparts + 1) * sizeof *np);
+      if (!np) { ksp_font_free(kf); return 0; }
+      kf->parts = np;
+      p = &kf->parts[kf->nparts++];
+      memset(p, 0, sizeof *p);
+      p->progs = n->progs; p->nprogs = n->nprogs;
+      n->progs = NULL; n->nprogs = 0;
+      if (!p->progs || p->nprogs <= 0) { ksp_font_free(kf); return 0; }
+      p->ngroups = n->ng; p->nzones = n->nz;
+      if (p->ngroups > 0) {
+        p->group_names = calloc((size_t)p->ngroups, sizeof *p->group_names);
+        p->group_ccvol = calloc((size_t)p->ngroups * KSP_MAX_GROUP_CCVOL, sizeof *p->group_ccvol);
+        p->group_nccvol = calloc((size_t)p->ngroups, sizeof *p->group_nccvol);
+        if (!p->group_names || !p->group_ccvol || !p->group_nccvol) { ksp_font_free(kf); return 0; }
+        for (i = 0; i < p->ngroups; i++) {
+          int k, ncv = n->g[i].nccvol;
+          p->group_names[i] = _strdup(n->g[i].name);
+          if (!p->group_names[i]) { ksp_font_free(kf); return 0; }
+          if (ncv > KSP_MAX_GROUP_CCVOL) ncv = KSP_MAX_GROUP_CCVOL;
+          p->group_nccvol[i] = (uint8_t)ncv;
+          for (k = 0; k < ncv; k++) {
+            p->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].cc = (uint8_t)n->g[i].ccvol[k].cc;
+            p->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].depth = (float)n->g[i].ccvol[k].depth;
+            p->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].curve = n->g[i].ccvol[k].curve;
+          }
         }
-        { NkiRec *old = x->script_recs; x->nscript_recs = x->capscript_recs = 0; x->script_recs = NULL; free(old); }
       }
-      continue;
-    }
-    kf->presets[i].nrec = s->nrecs;
-    if (s->nrecs) {
-      kf->presets[i].recs = malloc((size_t)s->nrecs * sizeof *kf->presets[i].recs);
-      kf->presets[i].rec_slot = malloc((size_t)s->nrecs * sizeof *kf->presets[i].rec_slot);
-      if (!kf->presets[i].recs || !kf->presets[i].rec_slot) { ksp_font_free(kf); return 0; }
-      for (j = 0; j < s->nrecs; j++) {
-        kf->presets[i].recs[j] = s->recs[j].text;
-        kf->presets[i].rec_slot[j] = -1;
+      if (f->rstart) { r0 = f->rstart[pi]; nr = f->rstart[pi + 1] - r0; }
+      p->nregions = nr;
+      if (nr > 0) {
+        p->regions = malloc((size_t)nr * sizeof *p->regions);
+        p->region_group = malloc((size_t)nr * sizeof *p->region_group);
+        p->region_zone = malloc((size_t)nr * sizeof *p->region_zone);
+        if (!p->regions || !p->region_group || !p->region_zone) { ksp_font_free(kf); return 0; }
+        for (i = 0; i < nr; i++) {
+          const SmpSfRegion *r = &f->regions[r0 + i];
+          int zi;
+          p->regions[i] = *r;
+          if (i == 0 || !r->cond.pair) zi = zc++;
+          else zi = zc - 1;
+          p->region_zone[i] = zi;
+          p->region_group[i] = (zi >= 0 && zi < n->nemap) ? n->emap[zi] : 0;
+        }
       }
-      { NkiRec *old = s->recs; s->nrecs = 0; s->recs = NULL; s->reccap = 0; free(old); }
-    }
-  }
-  if (f->nphdr > 0 && f->order) {
-    p0 = f->order[0];
-    r0 = f->rstart[p0]; nr = f->rstart[p0 + 1] - r0;
-  } else { r0 = 0; nr = 0; }
-  kf->nregions = nr;
-  if (nr > 0) {
-    kf->regions = malloc((size_t)nr * sizeof *kf->regions);
-    kf->region_group = malloc((size_t)nr * sizeof *kf->region_group);
-    kf->region_zone = malloc((size_t)nr * sizeof *kf->region_zone);
-    if (!kf->regions || !kf->region_group || !kf->region_zone) { ksp_font_free(kf); return 0; }
-    for (i = 0; i < nr; i++) {
-      const SmpSfRegion *r = &f->regions[r0 + i];
-      int zi;
-      kf->regions[i] = *r;
-      if (i == 0 || !r->cond.pair) zi = zc++;
-      else zi = zc - 1;
-      kf->region_zone[i] = zi;
-      kf->region_group[i] = (zi >= 0 && zi < x->nemap) ? x->emap[zi] : 0;
-    }
-  }
-  if (x->nz > 0) {
-    int max_id = -1;
-    kf->zone_frames = calloc((size_t)x->nz, sizeof *kf->zone_frames);
-    kf->zone_ids = malloc((size_t)x->nz * sizeof *kf->zone_ids);
-    if (!kf->zone_frames || !kf->zone_ids) { ksp_font_free(kf); return 0; }
-    for (i = 0; i < x->nz; i++) {
-      kf->zone_frames[i] = x->z[i].frames;
-      kf->zone_ids[i] = x->z[i].id;
-      if (x->z[i].id > max_id) max_id = x->z[i].id;
-    }
-    if (max_id >= 0) {
-      kf->zone_map_n = max_id + 1;
-      kf->zone_map = malloc((size_t)kf->zone_map_n * sizeof *kf->zone_map);
-      if (!kf->zone_map) { ksp_font_free(kf); return 0; }
-      for (i = 0; i < kf->zone_map_n; i++) kf->zone_map[i] = -1;
-      for (i = 0; i < x->nz; i++) if (kf->zone_ids[i] >= 0 && kf->zone_ids[i] < kf->zone_map_n)
-        kf->zone_map[kf->zone_ids[i]] = i;
-    }
-    if (nr > 0 && f->shdr) {
-      kf->zone_rate = calloc((size_t)x->nz, sizeof *kf->zone_rate);
-      if (!kf->zone_rate) { ksp_font_free(kf); return 0; }
-      for (i = 0; i < nr; i++) {
-        int zi = kf->region_zone[i], si = kf->regions[i].sample;
-        if (zi >= 0 && zi < x->nz && !kf->zone_rate[zi] && si >= 0 && si < f->nshdr)
-          kf->zone_rate[zi] = (int)f->shdr[si].rate;
+      if (p->nzones > 0) {
+        int max_id = -1;
+        p->zone_frames = calloc((size_t)p->nzones, sizeof *p->zone_frames);
+        p->zone_ids = malloc((size_t)p->nzones * sizeof *p->zone_ids);
+        if (!p->zone_frames || !p->zone_ids) { ksp_font_free(kf); return 0; }
+        for (i = 0; i < p->nzones; i++) {
+          p->zone_frames[i] = n->z[i].frames;
+          p->zone_ids[i] = n->z[i].id;
+          if (n->z[i].id > max_id) max_id = n->z[i].id;
+        }
+        if (max_id >= 0) {
+          p->zone_map_n = max_id + 1;
+          p->zone_map = malloc((size_t)p->zone_map_n * sizeof *p->zone_map);
+          if (!p->zone_map) { ksp_font_free(kf); return 0; }
+          for (i = 0; i < p->zone_map_n; i++) p->zone_map[i] = -1;
+          for (i = 0; i < p->nzones; i++) if (p->zone_ids[i] >= 0 && p->zone_ids[i] < p->zone_map_n)
+            p->zone_map[p->zone_ids[i]] = i;
+        }
+        if (nr > 0 && f->shdr) {
+          p->zone_rate = calloc((size_t)p->nzones, sizeof *p->zone_rate);
+          if (!p->zone_rate) { ksp_font_free(kf); return 0; }
+          for (i = 0; i < nr; i++) {
+            int zi = p->region_zone[i], si = p->regions[i].sample;
+            if (zi >= 0 && zi < p->nzones && !p->zone_rate[zi] && si >= 0 && si < f->nshdr)
+              p->zone_rate[zi] = (int)f->shdr[si].rate;
+          }
+        }
+      }
+      p->cc_curves = n->curves; p->ncc_curves = n->ncurves;
+      n->curves = NULL; n->ncurves = n->capcurves = 0;
+      for (j = 0; j < cnt; j++) {
+        KspPresetData *pd = &kf->presets[pi + j];
+        pd->scripted = 1; pd->part = pidx;
+        if (n->nsnaps) {
+          NkiSnap *s = &n->snaps[j];
+          pd->nrec = s->nrecs;
+          if (s->nrecs) {
+            pd->recs = malloc((size_t)s->nrecs * sizeof *pd->recs);
+            pd->rec_slot = malloc((size_t)s->nrecs * sizeof *pd->rec_slot);
+            if (!pd->recs || !pd->rec_slot) { ksp_font_free(kf); return 0; }
+            for (i = 0; i < s->nrecs; i++) {
+              pd->recs[i] = s->recs[i].text;
+              pd->rec_slot[i] = -1;
+            }
+            { NkiRec *old = s->recs; s->nrecs = 0; s->recs = NULL; s->reccap = 0; free(old); }
+          }
+        } else if (j == 0 && n->nscript_recs > 0) {
+          pd->nrec = n->nscript_recs;
+          pd->recs = malloc((size_t)n->nscript_recs * sizeof *pd->recs);
+          pd->rec_slot = malloc((size_t)n->nscript_recs * sizeof *pd->rec_slot);
+          if (!pd->recs || !pd->rec_slot) { ksp_font_free(kf); return 0; }
+          for (i = 0; i < n->nscript_recs; i++) {
+            pd->recs[i] = n->script_recs[i].text;
+            pd->rec_slot[i] = n->script_recs[i].script;
+          }
+          { NkiRec *old = n->script_recs; n->nscript_recs = n->capscript_recs = 0; n->script_recs = NULL; free(old); }
+        }
       }
     }
+    pi += cnt;
   }
-  kf->cc_curves = x->curves; kf->ncc_curves = x->ncurves;
-  x->curves = NULL; x->ncurves = x->capcurves = 0;
+  if (kf->nparts == 0) { ksp_font_free(kf); return 0; }
   {
     wchar_t root[NKI_WP], nkr[NKI_WP];
     nki_library_root_w(x->dir, root, NKI_WP);
@@ -4881,6 +4904,30 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
   }
   f->ksp = kf;
   return 1;
+}
+
+/* Compile the KSP sources read into one NKI program (a single instrument or one multi part). Snapshots that
+   carry static articulation-slot state keep using the older slot importer instead. */
+static void nki_compile_scripts(Nki *n, int legacy) {
+  char kerr[200];
+  int si, okall = 1, ncomp;
+  if (!n || n->nscripts <= 0 || n->nprogs > 0) return;
+  ncomp = n->nscripts < KSP_MAX_SCRIPT_SLOTS ? n->nscripts : KSP_MAX_SCRIPT_SLOTS;
+  if (legacy) return;
+  n->progs = calloc((size_t)ncomp, sizeof *n->progs);
+  if (n->progs) {
+    for (si = 0; si < ncomp; si++) {
+      KspProg *pr = ksp_compile(n->scripts[si], kerr, sizeof kerr);
+      if (!pr) { okall = 0; break; }
+      n->progs[n->nprogs++] = pr;
+    }
+  } else okall = 0;
+  if (okall && n->nprogs > 0) n->scripted = 1;
+  else {
+    for (si = 0; si < n->nprogs; si++) ksp_prog_free(n->progs[si]);
+    free(n->progs); n->progs = NULL; n->nprogs = 0;
+    n->ksp_failed = 1;
+  }
 }
 
 int sf_parse_nki(SmpFont *f, const char *path, int (*cancel)(void *), void *carg, char *why, int wcap) {
@@ -4955,27 +5002,16 @@ int sf_parse_nki(SmpFont *f, const char *path, int (*cancel)(void *), void *carg
   }
   if (cancel && cancel(carg)) { snprintf(why, (size_t)wcap, "cancelled"); goto done; }
   {
-    int legacy = 0;
+    int legacy = 0, any_scripted = 0, pi;
     for (int si = 0; si < x.nsnaps; si++) if (x.snaps[si].has_state) legacy = 1;
-    if (x.nscripts > 0 && !legacy) {
-      char kerr[200];
-      int si, okall = 1;
-      int ncomp = x.nscripts < KSP_MAX_SCRIPT_SLOTS ? x.nscripts : KSP_MAX_SCRIPT_SLOTS;
-      x.progs = calloc((size_t)ncomp, sizeof *x.progs);
-      if (x.progs) {
-        for (si = 0; si < ncomp; si++) {
-          KspProg *pr = ksp_compile(x.scripts[si], kerr, sizeof kerr);
-          if (!pr) { okall = 0; break; }
-          x.progs[x.nprogs++] = pr;
-        }
-      } else okall = 0;
-      if (okall && x.nprogs > 0) x.scripted = 1;
-      else {
-        for (si = 0; si < x.nprogs; si++) ksp_prog_free(x.progs[si]);
-        free(x.progs); x.progs = NULL; x.nprogs = 0;
-        x.ksp_failed = 1;
-      }
+    if (x.nparts > 0) {
+      for (pi = 0; pi < x.nparts; pi++) nki_compile_scripts(&x.parts[pi], 0);
+    } else {
+      nki_compile_scripts(&x, legacy);
     }
+    any_scripted = x.scripted;
+    for (pi = 0; pi < x.nparts; pi++) if (x.parts[pi].scripted) any_scripted = 1;
+    x.scripted = any_scripted;
   }
   ok = sfz_build(f, path, feed_nki, &x, cancel, carg, why, wcap);
   if (ok && x.scripted) { if (!nki_make_ksp_font(f, &x)) { ok = 0; snprintf(why, (size_t)wcap, "out of memory"); } }

@@ -4156,17 +4156,23 @@ void ksp_font_free(KspFont *kf) {
     }
     free(kf->presets);
   }
-  if (kf->progs) {
-    for (i = 0; i < kf->nprogs; i++) ksp_prog_free(kf->progs[i]);
-    free(kf->progs);
+  if (kf->parts) {
+    for (i = 0; i < kf->nparts; i++) {
+      KspPart *p = &kf->parts[i];
+      if (p->progs) {
+        for (j = 0; j < p->nprogs; j++) ksp_prog_free(p->progs[j]);
+        free(p->progs);
+      }
+      if (p->group_names) {
+        for (j = 0; j < p->ngroups; j++) free(p->group_names[j]);
+        free(p->group_names);
+      }
+      free(p->group_ccvol); free(p->group_nccvol); free(p->cc_curves);
+      free(p->regions); free(p->region_group); free(p->region_zone);
+      free(p->zone_frames); free(p->zone_rate); free(p->zone_ids); free(p->zone_map);
+    }
+    free(kf->parts);
   }
-  if (kf->group_names) {
-    for (i = 0; i < kf->ngroups; i++) free(kf->group_names[i]);
-    free(kf->group_names);
-  }
-  free(kf->group_ccvol); free(kf->group_nccvol); free(kf->cc_curves);
-  free(kf->regions); free(kf->region_group); free(kf->region_zone); free(kf->zone_frames); free(kf->zone_rate);
-  free(kf->zone_ids); free(kf->zone_map);
   free(kf->patch_dir); free(kf->library_dir); free(kf->rc_dir); free(kf->rc_file);
   free(kf);
 }
@@ -4182,4 +4188,10 @@ int ksp_font_apply_preset(KspFont *kf, int preset, int slot, KspState *st) {
 }
 int ksp_font_is_scripted(const KspFont *kf, int preset) {
   return kf && preset >= 0 && preset < kf->npresets && kf->presets[preset].scripted;
+}
+const KspPart *ksp_font_preset_part(const KspFont *kf, int preset) {
+  int p;
+  if (!kf || preset < 0 || preset >= kf->npresets || !kf->parts) return NULL;
+  p = kf->presets[preset].part;
+  return (p >= 0 && p < kf->nparts) ? &kf->parts[p] : NULL;
 }
