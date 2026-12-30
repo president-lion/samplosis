@@ -2173,6 +2173,32 @@ typedef struct {
   size_t privlen, publen, childlen, total;
 } K4Struct;
 
+enum { NKIFX_INSERT = 0, NKIFX_SEND = 1, NKIFX_MAIN = 2, NKIFX_BUS = 3, NKIFX_GROUP = 4 };
+static void nki_parse_parray(Nki *n, const uint8_t *p, size_t len, int rack, int bus, int group);
+static void k5_group_effects(Nki *n, int group, const uint8_t *d, size_t len);
+static void k5_parse_zone_slices(Nki *n, NkiZone *z, const uint8_t *b, size_t len, int zone_ver);
+static void nki_parse_insert_bus_pub(Nki *n, int bus, const uint8_t *p, size_t len) {
+  uint32_t nl, used; float level, pan; int32_t dest;
+  if (!n || !p || len < 4) return;
+  nl = le32p(p);
+  if (nl > 512) return;
+  used = 4 + nl * 2;
+  if (used > len || len - used < 12) return;
+  level = lef32p(p + used); pan = lef32p(p + used + 4); dest = (int32_t)le32p(p + used + 8);
+  if (isfinite(level) && level != 1.0f) {
+    double g = level <= 0 ? 0.0 : cbrt((double)level);
+    nki_add_init_ep(n, KSP_EP_VOLUME, nki_clampd(g * 630000.0, 0.0, 1000000.0),
+                    -1, -1, KSP_NI_BUS_OFFSET + bus);
+  }
+  if (isfinite(pan) && pan != 0.0f) {
+    nki_add_init_ep(n, KSP_EP_PAN,
+                    500000.0 + nki_clampd((double)pan, -1.0, 1.0) * 500000.0,
+                    -1, -1, KSP_NI_BUS_OFFSET + bus);
+  }
+  if (dest >= -2 && dest <= 63 && dest != -1)
+    nki_add_init_ep(n, KSP_EP_OUTPUT_CHANNEL, (double)dest, -1, -1, KSP_NI_BUS_OFFSET + bus);
+}
+
 static int k4_struct(const uint8_t *body, size_t blen, K4Struct *s) {
   size_t at = 0;
   memset(s, 0, sizeof *s);
@@ -2454,6 +2480,7 @@ static int k4_parse_group(K4Ctx *x, const K4Struct *s) {
   g->voice_group = (int32_t)vg > 0 ? (int32_t)vg : 0;
   g->muted = muted != 0; g->soloed = soloed != 0;
   if (g->reverse) x->n->ig_reverse = 1;
+  if (s->priv && s->privlen) k5_group_effects(x->n, (int)(g - x->n->g), s->priv, s->privlen);
   for (p = 0; p + 6 <= s->childlen;) {
     uint16_t cid = le16p(s->child + p);
     uint32_t clen = le32p(s->child + p + 2);
@@ -2533,6 +2560,8 @@ static int k4_parse_zone(K4Ctx *x, const K4Struct *s, int groupref) {
         memcpy(&x->n->loops[x->n->nloops], tmp, sizeof tmp);
         x->n->nloops += 8;
       }
+    } else if (cid == 0x35) {
+      k5_parse_zone_slices(x->n, z, body, clen, s->ver);
     }
     p += 6 + clen;
   }
@@ -2635,8 +2664,24 @@ slot_done:
   return 1;
 }
 
+static void k4_parse_insert_bus(Nki *n, int bus, const uint8_t *body, size_t clen) {
+  K4Struct bs; size_t p;
+  if (!k4_struct(body, clen, &bs)) return;
+  nki_parse_insert_bus_pub(n, bus, bs.pub, bs.publen);
+  for (p = 0; p + 6 <= bs.childlen;) {
+    uint16_t cid = le16p(bs.child + p);
+    uint32_t sz = le32p(bs.child + p + 2);
+    p += 6;
+    if (sz > bs.childlen - p) break;
+    if (cid == 0x3a && sz >= 1 && bs.child[p] == 0)
+      nki_parse_parray(n, bs.child + p + 1, sz - 1, NKIFX_BUS, bus, -1);
+    p += sz;
+  }
+}
+
 static int k4_parse_program(K4Ctx *x, const K4Struct *ps) {
   const uint8_t *gl = NULL, *zl = NULL; size_t gll = 0, zll = 0, q;
+  int fx_idx = 0, bus_idx = 0;
   if (!k4_parse_program_pub(x->n, ps)) return 0;
   if (!k4_parse_scripts(x->n, ps)) return 0;
   for (q = 0; q + 6 <= ps->childlen;) {
@@ -2646,6 +2691,15 @@ static int k4_parse_program(K4Ctx *x, const K4Struct *ps) {
     if (clen > ps->childlen - q - 6) return 0;
     if (cid == 0x33 && !gl) { gl = body; gll = clen; }
     else if (cid == 0x34 && !zl) { zl = body; zll = clen; }
+    else if (cid == 0x3a) {
+      int rack = fx_idx == 0 ? NKIFX_INSERT : fx_idx == 1 ? NKIFX_SEND : fx_idx == 2 ? NKIFX_MAIN : -1;
+      if (rack >= 0 && clen >= 1 && body[0] == 0)
+        nki_parse_parray(x->n, body + 1, clen - 1, rack, 0, -1);
+      fx_idx++;
+    } else if (cid == 0x45 && bus_idx < 16) {
+      k4_parse_insert_bus(x->n, bus_idx, body, clen);
+      bus_idx++;
+    }
     q += 6 + clen;
   }
   if (!gl || !zl) return 0;
@@ -3429,8 +3483,6 @@ static void k5_start_criteria(Nki *n, NkiGroup *g, const Bl *b) {
 }
 
 /* ---- modern saved engine FX state (BParameterArray / BParFX) ---- */
-
-enum { NKIFX_INSERT = 0, NKIFX_SEND = 1, NKIFX_MAIN = 2, NKIFX_BUS = 3, NKIFX_GROUP = 4 };
 
 static double fx_unit(float v) {
   if (!(v == v)) return 0;
@@ -4238,6 +4290,7 @@ static int k5_program_parse(Nki *n, const KPChunk *prog, char *why, int wcap) {
         if (fx_idx < 3) nki_parse_parray(n, ch->pub.p, ch->pub.n, rack, 0, -1);
         fx_idx++;
       } else if (ch->id == 0x45 && bus_idx < 16) {
+        nki_parse_insert_bus_pub(n, bus_idx, ch->pub.p, ch->pub.n);
         for (j = 0; j < ch->nch; j++) {
           const KPChunk *bc = &ch->ch[j];
           if (bc->id == 0x3a && !bc->has_version)

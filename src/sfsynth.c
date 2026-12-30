@@ -1983,6 +1983,27 @@ static int script_group_fx_active(const ScriptCtx *sc, int group) {
   if (!sc || !sc->gfx || group < 0 || group >= sc->ngroups || !sc->gfx[group]) return 0;
   return kspfx_active(sc->gfx[group]);
 }
+/* keep Send Levels slots inside an active group's polyphonic FX chain so they tap the signal at their slot
+   position instead of after the whole chain */
+static void script_group_fx_sync_sends(ScriptCtx *sc, int group) {
+  KspFx *fx;
+  int slot, k, idx;
+  if (!sc || !sc->gfx || group < 0 || group >= sc->ngroups) return;
+  fx = sc->gfx[group];
+  if (!fx || !sc->gslot_type || !sc->gslot_send || !sc->gslot_bypass) return;
+  for (slot = 0; slot < 8; slot++) {
+    idx = group * 8 + slot;
+    if (sc->gslot_type[idx] == KSP_EFX_SEND_LEVELS && !sc->gslot_bypass[idx]) {
+      if (kspfx_type(fx, slot) != KSP_EFX_SEND_LEVELS)
+        kspfx_set_type(fx, slot, KSP_EFX_SEND_LEVELS);
+      for (k = 0; k < 8; k++)
+        kspfx_set_param(fx, slot, KSP_EP_SENDLEVEL0 + k,
+                        sc->gslot_send[(size_t)idx * 8 + (size_t)k]);
+    } else if (kspfx_type(fx, slot) == KSP_EFX_SEND_LEVELS) {
+      kspfx_set_type(fx, slot, KSP_EFX_NONE);
+    }
+  }
+}
 static int group_effect_kind_for_param(int par, int slot) {
   int k = effect_kind_for_param(par);
   if (k == KSP_EFX_FILTER || k == KSP_EFX_STEREO) return 0;
@@ -4819,8 +4840,8 @@ static void script_mix_script(SmpSynth *s, int c, int base, int len, double bpm,
     if (!script_group_fx_active(sc, k)) continue;
     gl = sc->grp_l + (size_t)k * (size_t)stride;
     gr = sc->grp_r + (size_t)k * (size_t)stride;
+    script_group_fx_sync_sends(sc, k);
     kspfx_process_tap(sc->gfx[k], gl, gr, len, bpm, sc->sndin_l, sc->sndin_r, stride, 0);
-    script_tap_group_sends(sc, k, gl, gr, len, 0);
     script_route_group_dest(sc, k, gl, gr, 0, len);
   }
   /* instrument buses: insert chain, amp/phase, then route to instrument, bypass, direct output or another bus */

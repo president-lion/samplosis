@@ -7,7 +7,8 @@ import soundfile as sf
 
 from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub, pchunk, loop_array,
                       k2_xml, k2_group, k2_zone, write_k2, k2path, write_k5_nkm,
-                      k42_scripted_program, k42_nkm_stream, k42_header, fastlz_literals)
+                      k42_scripted_program, k42_scripted_stream, k42_nkm_stream, k42_header, fastlz_literals,
+                      structured)
 from test_sf2 import sf_open, presets, regions
 from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
 
@@ -1972,6 +1973,160 @@ end on
     y = _render(lib, bypass, 0, tmp_path, "saved_grp_fx_bp", secs=0.25, events="midi 144 60 100 0\n")
     assert float(np.mean(np.abs(x - dry))) > 0.005
     assert float(np.mean(np.abs(y - dry))) < 1e-4
+
+
+def _saved_fx_k42_nki(tmp_path, name, script, groups=None, prog_extra=b""):
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    if groups is None:
+        groups = [(group_pub("G0"), b"")]
+    stream = k42_scripted_stream(
+        name, groups=groups,
+        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                            num_frames=n, filename_id=0, version=0x93), pchunk(0x39, loop_array(0)))],
+        files=["a.wav"], source=script, desc=name, prog_extra=prog_extra)
+    p = inst / (name + ".nki")
+    comp = fastlz_literals(stream)
+    p.write_bytes(k42_header(len(comp), len(stream)) + comp)
+    return p
+
+
+def test_saved_nki_k42_compact_fx_state_restored(lib, tmp_path):
+    """Saved insert/main effect arrays and group insert effects in a compact Kontakt 4.2 program load before
+    scripts init and shape the sound without script engine setup."""
+    plain = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,200000)
+end on
+"""
+    dry = _rms(_render(lib, _saved_fx_k42_nki(tmp_path, "K42FxDry", plain),
+                       0, tmp_path, "k42_fx_dry", secs=0.22, events="midi 144 60 100 0\n"))
+    lp = _rms(_render(lib, _saved_fx_k42_nki(
+        tmp_path, "K42FxLp", plain, prog_extra=_k5_fx_array_chunk({0: _k5_filter_fx(0.22, 0.0)})),
+        0, tmp_path, "k42_fx_lp", secs=0.22, events="midi 144 60 100 0\n"))
+    assert lp < dry * 0.5
+    main = _rms(_render(lib, _saved_fx_k42_nki(
+        tmp_path, "K42FxMain", plain,
+        prog_extra=_k5_fx_array_chunk({}) + _k5_fx_array_chunk({}) +
+                   _k5_fx_array_chunk({0: _k5_gainer_fx(0.78)})),
+        0, tmp_path, "k42_fx_main", secs=0.22, events="midi 144 60 100 0\n"))
+    assert main > dry * 1.5
+    x = _render(lib, _saved_fx_k42_nki(
+        tmp_path, "K42FxGrp", plain,
+        groups=[(group_pub("G0"), b"", _k5_group_fx_priv({0: _k5_transient_fx(0.9, 0.85)}))]),
+        0, tmp_path, "k42_fx_grp", secs=0.25, events="midi 144 60 100 0\n")
+    y = _render(lib, _saved_fx_k42_nki(tmp_path, "K42FxGrpDry", plain),
+                0, tmp_path, "k42_fx_grp_dry", secs=0.25, events="midi 144 60 100 0\n")
+    assert float(np.mean(np.abs(x - y))) > 0.005
+
+
+def test_saved_nki_k42_compact_send_fx_and_send_levels(lib, tmp_path):
+    """Saved send rack and group Send Levels in a compact Kontakt 4.2 program restore before on init, so a
+    script sees the saved IRC send and its output reaches the reverb return."""
+    groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }))]
+    prog_extra = _k5_fx_array_chunk({}) + _k5_fx_array_chunk({0: _k5_irc_fx(out=1.0, dry=1.0)})
+    nki = _saved_fx_k42_nki(tmp_path, "K42SavedSend", SAVED_SEND_CHECK_SCRIPT,
+                            groups=groups, prog_extra=prog_extra)
+    x = _render(lib, nki, 0, tmp_path, "k42_saved_send", secs=0.55, events="midi 144 60 100 0\n")
+    head = float(np.sqrt(np.mean(np.square(x[:int(0.12 * OUT)]))))
+    tail = float(np.sqrt(np.mean(np.square(x[int(0.2 * OUT):int(0.45 * OUT)]))))
+    assert head > 0.02
+    assert tail > 0.001
+    silent_groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([0.0] * 8)
+    }))]
+    nki2 = _saved_fx_k42_nki(tmp_path, "K42SavedSendZero", SAVED_SEND_CHECK_SCRIPT,
+                             groups=silent_groups, prog_extra=prog_extra)
+    y = _render(lib, nki2, 0, tmp_path, "k42_saved_send_zero", secs=0.55,
+                events="midi 144 60 100 0\n")
+    assert float(np.sqrt(np.mean(np.square(y[:int(0.12 * OUT)])))) > 0.02
+    assert float(np.max(np.abs(y[int(0.2 * OUT):int(0.45 * OUT)]))) < 1e-4
+
+
+def test_group_send_levels_tap_at_their_slot_in_the_effect_chain(lib, tmp_path):
+    """A group Send Levels slot in a polyphonic group FX chain taps the signal where that slot sits: before a
+    later gainer it is unboosted, after an earlier gainer it is attenuated."""
+    prog_extra = _k5_fx_array_chunk({}) + _k5_fx_array_chunk({0: _k5_irc_fx(out=1.0, dry=1.0)})
+    send = _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    def tail(tag, slots):
+        nki = _saved_fx_nki(tmp_path, "GrpSendOrder" + tag, SAVED_SEND_CHECK_SCRIPT,
+                            groups=[(group_pub("G0"), b"", _k5_group_fx_priv(slots))],
+                            prog_extra=prog_extra)
+        x = _render(lib, nki, 0, tmp_path, "grpsend_" + tag, secs=0.55,
+                    events="midi 144 60 100 0\n")
+        return float(np.sqrt(np.mean(np.square(x[int(0.2 * OUT):int(0.45 * OUT)]))))
+
+    base = tail("base", {0: send, 1: _k5_gainer_fx(0.5)})
+    assert base > 0.001
+    pre = tail("pre", {0: send, 1: _k5_gainer_fx(0.0)})
+    assert pre > base * 0.7
+    post = tail("post", {0: _k5_gainer_fx(0.0), 1: send})
+    assert post < base * 0.2
+
+
+def _k4_insert_bus_chunk(name, level, pan, dest, slots=None):
+    nb = name.encode("utf-16le")
+    pub = struct.pack("<I", len(name)) + nb + struct.pack("<ffi", level, pan, dest)
+    children = pchunk(0x3A, _k5_fx_array_body(slots or {}))
+    return pchunk(0x45, structured(0x11, pub, b"", children))
+
+
+def test_saved_nki_k42_compact_insert_bus_level_pan_and_destination(lib, tmp_path):
+    """A compact Kontakt 4.2 insert bus's saved level, pan and output destination are restored before scripts
+    run, so bus routing follows the saved mixer state."""
+    route_script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,$NI_BUS_OFFSET+0,0,-1,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,200000)
+end on
+"""
+    check_script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $v
+  declare $p
+  declare $o
+  $v := get_engine_par($ENGINE_PAR_VOLUME,-1,-1,$NI_BUS_OFFSET+0)
+  $p := get_engine_par($ENGINE_PAR_PAN,-1,-1,$NI_BUS_OFFSET+0)
+  $o := get_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,-1,-1,$NI_BUS_OFFSET+0)
+  if ($v > 499000 and $v < 501000)
+    $ok := $ok + 1
+  end if
+  if ($p = 1000000)
+    $ok := $ok + 1
+  end if
+  if ($o = 0)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_OUTPUT_CHANNEL,$NI_BUS_OFFSET+0,0,-1,-1)
+  if ($ok = 3)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,200000)
+  end if
+end on
+"""
+    dry = _render(lib, _saved_fx_k42_nki(
+        tmp_path, "K42BusDry", route_script, prog_extra=_k4_insert_bus_chunk("Bus 1", 1.0, 0.0, -1)),
+        0, tmp_path, "k42_bus_dry", secs=0.22, events="midi 144 60 100 0\n")
+    out = _render(lib, _saved_fx_k42_nki(
+        tmp_path, "K42BusSaved", check_script, prog_extra=_k4_insert_bus_chunk("Bus 1", 0.5, 1.0, 0)),
+        0, tmp_path, "k42_bus_saved", secs=0.22, events="midi 144 60 100 0\n")
+    dry_rms = float(np.sqrt(np.mean(np.square(dry[int(0.02 * OUT):int(0.18 * OUT), 0]))))
+    left_rms = float(np.sqrt(np.mean(np.square(out[int(0.02 * OUT):int(0.18 * OUT), 0]))))
+    right_rms = float(np.sqrt(np.mean(np.square(out[int(0.02 * OUT):int(0.18 * OUT), 1]))))
+    assert dry_rms > 0.02
+    assert left_rms < 0.001
+    assert abs(right_rms - dry_rms * 0.5) < dry_rms * 0.12
 
 
 def test_saved_nki_insert_and_main_effect_arrays_load_in_order(lib, tmp_path):

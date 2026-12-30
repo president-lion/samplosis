@@ -459,17 +459,22 @@ def k42_script_slot(source=None, desc="", records=()):
     return out + b"\x00"
 
 
-def k42_scripted_program(name="Scripted", groups=(), zones=(), source=None, desc="", records=()):
-    gchunks = [structured(0x90, gp, b"", gc) for gp, gc in groups]
+def k42_scripted_program(name="Scripted", groups=(), zones=(), source=None, desc="", records=(), prog_extra=b""):
+    gchunks = []
+    for g in groups:
+        gp, gc = g[:2]
+        gpriv = g[2] if len(g) > 2 else b""
+        gchunks.append(structured(0x90, gp, gpriv, gc))
     zchunks = [(gi, structured(0x93, zp, b"", zc)) for gi, zp, zc in zones]
-    children = pchunk(0x33, array(gchunks)) + pchunk(0x34, array(zchunks, ref=True))
+    children = prog_extra + pchunk(0x33, array(gchunks)) + pchunk(0x34, array(zchunks, ref=True))
     slots = k42_script_slot(source, desc, records) + k42_script_slot() * 4
     priv = bytes(66) + slots + bytes(15)
     return structured(0x80, program_pub(name), priv, children)
 
 
-def k42_scripted_stream(name="Scripted", groups=(), zones=(), files=(), source=None, desc="", records=()):
-    prog = pchunk(0x28, k42_scripted_program(name, groups, zones, source, desc, records))
+def k42_scripted_stream(name="Scripted", groups=(), zones=(), files=(), source=None, desc="", records=(),
+                        prog_extra=b""):
+    prog = pchunk(0x28, k42_scripted_program(name, groups, zones, source, desc, records, prog_extra))
     return prog + pchunk(0x3D, filelist_k42(list(files)))
 
 
