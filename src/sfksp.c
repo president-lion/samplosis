@@ -4278,6 +4278,7 @@ void ksp_font_free(KspFont *kf) {
       free(p->regions); free(p->region_group); free(p->region_zone);
       free(p->zone_frames); free(p->zone_rate); free(p->zone_ids); free(p->zone_map);
       free(p->zone_meta); free(p->slices);
+      { int e; for (e = 0; e < p->ninit_eps; e++) free(p->init_eps[e].ir); }
       free(p->init_eps);
     }
     free(kf->parts);

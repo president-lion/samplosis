@@ -59,7 +59,7 @@ def k2_xml(name="Grand", program_version="0.80", prog=None, groups=(), zones=(),
     return x.encode("utf-8")
 
 
-def k2_group(index=0, name="g", params=None, criteria=(), intmods=(), extmods=()):
+def k2_group(index=0, name="g", params=None, criteria=(), intmods=(), extmods=(), extra=""):
     p = {"volume": "1.", "pan": "0.", "tune": "0.", "keyTracking": "yes", "reverse": "no",
          "releaseTrigger": "no", "voiceGroup": "-1", "muted": "no", "soloed": "no"}
     p.update(params or {})
@@ -73,6 +73,7 @@ def k2_group(index=0, name="g", params=None, criteria=(), intmods=(), extmods=()
         x += '<IntModulators>' + ''.join(intmods) + '</IntModulators>'
     if extmods:
         x += '<ExtModulators>' + ''.join(extmods) + '</ExtModulators>'
+    x += extra
     x += '</K2_Group>'
     return x
 
@@ -305,10 +306,12 @@ def group_pub(name="g", volume=1.0, pan=0.0, tune=1.0, keytrack=1, reverse=0, re
 
 
 def zone_pub(root_key=60, low_key=60, high_key=60, low_vel=1, high_vel=127, root_note=60, num_frames=0,
-             filename_id=0, version=0x9C, zone_vol=1.0, zone_pan=0.0, zone_tune=1.0, sample_start=0, sample_end=0):
+             filename_id=0, version=0x9C, zone_vol=1.0, zone_pan=0.0, zone_tune=1.0, sample_start=0, sample_end=0,
+             fade_low_vel=0, fade_high_vel=0, fade_low_key=0, fade_high_key=0):
     p = u32(sample_start) + u32(sample_end) + u32(0)
     p += u16(low_vel) + u16(high_vel) + u16(low_key) + u16(high_key)
-    p += u16(0) * 4 + u16(root_key) + f32(zone_vol) + f32(zone_pan) + f32(zone_tune)
+    p += u16(fade_low_vel) + u16(fade_high_vel) + u16(fade_low_key) + u16(fade_high_key)
+    p += u16(root_key) + f32(zone_vol) + f32(zone_pan) + f32(zone_tune)
     if version >= 0x9A:
         p += b"\x00\x01" + u32(0xFFFFFFFF)
     p += u32(filename_id) + u32(2) + u32(RATE) + bytes([1]) + u32(num_frames) + u32(0x2C)
@@ -318,26 +321,29 @@ def zone_pub(root_key=60, low_key=60, high_key=60, low_vel=1, high_vel=127, root
     return p
 
 
-def loop_array(mode=1, start=0, length=0):
+def loop_array(mode=1, start=0, length=0, count=0, alt=False):
     if not mode:
         return b"\x00\x00"
-    rec = i32(mode) + u32(start) + u32(length) + u32(0) + b"\x00" + f32(1.0) + u32(0)
+    rec = i32(mode) + u32(start) + u32(length) + u32(count) + bytes([1 if alt else 0]) + f32(1.0) + u32(0)
     return u16(1) + u16(0x60) + rec
 
 
-def filelist_v2(paths):
-    out = u16(2)
-    out += u32(0)                                            # special files
-    out += u32(len(paths))
-    for p in paths:
+def filelist_v2(paths, irs=()):
+    def encode(p):
         segs = []
         parts = p.replace("\\", "/").split("/")
         for part in parts[:-1]:
             segs.append(b"\x02" + utf16(part))
         segs.append(b"\x04" + utf16(parts[-1]))
-        out += u32(len(segs)) + b"".join(segs)
+        return u32(len(segs)) + b"".join(segs)
+    out = u16(2)
+    out += u32(0)                                            # special files
+    out += u32(len(paths))
+    for p in paths:
+        out += encode(p)
     out += b"\x00" * (len(paths) * 8)                       # timestamps + padding
-    out += u32(0) * len(paths) + u32(0)                      # unknown per file, other files
+    out += u32(0) * len(paths)                              # unknown per file
+    out += u32(len(irs)) + b"".join(encode(p) for p in irs) # IR sample file list
     return out
 
 
@@ -557,7 +563,7 @@ def preset_note(lib, f, preset, key, vel=100, n=24000):
 
 def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=False, compressed=True, prog_vol=1.0,
                  stream_table=None, script=None, banked=False, raw_script=None, raw_records=(), raw_scripts=(),
-                 raw_script_block=None, prog_extra=b""):
+                 raw_script_block=None, prog_extra=b"", irs=()):
     """groups: (group chunks children bytes, group public[, group private bytes]); zones: (group_index, public,
     children); files: paths. stream_table (65536 bytes) encrypts the compressed subtree stream with the library's
     resource table. script: embedded KSP source text (in a synthetic PAR_SCRIPT-like chunk). banked: wrap the
@@ -602,7 +608,7 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
             extra += u32(len(r)) + r
         pub = b"\x60\x00" + u32(len(rb)) + rb + extra
         prog_children += pchunk(0x06, b"\x00" + pub)
-    fl = pchunk(0x4B, filelist_v2(list(files)))
+    fl = pchunk(0x4B, filelist_v2(list(files), irs))
     if banked:
         prog_struct = structured(0x95, program_pub(name, volume=prog_vol), b"", prog_children)
         plist = u32(1) + prog_struct
@@ -1013,6 +1019,73 @@ def test_nki_old_k3_monolith_embedded_samples(lib, tmp_path):
         assert nv == 1 and abs(peak_hz(x[2000:20000, 0], OUT) - 440.0) < 10.0
         x, nv = note(lib, f, 72)
         assert nv == 1 and abs(peak_hz(x[2000:20000, 0], OUT) - 660.0) < 10.0
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_zone_loop_count_stops_after_repeats(lib, tmp_path):
+    """A modern zone loop chunk's loop count is applied when the zone plays: after that many repeats the loop
+    leaves off at its end instead of repeating forever."""
+    n = 2000
+    write_wav(tmp_path / "a.wav", 0.25 * np.sin(2 * np.pi * 440.0 * np.arange(n) / RATE))
+    nki = write_k5_nki(tmp_path / "LoopCount.nki", name="LoopCount",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=0),
+                               pchunk(0x39, loop_array(1, 0, n, 2)))],
+                       files=["a.wav"])
+    f = opened(lib, str(nki))
+    try:
+        x = note(lib, f, 60, n=24000)[0][:, 0]
+        early = float(np.sqrt(np.mean(np.square(x[500:3000]))))
+        late = float(np.sqrt(np.mean(np.square(x[15000:23000]))))
+        assert early > 0.01
+        assert late < 0.001
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_zone_alternating_loop_reverses_direction(lib, tmp_path):
+    """A modern zone loop chunk marked alternating ping-pongs its loop region."""
+    n = 2000
+    write_wav(tmp_path / "a.wav", np.linspace(-0.5, 0.5, n, dtype=np.float64))
+    nki = write_k5_nki(tmp_path / "AltLoop.nki", name="AltLoop",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, num_frames=n, filename_id=0),
+                               pchunk(0x39, loop_array(1, 0, n, 0, alt=True)))],
+                       files=["a.wav"])
+    f = opened(lib, str(nki))
+    try:
+        x = note(lib, f, 60, n=24000)[0][:, 0]
+        late = x[5000:15000]
+        d = np.diff(late)
+        assert float(np.mean(d > 1e-5)) > 0.25
+        assert float(np.mean(d < -1e-5)) > 0.25
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_zone_key_and_velocity_fades_shape_playback(lib, tmp_path):
+    """Kontakt zone fade ranges become SFZ key/velocity crossfades and attenuate notes across the fade."""
+    n = RATE // 2
+    write_wav(tmp_path / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(tmp_path / "Fades.nki", name="Fades",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=60, high_key=72, low_vel=1, high_vel=127,
+                                           fade_high_key=4, fade_high_vel=20,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"])
+    f = opened(lib, str(nki))
+    try:
+        r = regions(lib, f, 0)[0]
+        assert (r.cond.xfout_lokey, r.cond.xfout_hikey) == (68, 72)
+        assert (r.cond.xfout_lovel, r.cond.xfout_hivel) == (107, 127)
+        rms = lambda x: float(np.sqrt(np.mean(np.square(x))))
+        full = rms(note(lib, f, 66, vel=60)[0][:8000])
+        mid = rms(note(lib, f, 70, vel=60)[0][:8000])
+        edge = rms(note(lib, f, 72, vel=60)[0][:8000])
+        assert full > 0.01
+        assert 0.4 * full < mid < 0.9 * full
+        assert edge < 1e-4
     finally:
         lib.smp_sf_close(f)
 

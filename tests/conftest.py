@@ -81,7 +81,7 @@ class SmpSfCond(ctypes.Structure):
                 ("xfcc_n", u8), ("xfcc", SmpSfCcXf * 4), ("xf_cccurve", u8),
                 ("xdsp", ctypes.c_void_p), ("flex", ctypes.c_void_p), ("nflex", u8),
                 ("offset_random", ctypes.c_uint32), ("ndelay_cc", u8), ("delay_cc", SmpSfDelayCc * 2),
-                ("reverse", u8)]
+                ("reverse", u8), ("alt_loop", u8), ("loop_count", ctypes.c_uint32)]
 
 
 class SmpSfRegion(ctypes.Structure):

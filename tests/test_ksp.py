@@ -1828,7 +1828,7 @@ def _k5_send_levels_fx(values, bypass=False):
     return _k5_parfx(11, 12, 0x17, 0x51, payload, bypass=bypass)
 
 
-def _k5_irc_fx(out=1.0, dry=1.0, bypass=False, predelay_ms=0.0):
+def _k5_irc_fx(out=1.0, dry=1.0, bypass=False, predelay_ms=0.0, file_idx=0):
     times = [0.0, 1.0 / 7, 2.0 / 7, 3.0 / 7, 4.0 / 7, 5.0 / 7, 6.0 / 7, 1.0]
     levels = [0.0, -40.0, -60.0, -70.0, -75.0, -77.5, -78.75, -79.375]
     payload = struct.pack("<fif", -1.0, 256, predelay_ms)
@@ -1836,7 +1836,7 @@ def _k5_irc_fx(out=1.0, dry=1.0, bypass=False, predelay_ms=0.0):
     payload += bytes([0, 1, 1, 0, 0])
     payload += struct.pack("<I", 8) + b"".join(struct.pack("<f", v) for v in times)
     payload += struct.pack("<I", 8) + b"".join(struct.pack("<f", v) for v in levels)
-    payload += struct.pack("<i", 0)
+    payload += struct.pack("<i", file_idx)
     return _k5_parfx(19, 70, 0x16, 0x70, payload, out=out, dry=dry, bypass=bypass)
 
 
@@ -2127,6 +2127,87 @@ end on
     assert dry_rms > 0.02
     assert left_rms < 0.001
     assert abs(right_rms - dry_rms * 0.5) < dry_rms * 0.12
+
+
+def _saved_fx_unscripted_nki(tmp_path, name, groups=None, prog_extra=b"", irs=(), zone_group=0):
+    inst = tmp_path / "Library" / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    if groups is None:
+        groups = [(group_pub("G0"), b"")]
+    return write_k5_nki(inst / (name + ".nki"), name=name, groups=groups,
+                        zones=[(zone_group, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                                     num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=None, prog_extra=prog_extra, irs=irs)
+
+
+def test_saved_nki_fx_state_applies_to_unscripted_instruments(lib, tmp_path):
+    """Saved insert/main racks and group insert effects shape an unscripted NKI's sound, and its saved send rack
+    with group Send Levels feeds the reverb return."""
+    dry = _rms(_render(lib, _saved_fx_unscripted_nki(tmp_path, "UnscriptedDry"),
+                       0, tmp_path, "unscr_dry", secs=0.22, events="midi 144 60 100 0\n"))
+    lp = _rms(_render(lib, _saved_fx_unscripted_nki(
+        tmp_path, "UnscriptedLp", prog_extra=_k5_fx_array_chunk({0: _k5_filter_fx(0.22, 0.0)})),
+        0, tmp_path, "unscr_lp", secs=0.22, events="midi 144 60 100 0\n"))
+    assert lp < dry * 0.5
+    main = _rms(_render(lib, _saved_fx_unscripted_nki(
+        tmp_path, "UnscriptedMain",
+        prog_extra=_k5_fx_array_chunk({}) + _k5_fx_array_chunk({}) +
+                   _k5_fx_array_chunk({0: _k5_gainer_fx(0.78)})),
+        0, tmp_path, "unscr_main", secs=0.22, events="midi 144 60 100 0\n"))
+    assert main > dry * 1.5
+    grp = _render(lib, _saved_fx_unscripted_nki(
+        tmp_path, "UnscriptedGrp",
+        groups=[(group_pub("G0"), b""),
+                (group_pub("G1"), b"", _k5_group_fx_priv({0: _k5_transient_fx(0.9, 0.85)}))],
+        zone_group=1),
+        0, tmp_path, "unscr_grp", secs=0.25, events="midi 144 60 100 0\n")
+    grp_dry = _render(lib, _saved_fx_unscripted_nki(
+        tmp_path, "UnscriptedGrpDry",
+        groups=[(group_pub("G0"), b""), (group_pub("G1"), b"")], zone_group=1),
+        0, tmp_path, "unscr_grp_dry", secs=0.25, events="midi 144 60 100 0\n")
+    assert float(np.mean(np.abs(grp - grp_dry))) > 0.005
+
+    send_groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }))]
+    send_fx = _k5_fx_array_chunk({}) + _k5_fx_array_chunk({0: _k5_irc_fx(out=1.0, dry=1.0)})
+    snd = _render(lib, _saved_fx_unscripted_nki(tmp_path, "UnscriptedSend", groups=send_groups,
+                                                prog_extra=send_fx),
+                  0, tmp_path, "unscr_send", secs=0.55, events="midi 144 60 100 0\n")
+    head = float(np.sqrt(np.mean(np.square(snd[:int(0.12 * OUT)]))))
+    tail = float(np.sqrt(np.mean(np.square(snd[int(0.2 * OUT):int(0.45 * OUT)]))))
+    assert head > 0.02
+    assert tail > 0.001
+
+
+def test_saved_nki_irc_file_list_index_loads_impulse_response(lib, tmp_path):
+    """The IR file list after the sample metadata resolves a saved IRC effect's file index, loading that
+    impulse response into the effect instead of leaving the algorithmic fallback."""
+    ir_dir = tmp_path / "Library" / "Resources" / "ir_samples"
+    ir_dir.mkdir(parents=True, exist_ok=True)
+    ir_frames = RATE // 4
+    ir_wave = np.zeros(ir_frames)
+    ir_wave[RATE // 5] = 0.8
+    write_wav(ir_dir / "TestIR.wav", ir_wave)
+    send_groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }))]
+    send_fx_with = (_k5_fx_array_chunk({}) +
+                    _k5_fx_array_chunk({0: _k5_irc_fx(out=1.0, dry=1.0, file_idx=0)}))
+    send_fx_without = (_k5_fx_array_chunk({}) +
+                       _k5_fx_array_chunk({0: _k5_irc_fx(out=1.0, dry=1.0, file_idx=0)}))
+    irs = ["Resources/ir_samples/TestIR.wav"]
+    with_ir = _saved_fx_unscripted_nki(tmp_path, "IrSavedWith", groups=send_groups,
+                                       prog_extra=send_fx_with, irs=irs)
+    without = _saved_fx_unscripted_nki(tmp_path, "IrSavedWithout", groups=send_groups,
+                                       prog_extra=send_fx_without)
+    x = _render(lib, with_ir, 0, tmp_path, "ir_with", secs=0.55, events="midi 144 60 100 0\n")
+    y = _render(lib, without, 0, tmp_path, "ir_without", secs=0.55, events="midi 144 60 100 0\n")
+    assert float(np.mean(np.abs(x - y))) > 0.002
+    tail = x[int(0.2 * OUT):int(0.45 * OUT)]
+    assert float(np.sqrt(np.mean(np.square(tail)))) > 0.001
 
 
 def test_saved_nki_insert_and_main_effect_arrays_load_in_order(lib, tmp_path):
@@ -3604,6 +3685,82 @@ end on
     assert _rms(outside) < 0.002                  # outside the user zone's key range
 
 
+def test_ksp_user_zone_alternating_loop_reverses_direction(lib, tmp_path):
+    """A user zone loop mode 2/4 plays its loop forward then backward instead of wrapping like a sawtooth."""
+    u = tmp_path / "ramp.wav"
+    frames = 2000
+    write_wav(u, np.linspace(-0.5, 0.5, frames, dtype=np.float64))
+    script = """{ Compiled on test }
+on init
+  declare $u
+  set_num_user_zones(1)
+  $u := %NI_USER_ZONE_IDS[0]
+  set_sample($u,"@PATH@")
+  set_zone_par($u,$ZONE_PAR_GROUP,0)
+  set_zone_par($u,$ZONE_PAR_LOW_KEY,0)
+  set_zone_par($u,$ZONE_PAR_HIGH_KEY,127)
+  set_zone_par($u,$ZONE_PAR_LOW_VELO,1)
+  set_zone_par($u,$ZONE_PAR_HIGH_VELO,127)
+  set_zone_par($u,$ZONE_PAR_ROOT_KEY,60)
+  set_zone_par($u,$ZONE_PAR_VOLUME,0)
+  set_zone_par($u,$ZONE_PAR_PAN,0)
+  set_zone_par($u,$ZONE_PAR_TUNE,0)
+  set_loop_par($u,0,$LOOP_PAR_MODE,2)
+  set_loop_par($u,0,$LOOP_PAR_START,0)
+  set_loop_par($u,0,$LOOP_PAR_LENGTH,@FRAMES@)
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+end on
+""".replace("@PATH@", u.as_posix()).replace("@FRAMES@", str(frames))
+    nki = _zone_test_nki(tmp_path, "AltLoopZone", script, wave=np.zeros(RATE // 2))
+    x = _render(lib, nki, 0, tmp_path, "alt_loop_zone", secs=0.5, events="midi 144 60 100 0\n")
+    late = x[int(0.2 * OUT):int(0.45 * OUT), 0]
+    d = np.diff(late)
+    neg = float(np.mean(d < -1e-5))
+    pos = float(np.mean(d > 1e-5))
+    assert pos > 0.25 and neg > 0.25, (pos, neg)
+
+
+def test_ksp_user_zone_loop_count_stops_after_repeats(lib, tmp_path):
+    """A user zone loop with LOOP_PAR_COUNT > 0 repeats that many times and then stops at the loop end."""
+    u = tmp_path / "tone.wav"
+    frames = 2000
+    write_wav(u, 0.25 * np.sin(2 * np.pi * 440.0 * np.arange(frames) / RATE))
+    script = """{ Compiled on test }
+on init
+  declare $u
+  set_num_user_zones(1)
+  $u := %NI_USER_ZONE_IDS[0]
+  set_sample($u,"@PATH@")
+  set_zone_par($u,$ZONE_PAR_GROUP,0)
+  set_zone_par($u,$ZONE_PAR_LOW_KEY,0)
+  set_zone_par($u,$ZONE_PAR_HIGH_KEY,127)
+  set_zone_par($u,$ZONE_PAR_LOW_VELO,1)
+  set_zone_par($u,$ZONE_PAR_HIGH_VELO,127)
+  set_zone_par($u,$ZONE_PAR_ROOT_KEY,60)
+  set_zone_par($u,$ZONE_PAR_VOLUME,0)
+  set_zone_par($u,$ZONE_PAR_PAN,0)
+  set_zone_par($u,$ZONE_PAR_TUNE,0)
+  set_loop_par($u,0,$LOOP_PAR_MODE,1)
+  set_loop_par($u,0,$LOOP_PAR_START,0)
+  set_loop_par($u,0,$LOOP_PAR_LENGTH,@FRAMES@)
+  set_loop_par($u,0,$LOOP_PAR_COUNT,2)
+end on
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+end on
+""".replace("@PATH@", u.as_posix()).replace("@FRAMES@", str(frames))
+    nki = _zone_test_nki(tmp_path, "LoopCountZone", script, wave=np.zeros(RATE // 2))
+    x = _render(lib, nki, 0, tmp_path, "loop_count_zone", secs=0.45, events="midi 144 60 100 0\n")
+    early = _rms(x[int(0.01 * OUT):int(0.08 * OUT)])
+    late = _rms(x[int(0.25 * OUT):int(0.42 * OUT)])
+    assert early > 0.01
+    assert late < 0.002
+
+
 def test_ksp_user_zones_and_zone_helpers(lib, tmp_path):
     """User zones can be created, edited, assigned sample paths, queried for length and sample metadata."""
     wav = tmp_path / "z.wav"
@@ -3805,6 +3962,59 @@ end on
     x = _render(lib, p, 0, tmp_path, "old_script_persist", secs=0.18,
                 events="midi 144 60 100 0\nmidi 128 60 0 8000\n")
     assert abs(_freq(x[int(0.02 * OUT):int(0.12 * OUT), 0], OUT) - 440.0) < 15.0
+
+
+def test_old_xml_saved_insert_send_levels_fx_restore(lib, tmp_path):
+    """Old K2 XML ProgramInsertFX K2_Effect Send Levels state loads before scripts init."""
+    write_wav(tmp_path / "a.wav", sine(RATE // 2, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,-1,7,$NI_INSERT_BUS) = $EFFECT_TYPE_SEND_LEVELS)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_SENDLEVEL_0,-1,7,$NI_INSERT_BUS) = 500000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_INSERT_EFFECT_OUTPUT_GAIN,-1,7,$NI_INSERT_BUS) > 390000)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_EFFECT_TYPE,0,7,-1) = $EFFECT_TYPE_SEND_LEVELS)
+    $ok := $ok + 1
+  end if
+  if (get_engine_par($ENGINE_PAR_SENDLEVEL_1,0,7,-1) = 250000)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 5)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,60000)
+  end if
+end on
+"""
+    fx = ('<ProgramInsertFX><K2_Effect index="7" version="0.50">'
+          '<V name="routersOpen" value="no"/><V name="classID" value="0"/>'
+          '<V name="bypass" value="no"/><V name="outLevel" value="1"/>'
+          '<V name="outLevelDry" value="1"/><V name="sendFXOutPartition" value="-1"/>'
+          '<SendLevels version="0.50">'
+          '<V name="level_0" value="0.5"/>'
+          + ''.join('<V name="level_%d" value="1"/>' % i for i in range(1, 8)) +
+          '</SendLevels></K2_Effect></ProgramInsertFX>')
+    gfx = ('<GroupInsertFX><K2_Effect index="7" version="0.50">'
+           '<V name="classID" value="0"/><V name="bypass" value="no"/>'
+           '<V name="outLevel" value="1"/><V name="outLevelDry" value="1"/>'
+           '<SendLevels version="0.50"><V name="level_1" value="0.25"/></SendLevels>'
+           '</K2_Effect></GroupInsertFX>')
+    xml = k2_xml("OldFX", groups=[k2_group(0, "g", extra=gfx)],
+                 zones=[k2_zone(0, 0, key=60, lo=0, hi=127, root=60, frames=RATE // 2,
+                                file=k2path("", "a.wav"))],
+                 scripts=[script]).decode("utf-8")
+    xml = xml.replace("<Groups>", fx + "<Groups>")
+    p = write_k2(tmp_path / "OldFX.nki", xml.encode("utf-8"))
+    x = _render(lib, p, 0, tmp_path, "old_xml_fx", secs=0.18,
+                events="midi 144 60 100 0\n")
+    assert _rms(x) > 0.02
 
 
 def test_old_xml_scripts_are_compiled_and_run(lib, tmp_path):

@@ -272,7 +272,7 @@ typedef struct {
 #define KSP_MAX_SCRIPT_SLOTS 5
 #define KSP_MAX_GROUP_CCVOL 4
 typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
-typedef struct { int par, group, slot, bus; double val; } KspEpInit;
+typedef struct { int par, group, slot, bus; double val; char *ir; } KspEpInit;
 typedef struct { int start, end; } KspSlice;
 typedef struct {
   int group, low_key, high_key, low_velo, high_velo, root_key;

@@ -813,6 +813,7 @@ int smp_sfv_start(SmpSfVoice *v, SmpFont *f, const SmpSfRegion *r, int key, int 
   }
   v->rel_w = -1; v->ug = 1;
   if (v->rev) v->streaming = vw.stream && end > (int64_t)v->hf;
+  v->alt_loop = r->cond.alt_loop && v->looping && !v->streaming && !v->rev && (v->le - v->ls) > 1;
   v->live = 1;
   v->cond_gain = cond_gain(r, v->key, v->vel, held);
   {
@@ -866,6 +867,17 @@ void smp_sfv_off(SmpSfVoice *v) {
     }
   }
   if (v->mode == 3 && v->looping) {          /* loop until release, then on to the end */
+    if (v->alt_loop) {
+      int64_t L = v->le - v->ls;
+      if (L > 1) {
+        double span = 2.0 * ((double)L - 1.0);
+        double off = fmod(v->pos - (double)v->ls, span);
+        if (off < 0) off += span;
+        if (off > (double)L - 1.0) off = span - off;
+        v->pos = (double)v->ls + off;
+      }
+      v->alt_loop = 0;
+    }
     v->looping = 0;
     v->rel_w = v->laps;                       /* the path leaves the loop at this lap's end */
     if (v->ss) InterlockedExchange(&v->ss->rel, (LONG)v->laps);
@@ -922,7 +934,15 @@ double smp_sfv_level(const SmpSfVoice *v) {
    same). These read the head, which holds every frame the voice can reach when it doesn't stream. */
 static __inline int64_t wrap_at(const SmpSfVoice *v, int64_t i) {
   if (v->looping) {
-    if (i >= v->le) i = v->ls + (i - v->le) % (v->le - v->ls);
+    if (v->alt_loop) {
+      int64_t L = v->le - v->ls;
+      if (L > 1 && (i >= v->ls || v->looped)) {
+        int64_t P = 2 * (L - 1), off = (i - v->ls) % P;
+        if (off < 0) off += P;
+        if (off > L - 1) off = P - off;
+        i = v->ls + off;
+      }
+    } else if (i >= v->le) i = v->ls + (i - v->le) % (v->le - v->ls);
     else if (i < v->ls && v->looped) i = v->le - 1 - (v->ls - 1 - i) % (v->le - v->ls);
   } else if (i >= v->end) return -SF_PCM_PAD - 1;
   return i;
@@ -1048,9 +1068,27 @@ static __inline double x_run(SmpSfVoice *v, double y) {
     v->pos += v->ratio;                                                                                          \
     v->ratio += v->d_ratio;                                                                                      \
     if (v->looping) {                                                                                            \
-      if (v->pos >= (double)v->le) {                                                                             \
-        v->pos -= (double)(v->le - v->ls) * floor((v->pos - v->ls) / (double)(v->le - v->ls));                   \
-        v->looped = 1;                                                                                           \
+      if (v->alt_loop) {                                                                                         \
+        double span = 2.0 * ((double)(v->le - v->ls) - 1.0);                                                     \
+        if (v->pos >= (double)v->ls + span) {                                                                    \
+          uint32_t lc = v->reg ? v->reg->cond.loop_count : 0;                                                    \
+          if (lc > 0 && (uint32_t)v->loop_iters >= lc) {                                                         \
+            v->pos = (double)v->le; v->looping = 0; v->alt_loop = 0;                                             \
+          } else {                                                                                               \
+            if (lc > 0) v->loop_iters++;                                                                         \
+            v->pos -= span * floor((v->pos - (double)v->ls) / span);                                             \
+            v->looped = 1;                                                                                       \
+          }                                                                                                      \
+        }                                                                                                        \
+      } else if (v->pos >= (double)v->le) {                                                                      \
+        uint32_t lc = v->reg ? v->reg->cond.loop_count : 0;                                                      \
+        if (lc > 0 && (uint32_t)v->loop_iters >= lc) {                                                           \
+          v->looping = 0;                                                                                        \
+        } else {                                                                                                 \
+          if (lc > 0) v->loop_iters++;                                                                           \
+          v->pos -= (double)(v->le - v->ls) * floor((v->pos - v->ls) / (double)(v->le - v->ls));                 \
+          v->looped = 1;                                                                                         \
+        }                                                                                                        \
       }                                                                                                          \
     } else if (v->pos >= (double)v->end) return 0;                                                               \
     if (v->killing && (v->fade -= v->fade_step) <= 0) return 0;                                                  \

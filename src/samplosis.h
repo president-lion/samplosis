@@ -338,6 +338,8 @@ typedef struct {
   uint32_t offset_random;
   uint8_t ndelay_cc; struct { uint8_t cc; float amount; } delay_cc[2];
   uint8_t reverse;             /* play the region backwards (Kontakt reversed groups, SFZ direction=reverse) */
+  uint8_t alt_loop;            /* alternate loop: ping-pong between loop start and end (KSP user zones) */
+  uint32_t loop_count;         /* non-zero: repeat the loop this many times, then continue past its end */
 } SmpSfCond;
 
 /* SFZ's second filter (fil2_type, cutoff2, resonance2) and three EQ bands (eqN_freq, eqN_bw, eqN_gain), run in that

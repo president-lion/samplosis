@@ -162,6 +162,8 @@ typedef struct {
   int lfo1_set, lfo2_set;
   double offset, end, loop_start, loop_end;    /* frames; end and the loop points -1 when not given */
   int loop_mode;                               /* LOOP_*, -1 when not given */
+  int loop_count;                              /* 0 infinite, else number of repeats */
+  int loop_alt;                                /* 1: alternating ping-pong loop */
   int trigger, seq_length, seq_position;
   double lorand, hirand;
   int sw_lokey, sw_hikey, sw_last, sw_down, sw_up, sw_previous, sw_default;
@@ -886,6 +888,8 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
   if (IS("end")) { if (num(v, &d)) o->end = d < 0 ? -1 : d; return; }
   if (IS("loop_start") || IS("loopstart")) { if (num(v, &d)) o->loop_start = d < 0 ? 0 : d; return; }
   if (IS("loop_end") || IS("loopend")) { if (num(v, &d)) o->loop_end = d < 0 ? -1 : d; return; }
+  if (IS("loop_count") || IS("loopcount")) { inum(v, &o->loop_count); if (o->loop_count < 0) o->loop_count = 0; return; }
+  if (IS("loop_alt") || IS("loopalt")) { inum(v, &o->loop_alt); return; }
   if (IS("loop_mode") || IS("loopmode")) {
     if (ieq(v, "no_loop")) o->loop_mode = LOOP_NONE;
     else if (ieq(v, "one_shot")) o->loop_mode = LOOP_ONESHOT;
@@ -2255,6 +2259,8 @@ static void finish_region(P *p) {
     c->note_polyphony = (uint16_t)clampi(o->note_polyphony, 0, 65535);
     c->one_shot = (uint8_t)(lm == LOOP_ONESHOT);
     c->reverse = (uint8_t)(o->reverse != 0);
+    c->loop_count = o->loop_count > 0 ? (uint32_t)o->loop_count : 0;
+    c->alt_loop = (uint8_t)(o->loop_alt != 0);
     c->delay = (float)clampd(o->delay, 0, 100); c->delay_random = (float)clampd(o->delay_random, 0, 100);
     c->amp_random = (float)clampd(o->amp_random, -96, 96); c->pitch_random = (float)clampd(o->pitch_random, 0, 9600);
     c->amp_keytrack = (float)clampd(o->amp_keytrack, -96, 12); c->amp_keycenter = (uint8_t)clampi(o->amp_keycenter, 0, 127);

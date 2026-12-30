@@ -257,6 +257,7 @@ struct ScriptCtx {
   const KspPart *part;            /* scripted part metadata for this channel's preset */
   KspState *sts[KSP_MAX_SCRIPT_SLOTS];
   int nst, cur_slot;
+  int fx_only;                    /* no script slots: normal voices route through this channel's saved engine FX */
   char persist_buf[160];          /* an overridden persistent value, for read_persistent_var during init */
   PgsKey *pgs; int npgs, cappgs;
   KspHost host;
@@ -712,7 +713,7 @@ static void resolve(SmpSynth *s, int c) {
   seq_clear(s, c);                            /* set ids are the preset's own */
   h->sw_last = -1;                            /* so the new preset's sw_default applies */
   InterlockedExchange(&s->chan_preset[c], p);
-  if (p >= 0 && s->cur && s->cur->ksp && ksp_font_is_scripted((KspFont *)s->cur->ksp, p))
+  if (p >= 0 && s->cur && s->cur->ksp && ksp_font_preset_part((KspFont *)s->cur->ksp, p))
     script_channel_configure(s, c);
 }
 
@@ -969,13 +970,20 @@ static void script_start_user_voice(SmpSynth *s, int c, ScriptCtx *sc, ScriptEve
   {
     int mode = uz->loop[0][KSP_LP_MODE], ls = uz->loop[0][KSP_LP_START], ll = uz->loop[0][KSP_LP_LENGTH];
     int frames = (int)uz->frames, on = (mode >= 1 && mode <= 4);
+    int alt = (mode == 2 || mode == 4);
+    int lc = uz->loop[0][KSP_LP_COUNT];
+    t->dyn.cond.alt_loop = 0;
+    t->dyn.cond.loop_count = lc > 0 ? (uint32_t)lc : 0;
     if (on) {
       if (ls < 0) ls = 0;
       if (ls >= frames) ls = 0;
       if (ll <= 0) ll = frames - ls;
       if (ls + ll > frames) ll = frames - ls;
-      if (ll > 1) { uf->pcm.loop_start = (uint32_t)ls; uf->pcm.loop_end = (uint32_t)(ls + ll); t->dyn.gen[G_MODES] = (mode >= 3) ? 3 : 1; }
-      else { uf->pcm.loop_start = 0; uf->pcm.loop_end = 0; t->dyn.gen[G_MODES] = 0; }
+      if (ll > 1) {
+        uf->pcm.loop_start = (uint32_t)ls; uf->pcm.loop_end = (uint32_t)(ls + ll);
+        t->dyn.gen[G_MODES] = (mode >= 3) ? 3 : 1;
+        t->dyn.cond.alt_loop = alt ? 1 : 0;
+      } else { uf->pcm.loop_start = 0; uf->pcm.loop_end = 0; t->dyn.gen[G_MODES] = 0; }
     } else { uf->pcm.loop_start = 0; uf->pcm.loop_end = 0; t->dyn.gen[G_MODES] = 0; }
   }
   {
@@ -3103,13 +3111,14 @@ static void script_channel_configure(SmpSynth *s, int c) {
   Chan *h = &s->ch[c]; KspFont *kf = s->cur ? (KspFont *)s->cur->ksp : NULL;
   const KspPart *kp;
   ScriptCtx *sc; int mb, i, j, stride;
-  if (!kf || h->preset < 0 || !ksp_font_is_scripted(kf, h->preset)) return;
+  if (!kf || h->preset < 0) return;
   kp = ksp_font_preset_part(kf, h->preset);
   if (!kp) return;
   if (h->scr) script_channel_free(s, c);
   sc = calloc(1, sizeof *sc);
   if (!sc) return;
   sc->s = s; sc->chan = c; sc->preset = h->preset; sc->part = kp; sc->ngroups = kp->ngroups;
+  sc->fx_only = kp->nprogs <= 0;
   mb = (sc->ngroups + 7) / 8; if (mb < 1) mb = 1;
   stride = s->max_block > 0 ? s->max_block : 1;
   sc->buf_stride = stride;
@@ -3246,7 +3255,8 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->cur_slot = 0;
   for (i = 0; i < kp->ninit_eps; i++) {
     const KspEpInit *e = &kp->init_eps[i];
-    host_set_engine_par(sc, e->par, e->val, e->group, e->slot, e->bus);
+    if (e->ir) host_load_ir(sc, e->ir, e->slot, e->bus);
+    else host_set_engine_par(sc, e->par, e->val, e->group, e->slot, e->bus);
   }
   for (i = 0; i < kp->nprogs && i < KSP_MAX_SCRIPT_SLOTS; i++) {
     KspState *st;
@@ -3442,6 +3452,17 @@ static int start_region(SmpSynth *s, int c, int key, int vel, const SmpSfRegion 
   t->vid = ++s->vid; t->ev = s->serial; t->partner = -1;
   t->kslot = s->nks ? kslot_of(s, s->ch[c].preset) : -1;
   t->keydelta = s->ch[c].prev_key >= 0 ? key - s->ch[c].prev_key : 0;   /* before note_on moves prev_key on */
+  {
+    ScriptCtx *fxc = s->ch[c].scr;
+    if (fxc && fxc->fx_only && fxc->part && s->cur && s->cur->regions && s->cur->rstart && r >= s->cur->regions) {
+      int pi = s->ch[c].preset;
+      if (pi >= 0 && pi < s->cur->nphdr) {
+        int k = (int)(r - s->cur->regions) - s->cur->rstart[pi];
+        if (k >= 0 && k < fxc->part->nregions && fxc->part->region_group)
+          t->script_group = fxc->part->region_group[k];
+      }
+    }
+  }
   /* a stereo pair's follower links with its leader, the region just before it, started by this same event */
   if (r->cond.pair && s->last_reg == r - 1 && s->last_slot >= 0 && s->last_slot != i && s->sl[s->last_slot].vid == s->last_vid &&
       s->sl[s->last_slot].st != V_FREE) {
@@ -3628,7 +3649,7 @@ static void release_triggers(SmpSynth *s, int c, int key) {
 
 static void note_off(SmpSynth *s, int c, int key) {
   Chan *h = &s->ch[c]; int i;
-  if (h->scr) {
+  if (h->scr && !h->scr->fx_only) {
     int v = h->on_vel[key] ? h->on_vel[key] : 1;
     h->held[key] = 0;
     script_note(s, c, 0, key, v);
@@ -3651,7 +3672,7 @@ static void note_off(SmpSynth *s, int c, int key) {
 static void note_on(SmpSynth *s, int c, int key, int vel) {
   Chan *h = &s->ch[c]; const uint8_t *mask; const SmpSfRegion *regs; const uint32_t *idx; int i, n, flags, others = 0;
   if (!listens(s, c) || !s->cur || h->preset < 0) return;
-  if (h->scr) {
+  if (h->scr && !h->scr->fx_only) {
     h->held[key] = 1; h->ksost[key] = 0; h->rel_wait[key] = 0;
     h->on_vel[key] = (uint8_t)vel; h->on_at[key] = s->now; h->rnd[key] = draw(s);
     script_note(s, c, 1, key, vel);
@@ -3781,7 +3802,7 @@ static void control(SmpSynth *s, int c, int n, int v) {
       }
       break;
   }
-  if (h->scr) {
+  if (h->scr && !h->scr->fx_only) {
     script_control(s, c, n, v);
     if (n == 6 || n == 38) {
       if (h->nrpn) script_rpn(s, c, 1, (h->nrpn_msb << 7) | h->nrpn_lsb, h->nrpn_val);
@@ -3808,7 +3829,7 @@ static void system_reset(SmpSynth *s) {           /* GM, GS and XG reset: every 
   resolve_all(s);
   for (c = 0; c < NCH; c++) {
     Chan *h = &s->ch[c];
-    if (!h->scr && h->preset >= 0 && s->cur && s->cur->ksp && ksp_font_is_scripted((KspFont *)s->cur->ksp, h->preset))
+    if (!h->scr && h->preset >= 0 && s->cur && s->cur->ksp && ksp_font_preset_part((KspFont *)s->cur->ksp, h->preset))
       script_channel_configure(s, c);
   }
 }
@@ -4121,10 +4142,10 @@ SMP_API int smp_synth_knob_by_preset(SmpSynth *s, int preset, int knob, double *
 /* ---- KSP UI controls ---- */
 
 static int ksp_ui_channel(const SmpSynth *s) {
-  int c, i;
+  int c;
   if (!s) return -1;
-  if (s->ch[0].scr) return 0;
-  for (c = 1; c < NCH; c++) if (s->ch[c].scr) return c;
+  if (s->ch[0].scr && !s->ch[0].scr->fx_only) return 0;
+  for (c = 1; c < NCH; c++) if (s->ch[c].scr && !s->ch[c].scr->fx_only) return c;
   return -1;
 }
 
@@ -4383,7 +4404,7 @@ static void ksp_ui_flush(SmpSynth *s) {
   }
   if (!dirty) return;
   c = ksp_ui_channel(s);
-  if (c >= 0 && s->ch[c].scr && s->cur && s->cur->ksp) {
+  if (c >= 0 && s->ch[c].scr && s->ch[c].scr->nst > 0 && s->cur && s->cur->ksp) {
     ScriptCtx *sc = s->ch[c].scr;
     snap = ksp_ui_snap_build((KspFont *)s->cur->ksp, sc->sts, sc->nst, s->cur, c, sc->preset);
   } else snap = ksp_ui_snap_alloc_empty(s->cur, -1, -1);
@@ -4487,7 +4508,7 @@ static KspUiSnap *ksp_ui_preview_build(SmpSynth *s) {
   }
   if (preset < 0 || preset >= kf->npresets) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
   kp = ksp_font_preset_part(kf, preset);
-  if (!kp) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
+  if (!kp || kp->nprogs <= 0) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
   nst = kp->nprogs < KSP_MAX_SCRIPT_SLOTS ? kp->nprogs : KSP_MAX_SCRIPT_SLOTS;
   memset(sts, 0, sizeof sts);
   for (sl = 0; sl < nst; sl++) {
@@ -4685,7 +4706,7 @@ static void handle(SmpSynth *s, const Ev *e) {
       if (s->used_state == U_HELD && !s->used_armed) InterlockedExchange(&s->used_armed, 1);   /* the hold's 10 s start */
       note_on(s, c, d1, d2);
       break;
-    case 0xA0: h->c.poly[d1] = d2; if (h->scr) script_poly_at(s, c, d1, d2); update_chan(s, c); break;
+    case 0xA0: h->c.poly[d1] = d2; if (h->scr && !h->scr->fx_only) script_poly_at(s, c, d1, d2); update_chan(s, c); break;
     case 0xB0: control(s, c, d1, d2); break;
     case 0xC0: program(s, c, d1); break;
     case 0xD0: h->c.pressure = d1; update_chan(s, c); break;
@@ -4911,6 +4932,19 @@ static void render_voices(SmpSynth *s, float *const *outs, int a, int b, int bas
       script_route_voice(sc, t->script_group, sc->vox_l, sc->vox_r, off, len);
       if (!alive) slot_free(s, i);
       continue;
+    }
+    {
+      ScriptCtx *fx = s->ch[t->chan].scr;
+      if (fx && fx->fx_only) {
+        int off = a - base, len = b - a, alive;
+        if (!fx->vox_l || !fx->vox_r) continue;
+        memset(fx->vox_l, 0, sizeof(float) * (size_t)len);
+        memset(fx->vox_r, 0, sizeof(float) * (size_t)len);
+        alive = smp_sfv_render(&s->v[i], fx->vox_l, fx->vox_r, NULL, NULL, len);
+        script_route_voice(fx, t->script_group, fx->vox_l, fx->vox_r, off, len);
+        if (!alive) slot_free(s, i);
+        continue;
+      }
     }
     o = out_of(s, t->chan);
     if (!outs[2 * o] || !outs[2 * o + 1]) o = 0;
@@ -5587,7 +5621,7 @@ SMP_API int smp_synth_render_test(SmpSynth *s, const char *events, long frames, 
   resolve_all(s);
   for (i = 0; i < NCH; i++) {
     Chan *h = &s->ch[i];
-    if (!h->scr && h->preset >= 0 && s->cur && s->cur->ksp && ksp_font_is_scripted((KspFont *)s->cur->ksp, h->preset))
+    if (!h->scr && h->preset >= 0 && s->cur && s->cur->ksp && ksp_font_preset_part((KspFont *)s->cur->ksp, h->preset))
       script_channel_configure(s, i);
   }
   s->nev = 0; s->peak = 0;
