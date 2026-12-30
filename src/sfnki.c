@@ -161,6 +161,7 @@ typedef struct Nki {
   int *emap; int nemap, capemap;        /* script mode: NKI group of each emitted zone, in order */
   uint8_t cc_route[128];               /* the script's set_controller(dest, %CC[src]) maps: source to dest + 1 */
   int16_t cc_init[128];                /* set_controller(dest, constant): a controller's starting value, -1 none */
+  KspEpInit *init_eps; int ninit_eps, capinit_eps;   /* saved engine FX / rack state restored before scripts init */
   struct Nki *parts; int nparts;       /* multi (.nkm) programs: each part is one preset instrument */
 } Nki;
 
@@ -171,6 +172,13 @@ static void k5_scan_controllers(Nki *n, const uint8_t *b, size_t len);
 
 static int nki_clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static double nki_clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
+static int nki_grow(void **p, int *cap, int need, size_t each);
+static void nki_add_init_ep(Nki *n, int par, double val, int group, int slot, int bus) {
+  KspEpInit *e;
+  if (!n || !nki_grow((void **)&n->init_eps, &n->capinit_eps, n->ninit_eps + 1, sizeof *n->init_eps)) return;
+  e = &n->init_eps[n->ninit_eps++];
+  e->par = par; e->val = val; e->group = group; e->slot = slot; e->bus = bus;
+}
 
 static int nki_grow(void **p, int *cap, int need, size_t each) {
   void *q; int c;
@@ -3331,6 +3339,458 @@ static void k5_start_criteria(Nki *n, NkiGroup *g, const Bl *b) {
   }
 }
 
+/* ---- modern saved engine FX state (BParameterArray / BParFX) ---- */
+
+enum { NKIFX_INSERT = 0, NKIFX_SEND = 1, NKIFX_MAIN = 2, NKIFX_BUS = 3, NKIFX_GROUP = 4 };
+
+static double fx_unit(float v) {
+  if (!(v == v)) return 0;
+  return nki_clampd((double)v * 1000000.0, 0.0, 1000000.0);
+}
+static double fx_gain_param(float v) {
+  if (!(v > 0) || !(v == v)) return 0;
+  return nki_clampd(pow((double)v, 1.0 / 3.0) * 396851.0, 0.0, 1000000.0);
+}
+static int fx_fix_type(int fix) {
+  static const int map[51] = { 0, 0, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 0, 0, 59, 60, 61, 62, 67, 70, 71,
+                               13, 14, 17, 29, 5, 30, 32, 34, 35, 33, 18, 19, 20, 21, 25, 27, 28, 64,
+                               63, 66, 36, 37, 39, 40, 42, 43, 22, 41, 0, 16 };
+  static const struct { int fix, type; } extra[] = {
+    { 49, 68 }, { 51, 65 }, { 52, 24 }, { 53, 26 }, { 54, 38 }, { 55, 15 }, { 56, 31 }, { 57, 69 },
+    { 58, 23 }, { 59, 44 }, { 60, 45 }, { 61, 46 }, { 62, 47 }, { 63, 49 }, { 64, 48 }, { 65, 50 },
+    { 66, 51 }, { 67, 52 }, { 68, 53 }, { 69, 54 }, { 70, 55 }, { 71, 56 }
+  };
+  int i;
+  if (fix >= 0 && fix < 51 && ((0x5ffffffffcffdULL >> fix) & 1ULL)) return map[fix];
+  for (i = 0; i < (int)(sizeof extra / sizeof extra[0]); i++) if (extra[i].fix == fix) return extra[i].type;
+  return -1;
+}
+static int fx_map_type(int itype) {
+  switch (itype) {
+    case 2: return KSP_EFX_COMPRESSOR;
+    case 3: return KSP_EFX_LIMITER;
+    case 4: return KSP_EFX_INVERTER;
+    case 5: return KSP_EFX_OTHER;
+    case 7: return KSP_EFX_OTHER;
+    case 8: return KSP_EFX_FILTER;
+    case 9: return KSP_EFX_LOFI;
+    case 10: return KSP_EFX_STEREO;
+    case 11: case 26: return KSP_EFX_DISTORTION;
+    case 12: return KSP_EFX_SEND_LEVELS;
+    case 13: return KSP_EFX_SKREAMER;
+    case 15: return KSP_EFX_CHORUS;
+    case 17: case 18: case 19: case 20: case 21: case 22: case 25: case 28: case 29:
+      return KSP_EFX_OTHER;
+    case 27: return KSP_EFX_DSTORTION;
+    case 30: return KSP_EFX_TAPE_SAT;
+    case 32: return KSP_EFX_TRANS_MASTER;
+    case 33: return KSP_EFX_COMPRESSOR;
+    case 34: return KSP_EFX_SOLID_GEQ;
+    case 35: return KSP_EFX_COMPRESSOR;
+    case 36: return KSP_EFX_PHASER;
+    case 37: return KSP_EFX_FLANGER;
+    case 38: return KSP_EFX_OTHER;
+    case 39: return KSP_EFX_CHORUS;
+    case 42: return KSP_EFX_LIMITER_TC;
+    case 43: return KSP_EFX_COMPRESSOR;
+    case 44: case 45: return KSP_EFX_DISTORTION;
+    case 46: return KSP_EFX_STEREO;
+    case 59: return KSP_EFX_PHASER;
+    case 60: return KSP_EFX_FLANGER;
+    case 61: return KSP_EFX_CHORUS;
+    case 62: return KSP_EFX_REVERB;
+    case 63: return KSP_EFX_REVERB2;
+    case 64: return KSP_EFX_PLATEREVERB;
+    case 65: return KSP_EFX_RAUM;
+    case 66: return KSP_EFX_REPLIKA;
+    case 67: return KSP_EFX_DELAY;
+    case 68: return KSP_EFX_REPLIKA;
+    case 69: return KSP_EFX_DELAY;
+    case 70: return KSP_EFX_IRC;
+    case 71: return KSP_EFX_GAINER;
+    default: return -1;
+  }
+}
+static int fx_rd_f(Rd *r, float *v, int n) {
+  int i;
+  for (i = 0; i < n; i++) if (!rd_f32(r, &v[i])) return 0;
+  return 1;
+}
+static int fx_filter_conv(int32_t s) {
+  static const int legacy[23] = { 2, 3, 4, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 19, 0, 0, 95, 96, 97 };
+  uint32_t v = (uint32_t)s;
+  if (v >= 0x1e && v < 0x2a) return (int)(v - 8);
+  if ((v & ~1u) == 0x32) return (int)(v - 8);
+  if (v >= 0x34 && v < 0x37) return (int)(v - 6);
+  if (v >= 0x37 && v < 0x3b) return (int)(v - 4);
+  if (v >= 0x3b && v < 0x3f) return (int)(v - 2);
+  if (v >= 0x3f && v < 0x42) return (int)v;
+  if ((v & ~1u) == 0x5a) return (int)(v - 0x12);
+  if ((v & ~1u) == 0x46) return (int)(v - 2);
+  if (v >= 100 && v < 109) return (int)(v - 0x18);
+  if (v == 0x78) return 0x58;
+  if (v == 0x82) return 0x5b;
+  if ((v & ~3u) == 0x8c) return (int)(v - 0x68);
+  if (v >= 2 && v < 25) return legacy[v - 2];
+  return 0;
+}
+static int fx_filter_subtype(int t) {
+  switch (t) {
+    case 2: return 10;                    /* LP1 */
+    case 3: return 11;                    /* HP1 */
+    case 4: case 46: return 18;           /* BP */
+    case 6: case 42: return 12;           /* LP2 */
+    case 7: case 43: return 13;           /* HP2 */
+    case 8: case 51: return 14;           /* LP4 */
+    case 9: return 15;                    /* HP4 */
+    case 10: case 52: return 19;          /* BP4 */
+    case 11: case 53: return 22;          /* BR4 */
+    case 12: case 57: return 14;
+    case 47: return 18;
+    case 48: return 13;
+    case 54: return 22;
+    case 58: return 18;
+    case 59: return 15;
+    case 60: return 22;
+    case 63: return 12;
+    case 64: return 18;
+    case 65: return 13;
+    case 68: case 76: case 79: case 82: return 12;
+    case 69: case 78: case 81: case 84: return 13;
+    case 77: case 80: case 83: return 18;
+    default: return 12;
+  }
+}
+static void fx_parse_filter(Nki *n, const uint8_t *d, size_t len, uint32_t ver,
+                            int group, int slot, int bus) {
+  Rd r; int32_t st = 0; int t = 0; float cutoff = 1.0f, res = 0.0f; uint32_t u;
+  r.p = d; r.n = len; r.at = 0;
+  if (ver == 0x95) {
+    if (!rd_i32(&r, &st)) return;
+    if (st == 0x58 || (st >= 0x16 && st < 0x22)) { if (!rd_u8(&r, &u)) return; }
+  }
+  if (ver >= 0x94) {
+    if (!rd_i32(&r, &st)) return;
+    if (st >= 0x24 && st < 0x28) {
+      if (!rd_skip(&r, 4)) return;
+      { float tmp[5]; if (!fx_rd_f(&r, tmp, 5)) return; }
+    }
+  }
+  if (ver >= 0x93) {
+    if (!rd_i32(&r, &st)) return;
+    if (st == 0x5b) { float tmp[5]; if (!fx_rd_f(&r, tmp, 5)) return; }
+  }
+  if (ver >= 0x92) {
+    if (!rd_i32(&r, &st)) return;
+    if (st >= 0x16 && st < 0x22) { if (!rd_u8(&r, &u)) return; }
+  }
+  if (!rd_i32(&r, &st)) return;
+  t = fx_filter_conv(st);
+  if ((st >= 0x16 && st < 0x22) || st == 0x44 || st == 0x45) { float tmp; if (!rd_f32(&r, &tmp)) return; }
+  if (st == 0x48 || st == 0x49) { float tmp[3]; if (!fx_rd_f(&r, tmp, 3)) return; }
+  if (st >= 0x3f && st < 0x42) { float tmp; if (!rd_f32(&r, &tmp)) return; }
+  if (st == 0x58) { float tmp[2]; if (!fx_rd_f(&r, tmp, 2)) return; }
+  if (st >= 2 && st <= 92 && st != 0x48 && st != 0x49 && st != 0x58 && st != 0x5b &&
+      !(st >= 0x24 && st < 0x28)) {
+    if (!rd_f32(&r, &cutoff) || !rd_f32(&r, &res)) return;
+    if (st == 0x13) { float tmp[11]; if (!fx_rd_f(&r, tmp, 11)) return; }
+  }
+  if (st >= 0x5f && st < 0x62) {
+    float tmp[9]; int k = 3;
+    if (st == 0x60 || st == 0x61) k = 6;
+    if (st == 0x61) k = 9;
+    if (!fx_rd_f(&r, tmp, k)) return;
+  }
+  nki_add_init_ep(n, KSP_EP_EFFECT_SUBTYPE, (double)fx_filter_subtype(t), group, slot, bus);
+  nki_add_init_ep(n, KSP_EP_CUTOFF, fx_unit(cutoff), group, slot, bus);
+  nki_add_init_ep(n, KSP_EP_RESONANCE, fx_unit(res), group, slot, bus);
+}
+
+static void nki_parse_par_fx(Nki *n, const uint8_t *b, size_t len, int rack, int bus, int group, int slot) {
+  Rd r; uint32_t u, csz, ctype, cver; int32_t fix; int itype, ktype, bypass = 0;
+  float out_lvl = 1.0f, dry_lvl = 1.0f;
+  const uint8_t *child = NULL; size_t clen = 0;
+  int bus_arg, out_par;
+  r.p = b; r.n = len; r.at = 0;
+  if (!rd_u8(&r, &u) || u != 1) return;
+  if (!rd_u16(&r, &u) || u != 0x50) return;
+  if (!rd_skip(&r, 4)) return;                          /* phase marker 0 */
+  if (!rd_i32(&r, &fix)) return;
+  itype = fx_fix_type(fix);
+  if (itype < 0) return;
+  if (itype != 0) {
+    if (!rd_u8(&r, &u)) return;                         /* routersOpen */
+    if (!rd_skip(&r, 4)) return;
+    if (!rd_u8(&r, &u)) return; bypass = u ? 1 : 0;
+    if (!rd_f32(&r, &out_lvl)) return;
+    if (!rd_f32(&r, &dry_lvl)) return;
+    if (!rd_skip(&r, 4)) return;
+  }
+  if (!rd_skip(&r, 8)) return;                          /* phase markers 1 and 2 */
+  if (itype != 0) {
+    if (!rd_u16(&r, &ctype) || !rd_u32(&r, &csz)) return;
+    if (csz > r.n - r.at) return;
+    child = r.p + r.at; clen = csz; r.at += csz;
+    if (clen < 3 || child[0] != 0) return;
+    cver = le16p(child + 1);
+    child += 3; clen -= 3;
+    (void)ctype;
+  } else cver = 0;
+  ktype = fx_map_type(itype);
+  if (ktype < 0) return;
+  bus_arg = rack == NKIFX_INSERT ? KSP_NI_INSERT_BUS : rack == NKIFX_SEND ? KSP_NI_SEND_BUS :
+            rack == NKIFX_MAIN ? KSP_NI_MAIN_BUS : rack == NKIFX_BUS ? KSP_NI_BUS_OFFSET + bus : -1;
+  out_par = rack == NKIFX_SEND ? KSP_EP_SEND_OUTPUT_GAIN : KSP_EP_INSERT_OUTPUT_GAIN;
+  nki_add_init_ep(n, KSP_EP_EFFECT_TYPE, (double)ktype, group, slot, bus_arg);
+  nki_add_init_ep(n, KSP_EP_EFFECT_BYPASS, bypass ? 1.0 : 0.0, group, slot, bus_arg);
+  nki_add_init_ep(n, out_par, fx_gain_param(out_lvl), group, slot, bus_arg);
+  nki_add_init_ep(n, KSP_EP_SEND_DRY_LEVEL, fx_gain_param(dry_lvl), group, slot, bus_arg);
+
+  if (itype == 12) {                                    /* Send Levels */
+    Rd cr = { child, clen, 0 }; uint32_t cnt = 0; int i;
+    if (rd_u32(&cr, &cnt)) {
+      int lim = cnt < 8 ? (int)cnt : 8;
+      for (i = 0; i < lim; i++) {
+        float v;
+        if (!rd_f32(&cr, &v)) break;
+        nki_add_init_ep(n, KSP_EP_SENDLEVEL0 + i, nki_clampd((double)v * 1000000.0, 0.0, 1000000.0),
+                        group, slot, bus_arg);
+      }
+    }
+  } else if (itype == 2) {                              /* Compressor */
+    Rd cr = { child, clen, 0 }; int32_t mode = 0; float f[4]; uint32_t link = 0;
+    if (rd_i32(&cr, &mode) && fx_rd_f(&cr, f, 4) && rd_u8(&cr, &link)) {
+      nki_add_init_ep(n, KSP_EP_COMP_THRESHOLD, fx_unit(f[0]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_RATIO, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_ATTACK, fx_unit(f[2]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_RELEASE, fx_unit(f[3]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_TYPE, (double)mode, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_LINK, link ? 1.0 : 0.0, group, slot, bus_arg);
+    }
+  } else if (itype == 3) {                              /* Limiter */
+    Rd cr = { child, clen, 0 }; float f[2];
+    if (fx_rd_f(&cr, f, 2)) {
+      nki_add_init_ep(n, KSP_EP_LIM_IN_GAIN, fx_unit(f[0]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_LIM_RELEASE, fx_unit(f[1]), group, slot, bus_arg);
+    }
+  } else if (itype == 4) {                              /* Inverter */
+    Rd cr = { child, clen, 0 }; uint32_t a = 0, c = 0;
+    if (rd_u8(&cr, &a) && rd_u8(&cr, &c)) {
+      nki_add_init_ep(n, KSP_EP_PHASE_INVERT, a ? 1.0 : 0.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_LR_SWAP, c ? 1.0 : 0.0, group, slot, bus_arg);
+    }
+  } else if (itype == 8) {                              /* Filter */
+    fx_parse_filter(n, child, clen, cver, group, slot, bus_arg);
+  } else if (itype == 9) {                              /* Lo-Fi */
+    Rd cr = { child, clen, 0 }; float a, d, nl, nc; uint32_t hold = 0;
+    if (rd_f32(&cr, &a) && rd_f32(&cr, &d) && rd_u8(&cr, &hold) &&
+        rd_f32(&cr, &nl) && rd_f32(&cr, &nc)) {
+      nki_add_init_ep(n, KSP_EP_LOFI_BITS, fx_unit(a), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_FREQUENCY, fx_unit(d), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_AMP_NOISE, fx_unit(nl), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_AMP_NOISECOLOR, fx_unit(nc), group, slot, bus_arg);
+    }
+  } else if (itype == 10) {                             /* Stereo Spread */
+    Rd cr = { child, clen, 0 }; float f[2]; uint32_t pseudo = 0;
+    if (fx_rd_f(&cr, f, 2) && rd_u8(&cr, &pseudo))
+      nki_add_init_ep(n, KSP_EP_STEREO, nki_clampd(500000.0 + (double)f[0] * 500000.0, 0.0, 1000000.0),
+                      group, slot, bus_arg);
+  } else if (itype == 11) {                             /* Distortion */
+    Rd cr = { child, clen, 0 }; int32_t model = 0; float drv, dmp;
+    if (rd_i32(&cr, &model) && rd_f32(&cr, &drv) && rd_f32(&cr, &dmp)) {
+      nki_add_init_ep(n, KSP_EP_DRIVE, fx_unit(drv), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SHAPE, fx_unit(dmp), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SHAPE_TYPE, (double)model, group, slot, bus_arg);
+    }
+  } else if (itype == 71) {                             /* Gainer */
+    Rd cr = { child, clen, 0 }; float g = 0.5f;
+    if (rd_f32(&cr, &g))
+      nki_add_init_ep(n, KSP_EP_GN_GAIN, fx_unit(g), group, slot, bus_arg);
+  } else if (itype == 30) {                             /* Tape saturation */
+    Rd cr = { child, clen, 0 }; float f[3]; uint32_t q = 0;
+    if (fx_rd_f(&cr, f, 3) && rd_u8(&cr, &q)) {
+      nki_add_init_ep(n, KSP_EP_TP_GAIN, fx_unit(f[0]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_TP_WARMTH, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_TP_HF, fx_unit(f[2]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_TP_QUALITY, q ? 1000000.0 : 0.0, group, slot, bus_arg);
+    }
+  } else if (itype == 32) {                             /* Transient Master */
+    Rd cr = { child, clen, 0 }; float f[3]; int32_t mode = 0;
+    if (fx_rd_f(&cr, f, 3) && rd_i32(&cr, &mode)) {
+      nki_add_init_ep(n, KSP_EP_TR_ATTACK, fx_unit(f[0]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_TR_SUSTAIN, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_TR_INPUT, fx_unit(f[2]), group, slot, bus_arg);
+    }
+  } else if (itype == 34) {                             /* Solid G-EQ */
+    Rd cr = { child, clen, 0 }; float f[12] = { 0 }; uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+    if (fx_rd_f(&cr, f, 2) && rd_u8(&cr, &b0) && fx_rd_f(&cr, f + 2, 8) && rd_u8(&cr, &b1)) {
+      if (cver >= 0x11) {
+        if (!fx_rd_f(&cr, f + 10, 2) || !rd_u8(&cr, &b2) || !rd_u8(&cr, &b3)) b2 = b3 = 0;
+      }
+      nki_add_init_ep(n, KSP_EP_SEQ_LF_GAIN, fx_unit(f[0]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_LF_FREQ, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_LF_BELL, b0 ? 1.0 : 0.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_LMF_GAIN, fx_unit(f[2]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_LMF_FREQ, fx_unit(f[3]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_LMF_Q, fx_unit(f[4]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_HMF_GAIN, fx_unit(f[5]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_HMF_FREQ, fx_unit(f[6]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_HMF_Q, fx_unit(f[7]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_HF_GAIN, fx_unit(f[8]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_HF_FREQ, fx_unit(f[9]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_SEQ_HF_BELL, b1 ? 1.0 : 0.0, group, slot, bus_arg);
+    }
+  } else if (itype == 35) {                             /* Solid Bus Compressor */
+    Rd cr = { child, clen, 0 }; float f[7] = { 0 }; uint32_t b0 = 0, b1 = 0;
+    if (fx_rd_f(&cr, f, 6) && rd_u8(&cr, &b0)) {
+      if (cver >= 0x11) rd_u8(&cr, &b1);
+      nki_add_init_ep(n, KSP_EP_COMP_THRESHOLD, fx_unit(f[0]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_MAKEUP, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_ATTACK, fx_unit(f[2]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_RELEASE, fx_unit(f[3]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_RATIO, fx_unit(f[4]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_MIX, fx_unit(f[5]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_COMP_LINK, b0 ? 1.0 : 0.0, group, slot, bus_arg);
+      if (cver >= 0x12) { float mix; if (rd_f32(&cr, &mix)) (void)mix; }
+    }
+  } else if (itype == 59 || itype == 60 || itype == 61 || itype == 67) {
+    Rd cr = { child, clen, 0 }; float f[8] = { 0 }; uint32_t b = 0;
+    int count = itype == 59 ? (cver == 0x50 ? 5 : 7) :
+                itype == 60 ? (cver == 0x50 ? 6 : 8) :
+                itype == 61 ? (cver == 0x50 ? 4 : 6) : (cver == 0x50 ? 5 : 7);
+    if (fx_rd_f(&cr, f, count)) {
+      if (cver == 0x51 && count < 8) rd_u8(&cr, &b);
+      if (itype == 59) {
+        nki_add_init_ep(n, KSP_EP_PH_DEPTH, fx_unit(f[0]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_PH_FEEDBACK, fx_unit(f[1]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_PH_SPEED, fx_unit(f[2]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_PH_PHASE, fx_unit(f[3]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_PH_SPEED_UNIT, 0.0, group, slot, bus_arg);
+      } else if (itype == 60) {
+        nki_add_init_ep(n, KSP_EP_FL_DEPTH, fx_unit(f[0]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_FL_FEEDBACK, fx_unit(f[1]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_FL_SPEED, fx_unit(f[2]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_FL_PHASE, fx_unit(f[3]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_FL_COLOR, fx_unit(f[4]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_FL_SPEED_UNIT, 0.0, group, slot, bus_arg);
+      } else if (itype == 61) {
+        nki_add_init_ep(n, KSP_EP_CH_DEPTH, fx_unit(f[0]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_CH_SPEED, fx_unit(f[1]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_CH_PHASE, fx_unit(f[2]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_CH_SPEED_UNIT, 0.0, group, slot, bus_arg);
+      } else {
+        nki_add_init_ep(n, KSP_EP_DL_TIME, nki_clampd((double)f[0] * 1000.0, 0.0, 1000000.0), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_DL_TIME_UNIT, 0.0, group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_DL_FEEDBACK, fx_unit(f[1]), group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_DL_DAMPING, fx_unit(f[3]), group, slot, bus_arg);
+      }
+    }
+  } else if (itype == 62) {                             /* legacy reverb */
+    Rd cr = { child, clen, 0 }; float f[5] = { 0 };
+    if (fx_rd_f(&cr, f, 5)) {
+      nki_add_init_ep(n, KSP_EP_RV2_PREDELAY, nki_clampd((double)f[0] / 1000.0 / 0.25, 0.0, 1.0) * 1000000.0,
+                      group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RV2_SIZE, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RV2_TIME, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RV_STEREO, fx_unit(f[2]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RV_COLOUR, fx_unit(f[3]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RV2_DAMPING, fx_unit(f[4]), group, slot, bus_arg);
+    }
+  } else if (itype == 66) {                             /* Replika Delay */
+    Rd cr = { child, clen, 0 }; int32_t style = 0; float f[10]; uint32_t flags[4] = { 0 };
+    int i;
+    if (rd_i32(&cr, &style) && fx_rd_f(&cr, f, 10)) {
+      nki_add_init_ep(n, KSP_EP_RDL_TYPE, (double)nki_clampi(style, 0, 4), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_TIME, nki_clampd((double)f[0] * 1000.0, 0.0, 1000000.0), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_TIME_UNIT, 0.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_FEEDBACK, fx_unit(f[1]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_LOWCUT, fx_unit(f[2]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_HIGHCUT, fx_unit(f[3]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_SATURATION, fx_unit(f[4]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_TAPEAGE, fx_unit(f[5]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_FLUTTER, fx_unit(f[6]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_QUALITY, fx_unit(f[7]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_DEPTH, fx_unit(f[8]), group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_RDL_RATE, fx_unit(f[9]), group, slot, bus_arg);
+      for (i = 0; i < 4; i++) rd_u8(&cr, &flags[i]);
+      if (flags[2]) nki_add_init_ep(n, KSP_EP_RDL_PINGPONG, 1.0, group, slot, bus_arg);
+    }
+  } else if (itype == 70) {                             /* IRC */
+    Rd cr = { child, clen, 0 }; float dec, pred, f[7], tmp; uint32_t block, flags[5], cnt, i;
+    if (rd_f32(&cr, &dec) && rd_u32(&cr, &block) && rd_f32(&cr, &pred) && fx_rd_f(&cr, f, 7)) {
+      double hp_er = nki_clampd(((double)f[1] - 20.0) / 1980.0, 0.0, 1.0);
+      double lp_er = f[2] > 0 ? nki_clampd(log((double)f[2] / 500.0) / log(40.0), 0.0, 1.0) : 0.0;
+      double hp_lr = nki_clampd(((double)f[4] - 20.0) / 1980.0, 0.0, 1.0);
+      double lp_lr = f[5] > 0 ? nki_clampd(log((double)f[5] / 200.0) / log(100.0), 0.0, 1.0) : 0.0;
+      double boundary = f[6] < 0 ? 0.5 : nki_clampd((double)f[6], 0.0, 1.0);
+      nki_add_init_ep(n, KSP_EP_IRC_PREDELAY,
+                      nki_clampd((double)pred / 1000.0 / 0.25, 0.0, 1.0) * 1000000.0,
+                      group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_LEN_ER, nki_clampd((double)f[0], 0.0, 1.0) * 1000000.0,
+                      group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_LP_ER, lp_er * 1000000.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_HP_ER, hp_er * 1000000.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_LEN_LR, nki_clampd((double)f[3], 0.0, 1.0) * 1000000.0,
+                      group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_LP_LR, lp_lr * 1000000.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_HP_LR, hp_lr * 1000000.0, group, slot, bus_arg);
+      nki_add_init_ep(n, KSP_EP_IRC_ER_LR_BOUNDARY, boundary * 1000000.0, group, slot, bus_arg);
+      if (rd_u8(&cr, &flags[0]) && rd_u8(&cr, &flags[1]) &&
+          rd_u8(&cr, &flags[2]) && rd_u8(&cr, &flags[3]) && rd_u8(&cr, &flags[4])) {
+        nki_add_init_ep(n, KSP_EP_IRC_REVERSE, flags[0] ? 1.0 : 0.0, group, slot, bus_arg);
+        nki_add_init_ep(n, KSP_EP_IRC_AUTO_GAIN, flags[1] ? 1000000.0 : 0.0, group, slot, bus_arg);
+      }
+      for (i = 0; i < 2; i++) {
+        if (!rd_u32(&cr, &cnt)) break;
+        if (cnt > 8) cnt = 8;
+        { uint32_t j; for (j = 0; j < cnt; j++) if (!rd_f32(&cr, &tmp)) break; }
+      }
+      (void)dec; (void)block;
+    }
+  }
+}
+
+static void nki_parse_parray(Nki *n, const uint8_t *p, size_t len, int rack, int bus, int group) {
+  uint32_t ver, count, id, sz, i; size_t at = 0;
+  if (len < 2) return;
+  ver = le16p(p); at = 2;
+  if (ver < 0x13) count = 8;
+  else {
+    if (len < 6) return;
+    count = le32p(p + 2); at = 6;
+    if (count > 64) return;
+  }
+  for (i = 0; i < count; i++) {
+    uint8_t present;
+    if (at >= len) break;
+    present = p[at++];
+    if (!present) continue;
+    if (at + 6 > len) break;
+    id = le16p(p + at); sz = le32p(p + at + 2); at += 6;
+    if (sz > len - at) break;
+    if (id == 0x25) nki_parse_par_fx(n, p + at, sz, rack, bus, group, (int)i);
+    at += sz;
+  }
+}
+
+static void k5_group_effects(Nki *n, int group, const uint8_t *d, size_t len) {
+  size_t p = 4; int i;
+  if (!d || len < 4 + 136 * 4) return;
+  for (i = 0; i < 136; i++) {
+    uint32_t cnt;
+    size_t stored;
+    if (p + 4 > len) return;
+    cnt = le32p(d + p); p += 4;
+    stored = cnt < 8 ? (size_t)cnt : 8;
+    if (stored > len - p) return;
+    p += stored;
+  }
+  if (p + 24 > len) return;
+  p += 24;
+  if (p >= len || d[p] != 0) return;
+  nki_parse_parray(n, d + p + 1, len - p - 1, NKIFX_GROUP, -1, group);
+}
+
 static void k5_group(Nki *n, const KPChunk *c, const NkiGroup *inherit) {
   NkiGroup *g; Rd r; char nm[256]; float vol = 1, pan = 0, tune = 1; uint32_t u, x; int keytr = 1, rev = 0, rel = 0, mon = 0, muted = 0, solo = 0;
   int32_t rls = 0, vgi = -1, fxi = 0, iq = 0, midi = 0; int i;
@@ -3344,6 +3804,7 @@ static void k5_group(Nki *n, const KPChunk *c, const NkiGroup *inherit) {
   rd_u8(&r, &u); muted = u != 0; rd_u8(&r, &u); solo = u != 0; rd_i32(&r, &iq);
   (void)mon; (void)rls; (void)midi; (void)fxi; (void)iq;
   g = nki_add_group(n); if (!g) return;
+  if (c->priv.p && c->priv.n) k5_group_effects(n, (int)(g - n->g), c->priv.p, c->priv.n);
   nki_copy(g->name, sizeof g->name, nm);
   g->volume = isfinite(vol) ? vol : 1; g->pan = isfinite(pan) ? pan : 0;
   g->tune = isfinite(tune) && tune > 0 ? tune : 1;
@@ -3623,14 +4084,28 @@ static int k5_program_parse(Nki *n, const KPChunk *prog, char *why, int wcap) {
     }
     (void)all;
   }
-  for (k = 0; k < prog->nch; k++) {
-    const KPChunk *ch = &prog->ch[k];
-    if (ch->id == 0x33) {
-      for (j = 0; j < ch->nch; j++) k5_group(n, &ch->ch[j], NULL);
-    } else if (ch->id == 0x34) {
-      for (j = 0; j < ch->nch; j++) k5_zone(n, &ch->ch[j]);
-    } else if (ch->id == 0x06) {
-      k5_script_pub(n, ch);
+  {
+    int fx_idx = 0, bus_idx = 0;
+    for (k = 0; k < prog->nch; k++) {
+      const KPChunk *ch = &prog->ch[k];
+      if (ch->id == 0x33) {
+        for (j = 0; j < ch->nch; j++) k5_group(n, &ch->ch[j], NULL);
+      } else if (ch->id == 0x34) {
+        for (j = 0; j < ch->nch; j++) k5_zone(n, &ch->ch[j]);
+      } else if (ch->id == 0x06) {
+        k5_script_pub(n, ch);
+      } else if (ch->id == 0x3a && !ch->has_version) {
+        int rack = fx_idx == 0 ? NKIFX_INSERT : fx_idx == 1 ? NKIFX_SEND : NKIFX_MAIN;
+        if (fx_idx < 3) nki_parse_parray(n, ch->pub.p, ch->pub.n, rack, 0, -1);
+        fx_idx++;
+      } else if (ch->id == 0x45 && bus_idx < 16) {
+        for (j = 0; j < ch->nch; j++) {
+          const KPChunk *bc = &ch->ch[j];
+          if (bc->id == 0x3a && !bc->has_version)
+            nki_parse_parray(n, bc->pub.p, bc->pub.n, NKIFX_BUS, bus_idx, -1);
+        }
+        bus_idx++;
+      }
     }
   }
   return 1;
@@ -4633,6 +5108,7 @@ static void nki_free(Nki *x) {
   free(x->script_recs);
   free(x->curves);
   free(x->emap);
+  free(x->init_eps);
   if (x->progs) {
     for (i = 0; i < x->nprogs; i++) ksp_prog_free(x->progs[i]);
     free(x->progs);
@@ -4748,6 +5224,8 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
       memset(p, 0, sizeof *p);
       p->progs = n->progs; p->nprogs = n->nprogs;
       n->progs = NULL; n->nprogs = 0;
+      p->init_eps = n->init_eps; p->ninit_eps = n->ninit_eps;
+      n->init_eps = NULL; n->ninit_eps = n->capinit_eps = 0;
       if (!p->progs || p->nprogs <= 0) { ksp_font_free(kf); return 0; }
       p->ngroups = n->ng; p->nzones = n->nz;
       if (p->ngroups > 0) {

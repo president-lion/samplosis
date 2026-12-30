@@ -269,6 +269,8 @@ struct ScriptCtx {
   int *group_out;                 /* -1 instrument output, -2 bypass instrument inserts, 0..63 output, BUS_OFFSET+b bus */
   uint8_t *group_phase_inv, *group_lr_swap;
   float *gslot_send;              /* per group/slot: 8 Send Levels values */
+  KspFx **gfx;                    /* per-group non-inline insert effect chains (lazy, ngroups entries) */
+  float *grp_l, *grp_r;           /* per-group polyphonic mix buffers, ngroups * buf_stride */
   KspFx *bfx[16];                 /* instrument bus insert chains */
   float bus_gain[16], bus_pan[16];
   int bus_out[16];
@@ -1714,6 +1716,26 @@ static int send_effect_kind(int par, int slot) {
 static int script_bus_index(int bus) {
   return bus >= KSP_NI_BUS_OFFSET && bus < KSP_NI_BUS_OFFSET + 16 ? bus - KSP_NI_BUS_OFFSET : -1;
 }
+static int group_inline_effect(int t) {
+  return t == KSP_EFX_NONE || t == KSP_EFX_FILTER || t == KSP_EFX_STEREO || t == KSP_EFX_SEND_LEVELS;
+}
+static KspFx *script_group_fx(ScriptCtx *sc, int group, int create) {
+  if (!sc || !sc->gfx || group < 0 || group >= sc->ngroups) return NULL;
+  if (!sc->gfx[group] && create) sc->gfx[group] = kspfx_new(sc->s->rate, sc->s->max_block);
+  return sc->gfx[group];
+}
+static int script_group_fx_active(const ScriptCtx *sc, int group) {
+  if (!sc || !sc->gfx || group < 0 || group >= sc->ngroups || !sc->gfx[group]) return 0;
+  return kspfx_active(sc->gfx[group]);
+}
+static int group_effect_kind_for_param(int par, int slot) {
+  int k = effect_kind_for_param(par);
+  if (k == KSP_EFX_FILTER || k == KSP_EFX_STEREO) return 0;
+  if (k) return k;
+  k = send_effect_kind(par, slot);
+  if (k == KSP_EFX_FILTER || k == KSP_EFX_STEREO || k == KSP_EFX_SEND_LEVELS) return 0;
+  return k;
+}
 static void script_fx_set_param(ScriptCtx *sc, KspFx *fx, int slot, int par, double value) {
   int want;
   if (!fx || slot < 0 || slot >= 8) return;
@@ -1860,8 +1882,8 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
     script_update_group_eq(sc, group);
     return;
   }
-  /* group insert effects: slot 0..7 (filter slots and the stereo modeller; modulation parameters use other
-     engine parameter ids and fall through to the modulation section below) */
+  /* group insert effects: slot 0..7. Filters and the stereo modeller stay inline on the voices; all other
+     effects run as a per-group stereo chain on the summed group voices. */
   if (slot >= 0 && slot < 8 && script_group_slot_par(par)) {
     int idx = group * 8 + slot;
     if (par == KSP_EP_STEREO) {
@@ -1869,15 +1891,28 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
       script_update_group_width(sc, group);
     } else if (par == KSP_EP_EFFECT_TYPE) {
       int t = (int)(value >= 0 ? value + 0.5 : value - 0.5);
-      sc->gslot_type[idx] = (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t);
+      if (t < 0) t = 0; else if (t > 255) t = 255;
+      sc->gslot_type[idx] = (uint8_t)t;
       if (t == KSP_EFX_SEND_LEVELS) sc->explicit_sends = 1;
       if (t == KSP_EFX_FILTER && sc->gslot_sub[idx] == 0) sc->gslot_sub[idx] = 12;
+      if (group_inline_effect(t)) {
+        KspFx *fx = script_group_fx(sc, group, 0);
+        if (fx) kspfx_set_type(fx, slot, KSP_EFX_NONE);
+      } else {
+        KspFx *fx = script_group_fx(sc, group, 1);
+        if (fx) kspfx_set_type(fx, slot, t);
+      }
       script_update_group_filter(sc, group);
     } else if (par == KSP_EP_EFFECT_SUBTYPE || par == KSP_EP_FILTER_TYPE) {
       sc->gslot_sub[idx] = (uint8_t)(int)(value >= 0 ? value + 0.5 : value - 0.5);
+      if (!group_inline_effect(sc->gslot_type[idx])) {
+        KspFx *fx = script_group_fx(sc, group, 1);
+        if (fx) script_fx_set_param(sc, fx, slot, par, value);
+      }
       script_update_group_filter(sc, group);
     } else if (par == KSP_EP_EFFECT_BYPASS) {
       sc->gslot_bypass[idx] = value != 0;
+      { KspFx *fx = script_group_fx(sc, group, 0); if (fx) kspfx_set_bypass(fx, slot, value != 0); }
       script_update_group_filter(sc, group);
     } else if (par == KSP_EP_CUTOFF) {
       sc->gslot_fc[idx] = (float)value;
@@ -1887,6 +1922,31 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
       script_update_group_filter(sc, group);
     }
     return;
+  }
+  if (slot >= 0 && slot < 8) {
+    int idx = group * 8 + slot;
+    int t = sc->gslot_type[idx];
+    int want = group_effect_kind_for_param(par, slot);
+    int gain_par = par == KSP_EP_INSERT_OUTPUT_GAIN || par == KSP_EP_SEND_OUTPUT_GAIN ||
+                   par == KSP_EP_SEND_DRY_LEVEL;
+    if (!group_inline_effect(t)) {
+      if (want || gain_par) {
+        KspFx *fx = script_group_fx(sc, group, 1);
+        if (fx) script_fx_set_param(sc, fx, slot, par, value);
+        return;
+      }
+    } else if (t == KSP_EFX_NONE && want) {
+      KspFx *fx = script_group_fx(sc, group, 1);
+      if (fx) {
+        sc->gslot_type[idx] = (uint8_t)want;
+        kspfx_set_type(fx, slot, want);
+        kspfx_set_param(fx, slot, par, value);
+      }
+      return;
+    } else if (t == KSP_EFX_NONE && gain_par) {
+      KspFx *fx = script_group_fx(sc, group, 0);
+      if (fx) { script_fx_set_param(sc, fx, slot, par, value); return; }
+    }
   }
   if ((par == KSP_EP_CUTOFF || par == KSP_EP_RESONANCE) && slot < 0) {
     if (par == KSP_EP_CUTOFF) sc->group_fc[group] = (float)value; else sc->group_q[group] = (float)value;
@@ -2050,6 +2110,20 @@ static double host_get_engine_par(void *ctx, int par, int group, int slot, int b
   }
   if (par == KSP_EP_CUTOFF) return sc->group_fc[group];
   if (par == KSP_EP_RESONANCE) return sc->group_q[group];
+  if (slot >= 0 && slot < 8 && sc->gslot_type) {
+    int idx = group * 8 + slot;
+    int t = sc->gslot_type[idx];
+    if (par == KSP_EP_EFFECT_TYPE || par == KSP_EP_SEND_TYPE) return t;
+    if (par == KSP_EP_EFFECT_BYPASS || par == KSP_EP_SEND_BYPASS)
+      return sc->gslot_bypass && sc->gslot_bypass[idx] ? 1.0 : 0.0;
+    if (par == KSP_EP_CUTOFF) return sc->gslot_fc ? sc->gslot_fc[idx] : 1000000.0;
+    if (par == KSP_EP_RESONANCE) return sc->gslot_q ? sc->gslot_q[idx] : 0.0;
+    if (par == KSP_EP_STEREO) return sc->group_stereo ? sc->group_stereo[group] : 500000.0;
+    if (!group_inline_effect(t)) {
+      KspFx *fx = sc->gfx ? sc->gfx[group] : NULL;
+      if (fx) return kspfx_get_param(fx, slot, par);
+    }
+  }
   return 0;
 }
 static int script_zone_index(ScriptCtx *sc, int id) {
@@ -2600,6 +2674,11 @@ static void script_ctx_dispose(ScriptCtx *sc) {
   free(sc->group_vel_int); free(sc->group_pb_range);
   free(sc->gslot_type); free(sc->gslot_sub); free(sc->gslot_bypass); free(sc->gslot_fc); free(sc->gslot_q);
   free(sc->gslot_send); free(sc->group_out); free(sc->group_phase_inv); free(sc->group_lr_swap);
+  if (sc->gfx) {
+    for (i = 0; i < sc->ngroups; i++) if (sc->gfx[i]) kspfx_free(sc->gfx[i]);
+    free(sc->gfx);
+  }
+  free(sc->grp_l); free(sc->grp_r);
   free(sc->group_eq_gain); free(sc->group_eq_freq); free(sc->group_eq_bw); free(sc->group_eq_used);
   free(sc->group_stereo); if (sc->kfx) kspfx_free(sc->kfx); if (sc->mfx) kspfx_free(sc->mfx); if (sc->sfx) kspfx_free(sc->sfx);
   for (i = 0; i < 16; i++) if (sc->bfx[i]) kspfx_free(sc->bfx[i]);
@@ -2669,6 +2748,9 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->group_phase_inv = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
   sc->group_lr_swap = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), 1);
   sc->gslot_send = calloc((size_t)(sc->ngroups ? sc->ngroups : 1) * 8 * 8, sizeof *sc->gslot_send);
+  sc->gfx = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->gfx);
+  sc->grp_l = calloc((size_t)(sc->ngroups ? sc->ngroups : 1) * (size_t)stride, sizeof(float));
+  sc->grp_r = calloc((size_t)(sc->ngroups ? sc->ngroups : 1) * (size_t)stride, sizeof(float));
   if (kp->nzones > 0) {
     int zi;
     sc->zone_ov = malloc((size_t)kp->nzones * KSP_ZP_COUNT * sizeof *sc->zone_ov);
@@ -2709,7 +2791,8 @@ static void script_channel_configure(SmpSynth *s, int c) {
       !sc->group_lfo_freq || !sc->group_lfo_depth || !sc->group_lfo_bypass ||
       !sc->group_vel_int || !sc->group_pb_range ||
       !sc->gslot_type || !sc->gslot_sub || !sc->gslot_bypass || !sc->gslot_fc || !sc->gslot_q ||
-      !sc->gslot_send || !sc->group_out || !sc->group_phase_inv || !sc->group_lr_swap ||
+      !sc->gslot_send || !sc->gfx || !sc->grp_l || !sc->grp_r ||
+      !sc->group_out || !sc->group_phase_inv || !sc->group_lr_swap ||
       (kp->nzones > 0 && !sc->zone_ov) ||
       !sc->group_stereo || !sc->group_eq_gain || !sc->group_eq_freq || !sc->group_eq_bw || !sc->group_eq_used ||
       !sc->kfx || !sc->mfx || !sc->sfx || !sc->bus_l || !sc->bus_r || !sc->send_l || !sc->send_r ||
@@ -2750,6 +2833,11 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->next_id = 1; sc->nslots = 0;
   h->scr = sc;
   script_host_init(sc);
+  sc->cur_slot = 0;
+  for (i = 0; i < kp->ninit_eps; i++) {
+    const KspEpInit *e = &kp->init_eps[i];
+    host_set_engine_par(sc, e->par, e->val, e->group, e->slot, e->bus);
+  }
   for (i = 0; i < kp->nprogs && i < KSP_MAX_SCRIPT_SLOTS; i++) {
     KspState *st;
     sc->cur_slot = i;
@@ -2791,6 +2879,7 @@ static void script_channel_flush(SmpSynth *s, int c) {
   if (sc->kfx) kspfx_clear(sc->kfx);
   if (sc->mfx) kspfx_clear(sc->mfx);
   if (sc->sfx) kspfx_clear(sc->sfx);
+  if (sc->gfx) for (i = 0; i < sc->ngroups; i++) if (sc->gfx[i]) kspfx_clear(sc->gfx[i]);
   for (i = 0; i < 16; i++) if (sc->bfx[i]) kspfx_clear(sc->bfx[i]);
   for (j = 0; j < sc->nst; j++)
     for (i = 0; i < 128; i++) ksp_state_key_down(sc->sts[j], i, 0);
@@ -4266,18 +4355,12 @@ static void script_tap_group_sends(ScriptCtx *sc, int group, const float *l, con
     }
   }
 }
-static void script_route_voice(ScriptCtx *sc, int group, float *l, float *r, int off, int n) {
+static void script_route_group_dest(ScriptCtx *sc, int group, float *l, float *r, int off, int n) {
   int route = -1, stride, i;
   float *dl, *dr;
   if (!sc || !sc->bus_l) return;
   stride = sc->buf_stride;
-  if (group >= 0 && group < sc->ngroups) {
-    int inv = sc->group_phase_inv && sc->group_phase_inv[group];
-    int swap = sc->group_lr_swap && sc->group_lr_swap[group];
-    if (inv || swap) script_apply_phase_swap(l, r, n, inv, swap);
-    route = sc->group_out ? sc->group_out[group] : -1;
-    script_tap_group_sends(sc, group, l, r, n, off);
-  }
+  if (group >= 0 && group < sc->ngroups) route = sc->group_out ? sc->group_out[group] : -1;
   if (route >= KSP_NI_BUS_OFFSET && route < KSP_NI_BUS_OFFSET + 16) {
     int b = route - KSP_NI_BUS_OFFSET;
     dl = sc->ibus_l + (size_t)b * (size_t)stride + off;
@@ -4292,6 +4375,25 @@ static void script_route_voice(ScriptCtx *sc, int group, float *l, float *r, int
     dl = sc->bus_l + off; dr = sc->bus_r + off;
   }
   for (i = 0; i < n; i++) { dl[i] += l[i]; dr[i] += r[i]; }
+}
+static void script_route_voice(ScriptCtx *sc, int group, float *l, float *r, int off, int n) {
+  int stride;
+  if (!sc || !sc->bus_l) return;
+  stride = sc->buf_stride;
+  if (group >= 0 && group < sc->ngroups) {
+    int inv = sc->group_phase_inv && sc->group_phase_inv[group];
+    int swap = sc->group_lr_swap && sc->group_lr_swap[group];
+    if (inv || swap) script_apply_phase_swap(l, r, n, inv, swap);
+    if (script_group_fx_active(sc, group)) {
+      float *gl = sc->grp_l + (size_t)group * (size_t)stride + off;
+      float *gr = sc->grp_r + (size_t)group * (size_t)stride + off;
+      int i;
+      for (i = 0; i < n; i++) { gl[i] += l[i]; gr[i] += r[i]; }
+      return;
+    }
+    script_tap_group_sends(sc, group, l, r, n, off);
+  }
+  script_route_group_dest(sc, group, l, r, off, n);
 }
 static void script_zero_buffers(ScriptCtx *sc, int len) {
   int k, stride = sc->buf_stride;
@@ -4311,6 +4413,10 @@ static void script_zero_buffers(ScriptCtx *sc, int len) {
     memset(sc->sndin_l + (size_t)k * (size_t)stride, 0, nb);
     memset(sc->sndin_r + (size_t)k * (size_t)stride, 0, nb);
   }
+  for (k = 0; k < sc->ngroups; k++) {
+    memset(sc->grp_l + (size_t)k * (size_t)stride, 0, nb);
+    memset(sc->grp_r + (size_t)k * (size_t)stride, 0, nb);
+  }
 }
 static void script_mix_script(SmpSynth *s, int c, int base, int len, double bpm, float *const *outs) {
   ScriptCtx *sc = s->ch[c].scr;
@@ -4318,6 +4424,16 @@ static void script_mix_script(SmpSynth *s, int c, int base, int len, double bpm,
   float *ol, *orr;
   if (!sc || !sc->bus_l) return;
   stride = sc->buf_stride;
+  /* polyphonic group insert effects process each group's summed voices before routing to its destination */
+  for (k = 0; k < sc->ngroups; k++) {
+    float *gl, *gr;
+    if (!script_group_fx_active(sc, k)) continue;
+    gl = sc->grp_l + (size_t)k * (size_t)stride;
+    gr = sc->grp_r + (size_t)k * (size_t)stride;
+    kspfx_process_tap(sc->gfx[k], gl, gr, len, bpm, sc->sndin_l, sc->sndin_r, stride, 0);
+    script_tap_group_sends(sc, k, gl, gr, len, 0);
+    script_route_group_dest(sc, k, gl, gr, 0, len);
+  }
   /* instrument buses: insert chain, amp/phase, then route to instrument, bypass, direct output or another bus */
   for (k = 0; k < 16; k++) {
     float *bl = sc->ibus_l + (size_t)k * (size_t)stride;

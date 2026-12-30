@@ -1792,6 +1792,211 @@ end on
     assert float(np.mean(np.abs(trans - dry))) > 0.005
 
 
+def _k5_parfx(fix_type, itype, child_type=0, child_ver=0, child_payload=b"",
+              out=1.0, dry=1.0, bypass=False):
+    p = b"\x01" + struct.pack("<H", 0x50)
+    p += struct.pack("<ii", 0, fix_type)
+    if itype:
+        p += b"\x00" + struct.pack("<i", 0) + bytes([1 if bypass else 0])
+        p += struct.pack("<ffi", out, dry, -1)
+    p += struct.pack("<ii", 0, 0)
+    if itype:
+        child = b"\x00" + struct.pack("<H", child_ver) + child_payload
+        p += struct.pack("<HI", child_type, len(child)) + child
+    return pchunk(0x25, p)
+
+
+def _k5_fx_array_body(slots):
+    out = b"\x00" + struct.pack("<H", 0x10)
+    for i in range(8):
+        if i in slots:
+            out += b"\x01" + slots[i]
+        else:
+            out += b"\x00"
+    return out
+
+
+def _k5_fx_array_chunk(slots):
+    return pchunk(0x3A, _k5_fx_array_body(slots))
+
+
+def _k5_send_levels_fx(values, bypass=False):
+    payload = struct.pack("<I", len(values))
+    payload += b"".join(struct.pack("<f", v) for v in values)
+    payload += struct.pack("<I", 0)
+    return _k5_parfx(11, 12, 0x17, 0x51, payload, bypass=bypass)
+
+
+def _k5_irc_fx(out=1.0, dry=1.0, bypass=False, predelay_ms=0.0):
+    times = [0.0, 1.0 / 7, 2.0 / 7, 3.0 / 7, 4.0 / 7, 5.0 / 7, 6.0 / 7, 1.0]
+    levels = [0.0, -40.0, -60.0, -70.0, -75.0, -77.5, -78.75, -79.375]
+    payload = struct.pack("<fif", -1.0, 256, predelay_ms)
+    payload += struct.pack("<7f", 1.0, 20.0, 20000.0, 0.5, 20.0, 20000.0, -1.0)
+    payload += bytes([0, 1, 1, 0, 0])
+    payload += struct.pack("<I", 8) + b"".join(struct.pack("<f", v) for v in times)
+    payload += struct.pack("<I", 8) + b"".join(struct.pack("<f", v) for v in levels)
+    payload += struct.pack("<i", 0)
+    return _k5_parfx(19, 70, 0x16, 0x70, payload, out=out, dry=dry, bypass=bypass)
+
+
+def _k5_transient_fx(attack=0.5, sustain=0.5, gain=0.5, bypass=False):
+    payload = struct.pack("<fff i", attack, sustain, gain, 0)
+    return _k5_parfx(27, 32, 0x43, 0x10, payload, bypass=bypass)
+
+
+def _k5_filter_fx(cutoff=0.5, resonance=0.0, bypass=False):
+    payload = struct.pack("<i2f", 2, cutoff, resonance)
+    return _k5_parfx(7, 8, 0x18, 0x90, payload, bypass=bypass)
+
+
+def _k5_gainer_fx(gain=0.5, bypass=False):
+    payload = struct.pack("<f", gain)
+    return _k5_parfx(20, 71, 0x13, 0x50, payload, bypass=bypass)
+
+
+def _k5_group_fx_priv(slots):
+    return (struct.pack("<i", 0) + b"".join(struct.pack("<I", 0) for _ in range(136)) +
+            bytes(24) + _k5_fx_array_body(slots))
+
+
+def _saved_fx_nki(tmp_path, name, script, groups=None, prog_extra=b""):
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True, exist_ok=True)
+    n = RATE // 2
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    if groups is None:
+        groups = [(group_pub("G0"), b"")]
+    return write_k5_nki(inst / (name + ".nki"), name=name, groups=groups,
+                        zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                            num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                        files=["a.wav"], script=script, prog_extra=prog_extra)
+
+
+def test_scripted_group_insert_effects_are_audible_and_bypassable(lib, tmp_path):
+    """Group insert slots outside filters/stereo/send levels run as a group effect chain, and bypass restores
+    the dry signal."""
+    dry_script = PLAIN_PLAY_SCRIPT.replace("80000", "250000")
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "GrpFxDry", dry_script),
+                  0, tmp_path, "grpfx_dry", secs=0.25, events="midi 144 60 100 0\n")
+
+    def run(tag, bypass):
+        script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_EFFECT_TYPE,$EFFECT_TYPE_TRANS_MASTER,0,0,-1)
+  set_engine_par($ENGINE_PAR_TR_ATTACK,900000,0,0,-1)
+  set_engine_par($ENGINE_PAR_TR_SUSTAIN,850000,0,0,-1)
+  set_engine_par($ENGINE_PAR_EFFECT_BYPASS,%d,0,0,-1)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,250000)
+end on
+""" % bypass
+        return _render(lib, _simple_scripted_nki(tmp_path, tag, script), 0, tmp_path, tag.lower(),
+                       secs=0.25, events="midi 144 60 100 0\n")
+
+    active = run("GrpFxOn", 0)
+    bypass = run("GrpFxBypass", 1)
+    assert float(np.mean(np.abs(active - dry))) > 0.005
+    assert float(np.mean(np.abs(bypass - dry))) < 1e-4
+
+
+SAVED_SEND_CHECK_SCRIPT = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $t := 0
+  declare $b := 0
+  declare $g := 0
+  $t := get_engine_par($ENGINE_PAR_SEND_EFFECT_TYPE, -1, 0, $NI_SEND_BUS)
+  if ($t = $EFFECT_TYPE_IRC)
+    $ok := $ok + 1
+  end if
+  $b := get_engine_par($ENGINE_PAR_SEND_EFFECT_BYPASS, -1, 0, $NI_SEND_BUS)
+  if ($b = 0)
+    $ok := $ok + 1
+  end if
+  $g := get_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, -1, 0, $NI_SEND_BUS)
+  if ($g > 350000)
+    $ok := $ok + 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 3)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 60000)
+  end if
+end on
+"""
+
+
+def test_saved_nki_engine_fx_state_drives_send_without_script_setup(lib, tmp_path):
+    """A scripted modern NKI's saved send rack and group Send Levels are restored before on init, so a script
+    that only calls play_note gets the saved reverb return and sees the saved effect parameters."""
+    groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }))]
+    prog_extra = _k5_fx_array_chunk({}) + _k5_fx_array_chunk({0: _k5_irc_fx(out=1.0, dry=1.0)})
+    nki = _saved_fx_nki(tmp_path, "SavedSend", SAVED_SEND_CHECK_SCRIPT, groups=groups, prog_extra=prog_extra)
+    x = _render(lib, nki, 0, tmp_path, "saved_send", secs=0.55, events="midi 144 60 100 0\n")
+    head = float(np.sqrt(np.mean(np.square(x[:int(0.12 * OUT)]))))
+    tail = float(np.sqrt(np.mean(np.square(x[int(0.2 * OUT):int(0.45 * OUT)]))))
+    assert head > 0.02
+    assert tail > 0.001
+
+    silent_groups = [(group_pub("G0"), b"", _k5_group_fx_priv({
+        5: _k5_send_levels_fx([0.0] * 8)
+    }))]
+    nki2 = _saved_fx_nki(tmp_path, "SavedSendZero", SAVED_SEND_CHECK_SCRIPT,
+                         groups=silent_groups, prog_extra=prog_extra)
+    y = _render(lib, nki2, 0, tmp_path, "saved_send_zero", secs=0.55, events="midi 144 60 100 0\n")
+    assert float(np.sqrt(np.mean(np.square(y[:int(0.12 * OUT)])))) > 0.02
+    assert float(np.max(np.abs(y[int(0.2 * OUT):int(0.45 * OUT)]))) < 1e-4
+
+
+def test_saved_nki_group_insert_effect_loaded_without_script_setup(lib, tmp_path):
+    """A saved group Transient Master runs on the group before any script changes engine parameters."""
+    script = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,250000)
+end on
+"""
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "SavedGrpDry", script),
+                  0, tmp_path, "saved_grp_dry", secs=0.25, events="midi 144 60 100 0\n")
+    active = _saved_fx_nki(tmp_path, "SavedGrpFx", script,
+                           groups=[(group_pub("G0"), b"",
+                                    _k5_group_fx_priv({0: _k5_transient_fx(0.9, 0.85)}))])
+    bypass = _saved_fx_nki(tmp_path, "SavedGrpBypass", script,
+                          groups=[(group_pub("G0"), b"",
+                                   _k5_group_fx_priv({0: _k5_transient_fx(0.9, 0.85, bypass=True)}))])
+    x = _render(lib, active, 0, tmp_path, "saved_grp_fx", secs=0.25, events="midi 144 60 100 0\n")
+    y = _render(lib, bypass, 0, tmp_path, "saved_grp_fx_bp", secs=0.25, events="midi 144 60 100 0\n")
+    assert float(np.mean(np.abs(x - dry))) > 0.005
+    assert float(np.mean(np.abs(y - dry))) < 1e-4
+
+
+def test_saved_nki_insert_and_main_effect_arrays_load_in_order(lib, tmp_path):
+    """The first modern program effect array is the insert rack and the third is the main rack; saved filters
+    and gainers shape the sound before any script engine setup."""
+    plain = """{ Compiled on test }
+on note
+  ignore_event($EVENT_ID)
+  play_note($EVENT_NOTE,$EVENT_VELOCITY,0,200000)
+end on
+"""
+    dry = _rms(_render(lib, _simple_scripted_nki(tmp_path, "SavedRackDry", plain),
+                       0, tmp_path, "saved_rack_dry", secs=0.22, events="midi 144 60 100 0\n"))
+    lp_nki = _saved_fx_nki(tmp_path, "SavedInsertLp", plain,
+                           prog_extra=_k5_fx_array_chunk({0: _k5_filter_fx(0.22, 0.0)}))
+    lp = _rms(_render(lib, lp_nki, 0, tmp_path, "saved_insert_lp", secs=0.22, events="midi 144 60 100 0\n"))
+    assert lp < dry * 0.5
+    main_nki = _saved_fx_nki(tmp_path, "SavedMainGain", plain,
+                             prog_extra=_k5_fx_array_chunk({}) + _k5_fx_array_chunk({}) +
+                             _k5_fx_array_chunk({0: _k5_gainer_fx(0.78)}))
+    main = _rms(_render(lib, main_nki, 0, tmp_path, "saved_main_gain", secs=0.22,
+                        events="midi 144 60 100 0\n"))
+    assert main > dry * 1.5
+
+
 def test_scripted_velocity_modulator_intensity(lib, tmp_path):
     """find_mod('VEL_VOLUME') and MOD_TARGET_INTENSITY scale group velocity response."""
     def script(body):

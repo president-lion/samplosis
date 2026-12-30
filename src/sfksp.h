@@ -269,6 +269,7 @@ typedef struct {
 #define KSP_MAX_SCRIPT_SLOTS 5
 #define KSP_MAX_GROUP_CCVOL 4
 typedef struct { uint8_t cc; float depth; int curve; } KspCcVol;
+typedef struct { int par, group, slot, bus; double val; } KspEpInit;
 typedef struct KspPart {
   KspProg **progs; int nprogs;
   int ngroups;
@@ -285,6 +286,7 @@ typedef struct KspPart {
   int *zone_rate;                       /* original sample rate of each zone, 0 unknown */
   int *zone_ids;                        /* Kontakt zone id of each NKI zone */
   int *zone_map; int zone_map_n;        /* Kontakt zone id -> internal zone index */
+  KspEpInit *init_eps; int ninit_eps;   /* saved engine FX/state restored before scripts run */
 } KspPart;
 typedef struct KspFont {
   KspPart *parts; int nparts;

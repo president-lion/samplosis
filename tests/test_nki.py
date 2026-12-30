@@ -542,21 +542,24 @@ def preset_note(lib, f, preset, key, vel=100, n=24000):
 
 def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=False, compressed=True, prog_vol=1.0,
                  stream_table=None, script=None, banked=False, raw_script=None, raw_records=(), raw_scripts=(),
-                 raw_script_block=None):
-    """groups: (group chunks children bytes, group public); zones: (group_index, public, children); files: paths.
-    stream_table (65536 bytes) encrypts the compressed subtree stream with the library's resource table.
-    script: embedded KSP source text (in a synthetic PAR_SCRIPT-like chunk). banked: wrap the program in a
-    BANK/SLOT_LIST/PROGRAM_CONTAINER/PROGRAM_LIST like some newer instruments. raw_script/raw_records: an
-    uncompiled PAR_SCRIPT (0x06) child with its saved persistent variable records."""
+                 raw_script_block=None, prog_extra=b""):
+    """groups: (group chunks children bytes, group public[, group private bytes]); zones: (group_index, public,
+    children); files: paths. stream_table (65536 bytes) encrypts the compressed subtree stream with the library's
+    resource table. script: embedded KSP source text (in a synthetic PAR_SCRIPT-like chunk). banked: wrap the
+    program in a BANK/SLOT_LIST/PROGRAM_CONTAINER/PROGRAM_LIST like some newer instruments. raw_script/raw_records:
+    an uncompiled PAR_SCRIPT (0x06) child with its saved persistent variable records. prog_extra: extra raw
+    program child chunks (e.g. saved engine effect arrays)."""
     g_chunks = []
-    for i, (gp, children_xml) in enumerate(groups):
-        g_chunks.append(structured(0x96, gp, b"", children_xml))
+    for i, g in enumerate(groups):
+        gp, children_xml = g[:2]
+        gpriv = g[2] if len(g) > 2 else b""
+        g_chunks.append(structured(0x96, gp, gpriv, children_xml))
     z_chunks = []
     for zi in zones:
         gi, zp, children = zi[:3]
         zpriv = zi[3] if len(zi) > 3 else b""
         z_chunks.append((gi, structured(0x9C, zp, zpriv, children)))
-    prog_children = pchunk(0x33, array(g_chunks)) + pchunk(0x34, array(z_chunks, ref=True))
+    prog_children = prog_extra + pchunk(0x33, array(g_chunks)) + pchunk(0x34, array(z_chunks, ref=True))
     if raw_script is not None:
         rb = raw_script.encode("utf-8") if isinstance(raw_script, str) else raw_script
         extra = b""
@@ -630,7 +633,7 @@ def _k5_script_block(source, desc, title, recs):
 
 
 def _k5_program_chunk(name, groups=(), zones=(), raw_script=None, raw_records=(), raw_script_block=None):
-    g_chunks = [structured(0x96, gp, b"", gc) for gp, gc in groups]
+    g_chunks = [structured(0x96, g[0], g[2] if len(g) > 2 else b"", g[1]) for g in groups]
     z_chunks = [(gi, structured(0x9C, zp, b"", zc)) for gi, zp, zc in zones]
     prog_children = pchunk(0x33, array(g_chunks)) + pchunk(0x34, array(z_chunks, ref=True))
     if raw_script is not None:
