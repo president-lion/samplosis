@@ -93,7 +93,7 @@ typedef struct {
 } NkiGroup;
 
 typedef struct {
-  int group, sample;
+  int group, sample, id;                /* id: Kontakt's persistent zone id (KSP zone functions use it) */
   int lokey, hikey, lovel, hivel, root;
   float volume, pan, tune;              /* zone values: linear volume, pan -1..1, tune ratio */
   int start, end;                       /* frames offset; inclusive last frame or -1 for the whole sample */
@@ -380,7 +380,7 @@ static NkiZone *nki_add_zone(Nki *n) {
   if (!nki_grow((void **)&n->z, &n->capz, n->nz + 1, sizeof *n->z)) return NULL;
   z = &n->z[n->nz++];
   memset(z, 0, sizeof *z);
-  z->group = -1; z->sample = -1; z->hikey = 127; z->hivel = 127; z->root = 60;
+  z->group = -1; z->sample = -1; z->id = n->nz - 1; z->hikey = 127; z->hivel = 127; z->root = 60;
   z->volume = 1; z->tune = 1; z->end = -1;
   return z;
 }
@@ -3399,7 +3399,11 @@ static void k5_group(Nki *n, const KPChunk *c, const NkiGroup *inherit) {
 static void k5_zone(Nki *n, const KPChunk *c) {
   Rd r; uint32_t ux; uint32_t sampleStart, sampleEnd, x, lowVel, highVel, lowKey, highKey, flv, fhv, flk, fhk, rootKey, numFrames = 0, filenm = 0xFFFFFFFFu, sampleRate = 0, sampleRes = 0, numChannels = 0, rootNote = 0;
   float zoneVol = 1, zonePan = 0, zoneTune = 1, tuning = 1;
-  NkiZone *z; int group_idx = c->id, ver = c->version;
+  NkiZone *z; int group_idx = c->id, ver = c->version, zone_id = -1;
+  if (c->priv.n >= 4) {
+    uint32_t pid = le32p(c->priv.p + c->priv.n - 4);
+    if (pid <= 0xFFFFFu) zone_id = (int)pid;
+  }
   if (group_idx < 0 || group_idx >= (int)n->ng) return;
   if (c->has_version && ver > 0x9C) { n->ig_other_zone = 1; return; }
   r.p = c->pub.p; r.n = c->pub.n; r.at = 0;
@@ -3413,6 +3417,7 @@ static void k5_zone(Nki *n, const KPChunk *c) {
   if (!rd_u32(&r, &rootNote) || !rd_f32(&r, &tuning) || !rd_u8(&r, &ux) || !rd_skip(&r, 4)) return;
   if (filenm == 0xFFFFFFFFu || filenm >= (uint32_t)n->ns) return;
   z = nki_add_zone(n); if (!z) return;
+  if (zone_id >= 0) z->id = zone_id;
   z->group = group_idx; z->sample = (int)filenm;
   z->lokey = (int)(lowKey > 127 ? 127 : lowKey); z->hikey = (int)(highKey > 127 ? 127 : highKey);
   z->lovel = (int)(lowVel > 127 ? 127 : lowVel); z->hivel = (int)(highVel > 127 ? 127 : highVel);
@@ -3482,6 +3487,46 @@ static void k5_scan_controllers(Nki *n, const uint8_t *b, size_t len) {
   }
 }
 
+static int nki_script_rec_ok(const uint8_t *x, uint32_t L) {
+  uint32_t i;
+  if (L < 3) return 0;
+  if (x[0] != '$' && x[0] != '%' && x[0] != '~' && x[0] != '?' && x[0] != '!' && x[0] != '@') return 0;
+  if (!isalnum((unsigned char)x[1]) && x[1] != '_') return 0;
+  for (i = 0; i < L; i++) {
+    uint8_t ch = x[i];
+    if (ch == 0 || ch == 127 || (ch < 32 && ch != '\t' && ch != '\r' && ch != '\n')) return 0;
+  }
+  return 1;
+}
+
+/* A compiled PAR_SCRIPT's saved variable block follows its source: seven flag bytes, two
+   length-prefixed strings, a record count, then length-prefixed ASCII records. */
+static void k5_scan_script_records(Nki *n, const uint8_t *b, size_t len, int slot) {
+  size_t q = 0;
+  uint32_t nr, r; int k;
+  if (!n || !b || len < 7 + 8 || slot < 0) return;
+  q += 7;
+  for (k = 0; k < 2; k++) {
+    uint32_t sl;
+    if (q + 4 > len) return;
+    sl = le32p(b + q); q += 4;
+    if (sl == 0xFFFFFFFFu) continue;
+    if ((size_t)sl > len - q) return;
+    q += (size_t)sl;
+  }
+  if (q + 4 > len) return;
+  nr = le32p(b + q); q += 4;
+  if (nr > 100000u) return;
+  for (r = 0; r < nr; r++) {
+    uint32_t rl;
+    if (q + 4 > len) return;
+    rl = le32p(b + q); q += 4;
+    if ((size_t)rl > len - q) return;
+    if (nki_script_rec_ok(b + q, rl)) nki_add_script_rec(n, (const char *)(b + q), rl, slot);
+    q += (size_t)rl;
+  }
+}
+
 /* The compiled KSP source texts live in PAR_SCRIPT chunks. Each starts with a 7-byte marker and then its u32
    length, with the source text ("{ Compiled on ... }\n...") right after; scan for that text so a script's exact
    source is kept for the KSP runtime. */
@@ -3498,6 +3543,7 @@ static void k5_scan_scripts(Nki *n, const uint8_t *b, size_t len) {
       if (s) {
         memcpy(s, b + i, tl); s[tl] = 0;
         n->scripts[n->nscripts++] = s;
+        k5_scan_script_records(n, b + i + tl, len - i - tl, n->nscripts - 1);
       }
     }
     n->has_compiled_scripts = n->nscripts > 0;
@@ -3564,18 +3610,12 @@ static void k5_script_pub(Nki *n, const KPChunk *c) {
   off = 6 + (size_t)tl;
   while (off + 4 <= len) {
     uint32_t L = le32p(p + off);
-    if (L >= 3 && L <= 4096 && off + 4 + L <= len) {
-      const uint8_t *x = p + off + 4; uint32_t i; int ok = 1;
-      if (x[0] == '$' || x[0] == '%' || x[0] == '~' || x[0] == '?' || x[0] == '!' || x[0] == '@') {
-        for (i = 0; i < L; i++) {
-          uint8_t ch = x[i];
-          if (ch == 0 || ch == 127 || (ch < 32 && ch != '\t' && ch != '\r' && ch != '\n')) { ok = 0; break; }
-        }
-        if (ok && L >= 2 && (isalnum(x[1]) || x[1] == '_')) {
-          nki_add_script_rec(n, (const char *)x, L, slot);
-          off += 4 + (size_t)L;
-          continue;
-        }
+    if (L >= 3 && L <= (1u << 20) && (size_t)L <= len - off - 4) {
+      const uint8_t *x = p + off + 4;
+      if (nki_script_rec_ok(x, L)) {
+        nki_add_script_rec(n, (const char *)x, L, slot);
+        off += 4 + (size_t)L;
+        continue;
       }
     }
     off++;
@@ -4791,9 +4831,23 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
     }
   }
   if (x->nz > 0) {
+    int max_id = -1;
     kf->zone_frames = calloc((size_t)x->nz, sizeof *kf->zone_frames);
-    if (!kf->zone_frames) { ksp_font_free(kf); return 0; }
-    for (i = 0; i < x->nz; i++) kf->zone_frames[i] = x->z[i].frames;
+    kf->zone_ids = malloc((size_t)x->nz * sizeof *kf->zone_ids);
+    if (!kf->zone_frames || !kf->zone_ids) { ksp_font_free(kf); return 0; }
+    for (i = 0; i < x->nz; i++) {
+      kf->zone_frames[i] = x->z[i].frames;
+      kf->zone_ids[i] = x->z[i].id;
+      if (x->z[i].id > max_id) max_id = x->z[i].id;
+    }
+    if (max_id >= 0) {
+      kf->zone_map_n = max_id + 1;
+      kf->zone_map = malloc((size_t)kf->zone_map_n * sizeof *kf->zone_map);
+      if (!kf->zone_map) { ksp_font_free(kf); return 0; }
+      for (i = 0; i < kf->zone_map_n; i++) kf->zone_map[i] = -1;
+      for (i = 0; i < x->nz; i++) if (kf->zone_ids[i] >= 0 && kf->zone_ids[i] < kf->zone_map_n)
+        kf->zone_map[kf->zone_ids[i]] = i;
+    }
     if (nr > 0 && f->shdr) {
       kf->zone_rate = calloc((size_t)x->nz, sizeof *kf->zone_rate);
       if (!kf->zone_rate) { ksp_font_free(kf); return 0; }

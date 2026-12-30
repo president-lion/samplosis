@@ -634,6 +634,72 @@ end on
     assert abs(_freq(x[:, 0], OUT) - 880.0) < 12.0       # find_group selected group 1, not group 0
 
 
+def test_compiled_k5_script_restores_saved_records(lib, tmp_path):
+    """A modern K5 NKI's compiled PAR_SCRIPT chunk carries saved records after the source in a structured
+    block (7 flags, two strings, count, records); they must reach the script, including large records."""
+    n = RATE // 2
+    write_wav(tmp_path / "a.wav", sine(n, 440.0))
+    script = """{ Compiled on test }
+on init
+  declare %map[4] := (-1)
+  declare %big[3000] := (-1)
+  declare $ok := 0
+  make_persistent(%map)
+  make_persistent(%big)
+  make_persistent($ok)
+end on
+on note
+  ignore_event($EVENT_ID)
+  if (%map[0] = 60 and %map[3] = 63 and %big[2999] = 9 and $ok = 7)
+    play_note($EVENT_NOTE, 100, 0, -1)
+  end if
+end on
+"""
+    big = "%big " + " ".join("9" if i == 2999 else "0" for i in range(3000))
+    nki = write_k5_nki(tmp_path / "CompiledRec.nki", name="CompiledRec",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=60, high_key=60, num_frames=n, filename_id=0),
+                               pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"],
+                       raw_script_block=(script, "Desc", "compiled_rec", ["%map 60 61 62 63", big, "$ok 7"]))
+    x = _render(lib, nki, 0, tmp_path, "compiled_rec", secs=0.18,
+                events="midi 144 60 100 0\nmidi 128 60 0 6000\n")
+    assert _rms(x) > 0.02
+    assert abs(_freq(x[int(0.02 * OUT):int(0.12 * OUT), 0], OUT) - 440.0) < 15.0
+
+
+def test_scripted_nki_zone_ids_from_zone_private_block(lib, tmp_path):
+    """Kontakt's persistent zone ids (stored at the end of a K5 zone's private block, not necessarily 0-based)
+    drive get_sample_length, find_zone and $EVENT_PAR_ZONE_ID."""
+    n = RATE
+    write_wav(tmp_path / "a.wav", sine(n, 440.0))
+    zone_id = 119
+    zone_priv = bytes(83) + struct.pack("<I", zone_id)
+    script = """{ Compiled on test }
+on init
+  declare $id
+end on
+on note
+  ignore_event($EVENT_ID)
+  $id := play_note($EVENT_NOTE, 100, 0, -1)
+  wait(1000)
+  if (get_sample_length(119) > 500000 and find_zone("a.wav") = 119 and get_event_par($id, $EVENT_PAR_ZONE_ID) = 119)
+    fade_out($id, 1, 1)
+    play_note(60, 127, 0, -1)
+  end if
+end on
+"""
+    nki = write_k5_nki(tmp_path / "ZoneIds.nki", name="ZoneIds",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=60, high_key=60, num_frames=n, filename_id=0),
+                               pchunk(0x39, loop_array(0)), zone_priv)],
+                       files=["a.wav"], raw_script=script)
+    x = _render(lib, nki, 0, tmp_path, "zone_ids", secs=0.2,
+                events="midi 144 60 100 0\nmidi 128 60 0 8000\n")
+    assert _rms(x[int(0.03 * OUT):int(0.15 * OUT)]) > 0.05
+    assert abs(_freq(x[int(0.03 * OUT):int(0.15 * OUT), 0], OUT) - 440.0) < 15.0
+
+
 def test_scripted_nki_read_persistent_var_during_init(lib, tmp_path):
     """A saved variable record read inside on init is available to later init expressions."""
     libdir = tmp_path / "Library"

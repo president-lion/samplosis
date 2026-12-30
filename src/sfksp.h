@@ -270,6 +270,8 @@ typedef struct KspFont {
   int nzones;
   uint32_t *zone_frames;                /* sample frames of each NKI zone */
   int *zone_rate;                       /* original sample rate of each zone, 0 unknown */
+  int *zone_ids;                        /* Kontakt zone id of each NKI zone */
+  int *zone_map; int zone_map_n;        /* Kontakt zone id -> internal zone index */
   char *patch_dir;                      /* folder of the patch (.nki), slash separated, trailing slash */
   char *library_dir;                    /* library root (above Instruments), slash separated, trailing slash */
   char *rc_dir;                         /* folder containing the resource container, or NULL */

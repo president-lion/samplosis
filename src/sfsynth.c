@@ -203,7 +203,7 @@ typedef struct {
 
 typedef struct {
   int active, started, stopped;
-  int id, key, vel;
+  int id, key, vel, zone_id;
   double offset_us, length_us;
   double tune_semi, vol_gain, pan_sf2;
   double custom[4];               /* $EVENT_PAR_0..3 */
@@ -876,6 +876,10 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     if (gg <= 0) continue;
     at = free_slot(s);
     if (at < 0) break;
+    if (ev->voice_count == 0) {
+      int zi = kf->region_zone ? kf->region_zone[k] : 0;
+      ev->zone_id = (kf->zone_ids && zi >= 0 && zi < kf->nzones) ? kf->zone_ids[zi] : zi;
+    }
     t = &s->sl[at];
     memset(t, 0, sizeof *t);
     t->chan = c; t->key = ev->key; t->vel = ev->vel; t->keydown = 0; t->held = -1; t->rt = 0;
@@ -1203,7 +1207,7 @@ static double event_get_par(ScriptCtx *sc, int ei, int par) {
     case KSP_EVP_NOTE: return ev->key;
     case KSP_EVP_VELOCITY: case KSP_EVP_REL_VELOCITY: return ev->vel;
     case KSP_EVP_MIDI_CHANNEL: return sc->chan;
-    case KSP_EVP_ZONE_ID: return 0.0;
+    case KSP_EVP_ZONE_ID: return ev->zone_id;
     default: return 0.0;
   }
 }
@@ -1993,15 +1997,21 @@ static double host_get_engine_par(void *ctx, int par, int group, int slot, int b
   if (par == KSP_EP_RESONANCE) return sc->group_q[group];
   return 0;
 }
+static int script_zone_index(ScriptCtx *sc, int id) {
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
+  if (!kf || id < 0) return -1;
+  if (kf->zone_map) return id < kf->zone_map_n ? kf->zone_map[id] : -1;
+  return id < kf->nzones ? id : -1;
+}
 static int host_get_sample_length(void *ctx, int zone) {
   ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  int rate;
+  int rate, zi;
   if (!kf || kf->nzones <= 0) return 0;
-  if (zone < 0) zone = 0;
-  if (zone >= kf->nzones) zone = 0;
-  rate = (kf->zone_rate && kf->zone_rate[zone] > 0) ? kf->zone_rate[zone] : (int)(sc->s->rate + 0.5);
-  if (rate <= 0 || kf->zone_frames[zone] == 0) return 0;
-  return (int)((double)kf->zone_frames[zone] * 1000000.0 / (double)rate);
+  zi = script_zone_index(sc, zone);
+  if (zi < 0) return 0;
+  rate = (kf->zone_rate && kf->zone_rate[zi] > 0) ? kf->zone_rate[zi] : (int)(sc->s->rate + 0.5);
+  if (rate <= 0 || kf->zone_frames[zi] == 0) return 0;
+  return (int)((double)kf->zone_frames[zi] * 1000000.0 / (double)rate);
 }
 static int host_zone_slice_start(void *ctx, int zone, int state) {
   (void)ctx; (void)zone; (void)state; return 0;
@@ -2011,16 +2021,20 @@ static int host_num_zones(void *ctx) {
   return kf ? kf->nzones : 0;
 }
 static int script_zone_region(ScriptCtx *sc, int zone) {
-  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int i;
-  if (!kf || zone < 0 || zone >= kf->nzones) return -1;
-  for (i = 0; i < kf->nregions; i++) if (kf->region_zone && kf->region_zone[i] == zone) return i;
+  KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int i, zi;
+  if (!kf) return -1;
+  zi = script_zone_index(sc, zone);
+  if (zi < 0) return -1;
+  for (i = 0; i < kf->nregions; i++) if (kf->region_zone && kf->region_zone[i] == zi) return i;
   return -1;
 }
 static int host_zone_get_par(void *ctx, int zone, int par) {
   ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  int ri; const SmpSfRegion *r;
-  if (!kf || zone < 0 || zone >= kf->nzones || par < 0 || par >= KSP_ZP_COUNT) return 0;
-  if (sc->zone_ov) { int v = sc->zone_ov[zone * KSP_ZP_COUNT + par]; if (v >= 0) return v; }
+  int ri, zi; const SmpSfRegion *r;
+  if (!kf || par < 0 || par >= KSP_ZP_COUNT) return 0;
+  zi = script_zone_index(sc, zone);
+  if (zi < 0) return 0;
+  if (sc->zone_ov) { int v = sc->zone_ov[zi * KSP_ZP_COUNT + par]; if (v >= 0) return v; }
   ri = script_zone_region(sc, zone); if (ri < 0) return 0;
   r = &kf->regions[ri];
   switch (par) {
@@ -2047,8 +2061,11 @@ static int host_zone_get_par(void *ctx, int zone, int par) {
 }
 static void host_zone_set_par(void *ctx, int zone, int par, int value) {
   ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
-  if (!kf || !sc->zone_ov || zone < 0 || zone >= kf->nzones || par < 0 || par >= KSP_ZP_COUNT) return;
-  sc->zone_ov[zone * KSP_ZP_COUNT + par] = value;
+  int zi;
+  if (!kf || !sc->zone_ov || par < 0 || par >= KSP_ZP_COUNT) return;
+  zi = script_zone_index(sc, zone);
+  if (zi < 0) return;
+  sc->zone_ov[zi * KSP_ZP_COUNT + par] = value;
 }
 static const char *host_zone_sample(void *ctx, int zone, int which) {
   ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL;
@@ -2069,8 +2086,9 @@ static int host_find_zone(void *ctx, const char *name) {
   ScriptCtx *sc = (ScriptCtx *)ctx; KspFont *kf = sc->s->cur ? (KspFont *)sc->s->cur->ksp : NULL; int z;
   if (!kf || !name || !name[0]) return -1;
   for (z = 0; z < kf->nzones; z++) {
-    const char *s = host_zone_sample(sc, z, KSP_FILE_NAME);
-    if (s && !_stricmp(s, name)) return z;
+    int zid = kf->zone_ids ? kf->zone_ids[z] : z;
+    const char *s = host_zone_sample(sc, zid, KSP_FILE_NAME);
+    if (s && !_stricmp(s, name)) return zid;
   }
   return -1;
 }

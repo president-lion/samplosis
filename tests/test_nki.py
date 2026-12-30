@@ -537,7 +537,8 @@ def preset_note(lib, f, preset, key, vel=100, n=24000):
 
 
 def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=False, compressed=True, prog_vol=1.0,
-                 stream_table=None, script=None, banked=False, raw_script=None, raw_records=(), raw_scripts=()):
+                 stream_table=None, script=None, banked=False, raw_script=None, raw_records=(), raw_scripts=(),
+                 raw_script_block=None):
     """groups: (group chunks children bytes, group public); zones: (group_index, public, children); files: paths.
     stream_table (65536 bytes) encrypts the compressed subtree stream with the library's resource table.
     script: embedded KSP source text (in a synthetic PAR_SCRIPT-like chunk). banked: wrap the program in a
@@ -547,8 +548,10 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
     for i, (gp, children_xml) in enumerate(groups):
         g_chunks.append(structured(0x96, gp, b"", children_xml))
     z_chunks = []
-    for gi, zp, children in zones:
-        z_chunks.append((gi, structured(0x9C, zp, b"", children)))
+    for zi in zones:
+        gi, zp, children = zi[:3]
+        zpriv = zi[3] if len(zi) > 3 else b""
+        z_chunks.append((gi, structured(0x9C, zp, zpriv, children)))
     prog_children = pchunk(0x33, array(g_chunks)) + pchunk(0x34, array(z_chunks, ref=True))
     if raw_script is not None:
         rb = raw_script.encode("utf-8") if isinstance(raw_script, str) else raw_script
@@ -561,6 +564,17 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
     for src, recs in raw_scripts:
         rb = src.encode("utf-8") if isinstance(src, str) else src
         extra = b""
+        for rec in recs:
+            r = rec.encode("utf-8") if isinstance(rec, str) else rec
+            extra += u32(len(r)) + r
+        pub = b"\x60\x00" + u32(len(rb)) + rb + extra
+        prog_children += pchunk(0x06, b"\x00" + pub)
+    if raw_script_block is not None:
+        src, desc, title, recs = raw_script_block
+        rb = src.encode("utf-8") if isinstance(src, str) else src
+        db = desc.encode("utf-8") if isinstance(desc, str) else desc
+        tb = title.encode("utf-8") if isinstance(title, str) else title
+        extra = bytes(7) + u32(len(db)) + db + u32(len(tb)) + tb + u32(len(recs))
         for rec in recs:
             r = rec.encode("utf-8") if isinstance(rec, str) else rec
             extra += u32(len(r)) + r
