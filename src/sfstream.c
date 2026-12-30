@@ -150,6 +150,7 @@ struct SfStream {
   int nbusy;
   uint8_t *pool;                         /* the heap buffer for wide layouts, made the first time one is read */
   float *revbuf;                         /* one ring-sized float scratch for reversing completed reads */
+  float *xpool; LONG *xused;             /* crossfade start-segment buffers (streaming loop crossfade) */
   ULONGLONG last_sweep;                  /* when idle rings were last looked at */
   int leak;                              /* a cancelled read never finished: the memory it writes is never freed */
   SfMsg q[QN];
@@ -165,6 +166,20 @@ struct SfStream {
 
 SfSlot *sfs_slot(SfStream *st, int i) { return &st->slot[i]; }
 float *sfs_ring(SfStream *st, int i) { return st->rings + (size_t)i * SF_RING; }
+float *sfs_xf_get(SfStream *st) {
+  int i;
+  if (!st || !st->xpool || !st->xused) return NULL;
+  for (i = 0; i < SF_XF_POOL; i++)
+    if (InterlockedCompareExchange(&st->xused[i], 1, 0) == 0) return st->xpool + (size_t)i * SF_XF_MAX;
+  return NULL;
+}
+void sfs_xf_free(SfStream *st, float *p) {
+  int i;
+  if (!st || !st->xpool || !p || !st->xused) return;
+  if (p < st->xpool || p >= st->xpool + (size_t)SF_XF_POOL * SF_XF_MAX) return;
+  i = (int)((p - st->xpool) / SF_XF_MAX);
+  if ((size_t)i < SF_XF_POOL) InterlockedExchange(&st->xused[i], 0);
+}
 void sfs_wake(SfStream *st) { SetEvent(st->wake); }
 void sfs_pause(SfStream *st, int on) { InterlockedExchange(&st->paused, on ? 1 : 0); }
 
@@ -226,7 +241,7 @@ static int pairable(const Rec *a, const Rec *b) {
     return 0;
   return a->m.p0 == b->m.p0 && a->m.end == b->m.end && a->m.ls == b->m.ls && a->m.le == b->m.le &&
          a->m.loopy == b->m.loopy && a->m.alt == b->m.alt && a->m.loop_count == b->m.loop_count &&
-         a->m.hf == b->m.hf && a->m.t0 == b->m.t0 && a->m.t1 == b->m.t1 && a->fill == b->fill;
+         a->m.xf == b->m.xf && a->m.hf == b->m.hf && a->m.t0 == b->m.t0 && a->m.t1 == b->m.t1 && a->fill == b->fill;
 }
 
 static void drain(SfStream *st) {
@@ -274,7 +289,7 @@ static int64_t run_at(const Rec *r, int64_t p, int64_t *s, int *back) {
   }
   if (!r->m.loopy || p < le) { *s = p; return (r->m.loopy ? le : end) - p; }
   if (alt) {
-    int64_t P = 2 * (L - 1), stop = sf_path_stop(ls, le, 1, r->rel, 1, r->m.loop_count), off;
+    int64_t P = 2 * (L - 1), stop = sf_path_stop(ls, le, 1, r->rel, 1, r->m.loop_count, 0), off;
     if (stop != INT64_MAX && p >= stop) {
       int64_t m = le + (p - stop);
       *s = m;
@@ -290,11 +305,13 @@ static int64_t run_at(const Rec *r, int64_t p, int64_t *s, int *back) {
     return P - off;
   }
   {
-    int64_t stop = sf_path_stop(ls, le, 1, r->rel, 0, r->m.loop_count);
+    int64_t xf = (r->m.xf > 0 && (int64_t)r->m.xf < L) ? (int64_t)r->m.xf : 0;
+    int64_t span = L - xf;
+    int64_t stop = sf_path_stop(ls, le, 1, r->rel, 0, r->m.loop_count, xf);
     if (stop != INT64_MAX && p >= stop) { *s = p - (stop - le); return *s < end ? end - *s : 0; }
     {
-      int64_t k = (p - le) % L, n = L - k;
-      *s = ls + k;
+      int64_t k = (p - le) % span, n = span - k;
+      *s = ls + xf + k;
       if (stop != INT64_MAX && p + n > stop) n = stop - p;
       return n;
     }
@@ -343,7 +360,7 @@ static int prep(SfStream *st, int i) {
   rl = InterlockedCompareExchange(&sl->rel, 0, 0);
   if (sl->live != g) { drop(st, r); return 0; }   /* rel may belong to a newer voice: read it while g still lives */
   if (rl >= 0 && r->rel < 0 && r->m.loopy) {        /* let go: the path goes on to the end from that lap */
-    int64_t b = sf_path_stop(r->m.ls, r->m.le, 1, rl, r->m.alt, r->m.loop_count);
+    int64_t b = sf_path_stop(r->m.ls, r->m.le, 1, rl, r->m.alt, r->m.loop_count, r->m.xf);
     r->rel = rl;
     if (r->fill > b) r->fill = b;
     nd = sl->need;
@@ -353,7 +370,7 @@ static int prep(SfStream *st, int i) {
   if (SF_TAGGEN(nd) != (g & 0x7FFFFF)) return 0;
   r->need = SF_VAL(nd);
   if (r->fill < r->need) r->fill = r->need;         /* the voice ran ahead (an underrun): skip forward */
-  r->total = sf_path_total((int64_t)r->m.end, r->m.ls, r->m.le, r->m.loopy, r->rel, r->m.alt, r->m.loop_count);
+  r->total = sf_path_total((int64_t)r->m.end, r->m.ls, r->m.le, r->m.loopy, r->rel, r->m.alt, r->m.loop_count, r->m.xf);
   if (r->fill >= r->total) { publish(st, r); return 0; }
   r->limit = r->need + SF_RING - 1;
   if (r->limit > r->total) r->limit = r->total;
@@ -404,7 +421,7 @@ static int issue(SfStream *st, Rec *r, int64_t upto) {
     wrap = SF_RING - (r->ifill & SF_RMASK);
     if (n > wrap) n = wrap;
     if (r->m.rev) {
-      int64_t mapped = sf_path_frame(r->ifill, r->m.ls, r->m.le, r->m.loopy, r->rel, 0, 0);
+      int64_t mapped = sf_path_frame(r->ifill, r->m.ls, r->m.le, r->m.loopy, r->rel, 0, 0, 0);
       s = (int64_t)r->m.rev_end - mapped - n;
     } else if (back) {
       s += nfull - n;                        /* the first n frames of a descending run are its highest frames */
@@ -667,10 +684,13 @@ SfStream *sfs_new(int nslots) {
   st->act = (int *)calloc((size_t)nslots, sizeof *st->act);
   st->rings = (float *)VirtualAlloc(NULL, (SIZE_T)nslots * SF_RING * sizeof(float), MEM_RESERVE, PAGE_READWRITE);
   st->revbuf = (float *)malloc(sizeof(float) * SF_RING);
+  st->xpool = (float *)malloc(sizeof(float) * SF_XF_MAX * SF_XF_POOL);
+  st->xused = (LONG *)calloc(SF_XF_POOL, sizeof *st->xused);
   st->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
   st->idle = CreateEventW(NULL, FALSE, FALSE, NULL);
   for (i = 0; i < NIO; i++) st->io[i].o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-  if (!st->slot || !st->rec || !st->act || !st->rings || !st->revbuf || !st->wake || !st->idle) { sfs_free(st); return NULL; }
+  if (!st->slot || !st->rec || !st->act || !st->rings || !st->revbuf || !st->xpool || !st->xused ||
+      !st->wake || !st->idle) { sfs_free(st); return NULL; }
   for (i = 0; i < NIO; i++) if (!st->io[i].o.hEvent) { sfs_free(st); return NULL; }
   for (i = 0; i < nslots; i++) { st->slot[i].rel = -1; st->rec[i].lead = st->rec[i].led = -1; st->rec[i].pend = -1; }
   st->thread = CreateThread(NULL, 256 * 1024, streamer, st, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -696,6 +716,7 @@ void sfs_free(SfStream *st) {
       drop(st, r);
     }
   }
+  free(st->xpool); free(st->xused);
   if (st->leak) return;                            /* a read may still write into the rings: they stay */
   if (st->rings) VirtualFree(st->rings, 0, MEM_RELEASE);
   if (st->wake) CloseHandle(st->wake);

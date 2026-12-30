@@ -10,6 +10,8 @@
 #define SF_RING 16384                    /* frames per voice ring (power of two): 64 KB of mono float */
 #define SF_RMASK (SF_RING - 1)
 #define SF_UFADE 64                      /* samples of fade out and back in around an underrun */
+#define SF_XF_MAX 8192                   /* largest streaming loop crossfade kept per voice */
+#define SF_XF_POOL 16                    /* concurrent streaming crossfade voices per streamer */
 
 /* need and filled: a voice generation and a "released" bit packed with a path frame count */
 #define SF_TAG(g, rel) (((LONG64)((g) & 0x7FFFFF) << 41) | ((LONG64)((rel) ? 1 : 0) << 40))
@@ -39,15 +41,18 @@ typedef struct SfMsg {
   int loopy;                             /* the voice loops (sample mode 1 or 3, with a loop) */
   int alt;                               /* alternating (ping-pong) loop */
   uint32_t loop_count;                   /* 0 infinite, else number of repeats */
+  uint32_t xf;                           /* loop crossfade length in frames */
   int rev;                               /* play backwards from rev_end-1 down to rev_start: path p is sample frame rev_end-1-p */
   uint32_t rev_start, rev_end;
   LONG speed;                            /* sample frames per second, estimated at the start */
 } SfMsg;
 
 /* The path coordinate where looping stops (loops continue to the sample end after it), or INT64_MAX when the
-   loop is infinite. Standard loops count repeated forward blocks of L after le; alternating loops count ping-pong
-   periods 2*(L-1) anchored at ls. rel is the completed-laps count given when a loop-until-release lets go. */
-static __inline int64_t sf_path_stop(int64_t ls, int64_t le, int loopy, int64_t rel, int alt, int64_t count) {
+   loop is infinite. Standard loops count repeated forward blocks of L-xf after le; alternating loops count
+   ping-pong periods 2*(L-1) anchored at ls. rel is the completed-laps count given when a loop-until-release
+   lets go. */
+static __inline int64_t sf_path_stop(int64_t ls, int64_t le, int loopy, int64_t rel, int alt, int64_t count,
+                                     int64_t xf) {
   int64_t L = le - ls;
   if (!loopy || L <= 0) return INT64_MAX;
   if (alt && L > 1) {
@@ -56,10 +61,11 @@ static __inline int64_t sf_path_stop(int64_t ls, int64_t le, int loopy, int64_t 
     if (rel >= 0 && (periods < 0 || rel + 1 < periods)) periods = rel + 1;
     return periods < 0 ? INT64_MAX : ls + periods * P;
   } else {
-    int64_t blocks = -1;
+    int64_t blocks = -1, span = L;
+    if (xf > 0 && xf < L) span = L - xf;
     if (count > 0) blocks = count;
     if (rel >= 0 && (blocks < 0 || rel < blocks)) blocks = rel;
-    return blocks < 0 ? INT64_MAX : le + blocks * L;
+    return blocks < 0 ? INT64_MAX : le + blocks * span;
   }
 }
 
@@ -67,10 +73,10 @@ static __inline int64_t sf_path_stop(int64_t ls, int64_t le, int loopy, int64_t 
    end, then round the loop (forever, or until a loop count or the laps given by rel when a loop-until-release lets
    go, then on to the end). The voice and the streamer both map path frames with this, so they always agree. */
 static __inline int64_t sf_path_frame(int64_t p, int64_t ls, int64_t le, int loopy, int64_t rel, int alt,
-                                      int64_t count) {
+                                      int64_t count, int64_t xf) {
   int64_t L = le - ls, stop;
   if (!loopy || L <= 0 || p < le) return p;
-  stop = sf_path_stop(ls, le, 1, rel, alt, count);
+  stop = sf_path_stop(ls, le, 1, rel, alt, count, xf);
   if (alt && L > 1) {
     int64_t P = 2 * (L - 1), off;
     if (stop != INT64_MAX && p >= stop) return le + (p - stop);
@@ -79,17 +85,20 @@ static __inline int64_t sf_path_frame(int64_t p, int64_t ls, int64_t le, int loo
     return ls + (off <= L - 1 ? off : P - off);
   }
   if (stop != INT64_MAX && p >= stop) return p - (stop - le);
+  if (xf > 0 && xf < L) {
+    int64_t span = L - xf;
+    return ls + xf + (p - le) % span;
+  }
   return ls + (p - le) % L;
 }
 
 /* Number of path frames a looped voice will play at most, or INT64_MAX when infinite. */
 static __inline int64_t sf_path_total(int64_t end, int64_t ls, int64_t le, int loopy, int64_t rel, int alt,
-                                      int64_t count) {
+                                      int64_t count, int64_t xf) {
   int64_t stop;
   if (!loopy) return end;
-  stop = sf_path_stop(ls, le, loopy, rel, alt, count);
+  stop = sf_path_stop(ls, le, loopy, rel, alt, count, xf);
   if (stop == INT64_MAX) return INT64_MAX;
-  if (alt && le - ls > 1) return stop + (end - le);
   return stop + (end - le);
 }
 
@@ -98,6 +107,8 @@ SfStream *sfs_new(int nslots);           /* main thread: starts the thread; NULL
 void sfs_free(SfStream *st);             /* main thread, while no audio thread runs: stops it, releases its holds */
 SfSlot *sfs_slot(SfStream *st, int i);
 float *sfs_ring(SfStream *st, int i);    /* the slot's ring (committed by the streamer before it writes to it) */
+float *sfs_xf_get(SfStream *st);         /* audio thread: a crossfade frame buffer from the pool, or NULL */
+void sfs_xf_free(SfStream *st, float *p);
 int sfs_push(SfStream *st, const SfMsg *m);   /* audio thread: 1 queued, 0 full (the caller keeps its hold) */
 void sfs_wake(SfStream *st);             /* audio thread: a block was played */
 void sfs_sync(SfStream *st);             /* offline and main thread: returns after a whole pass that tops every ring

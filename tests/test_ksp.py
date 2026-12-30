@@ -3824,6 +3824,43 @@ end on
     assert _rms(outside) < 0.002                  # outside the user zone's key range
 
 
+def test_ksp_normal_zone_set_loop_par_overrides_played_voices(lib, tmp_path):
+    """set_loop_par on a normal zone changes the loop heard from play_note: loop length and count apply, and
+    get_loop_par reports the edited values."""
+    n = 2000
+    script = """{ Compiled on test }
+on init
+  declare $z
+  declare $ok := 0
+  $z := get_zone_id(0)
+  set_loop_par($z,0,$LOOP_PAR_MODE,1)
+  set_loop_par($z,0,$LOOP_PAR_START,0)
+  set_loop_par($z,0,$LOOP_PAR_LENGTH,1000)
+  set_loop_par($z,0,$LOOP_PAR_COUNT,2)
+  if (get_loop_par($z,0,$LOOP_PAR_MODE) = 1 and get_loop_par($z,0,$LOOP_PAR_LENGTH) = 1000 and get_loop_par($z,0,$LOOP_PAR_COUNT) = 2)
+    $ok := 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 1)
+    play_note($EVENT_NOTE,$EVENT_VELOCITY,0,-1)
+  end if
+end on
+"""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "LoopPar.nki", name="LoopPar", groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(1, 0, n)))],
+                       files=["a.wav"], script=script)
+    x = _render(lib, nki, 0, tmp_path, "loop_par", secs=0.35, events="midi 144 60 100 0\n")
+    assert _rms(x[:int(0.05 * OUT)]) > 0.01
+    assert _rms(x[int(0.2 * OUT):]) < 0.002
+
+
 def test_ksp_user_zone_alternating_loop_reverses_direction(lib, tmp_path):
     """A user zone loop mode 2/4 plays its loop forward then backward instead of wrapping like a sawtooth."""
     u = tmp_path / "ramp.wav"

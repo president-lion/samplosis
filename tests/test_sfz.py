@@ -351,6 +351,38 @@ def test_sfz_streaming_alternating_loop_and_loop_count(lib, tmp_path):
         lib.smp_sf_test_whole(0)
 
 
+def test_sfz_streaming_loop_crossfade_matches_whole(lib, tmp_path):
+    """A loop crossfade on a streamed sample blends the loop tail with the loop start just like the whole-held
+    reference and keeps the loop length consistent across the wrap."""
+    n = RATE
+    ls, le = int(RATE * 0.3), int(RATE * 0.6)
+    wave = np.full(n, 0.4)
+    wave[ls:le] = np.linspace(0.4, -0.4, le - ls)
+    write_wav(tmp_path / "ramp.wav", wave)
+    sfz = write_sfz(tmp_path / "xfstream.sfz",
+                    "<region> sample=ramp.wav key=60 pitch_keycenter=60 loop_mode=loop_continuous "
+                    "loop_start=%d loop_end=%d loop_crossfade=0.05\n" % (ls, le))
+    frames = OUT * 2
+    try:
+        lib.smp_sf_test_whole(1)
+        f = opened(lib, sfz)
+        try:
+            ref, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        lib.smp_sf_test_whole(0)
+        f = opened(lib, sfz)
+        try:
+            got, _ = note(lib, f, 60, n=frames)
+        finally:
+            lib.smp_sf_close(f)
+        late = got[int(0.8 * OUT):int(1.8 * OUT), 0]
+        assert float(np.max(np.abs(np.diff(late)))) < 0.02
+        assert float(np.sqrt(np.mean((ref - got) ** 2))) < rms(ref) * 0.01
+    finally:
+        lib.smp_sf_test_whole(0)
+
+
 def test_sfz_loop_tuning_shifts_pitch_inside_loop(lib, tmp_path):
     """loop_tuning in cents retunes the pitch once playback is inside the loop area."""
     n = RATE // 2

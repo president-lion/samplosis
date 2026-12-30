@@ -606,7 +606,7 @@ static void control(SmpSfVoice *v) {
   if (v->looping && v->reg && v->reg->cond.loop_tuning != 0 && v->le > v->ls && v->pos >= (double)v->ls) {
     int in_loop = 1;
     if (v->reg->cond.loop_count > 0) {
-      int64_t stop = sf_path_stop(v->ls, v->le, 1, v->rel_w, v->alt_loop, v->reg->cond.loop_count);
+      int64_t stop = sf_path_stop(v->ls, v->le, 1, v->rel_w, v->alt_loop, v->reg->cond.loop_count, v->xf);
       if (v->streaming) {
         int64_t pth = (int64_t)v->pos + v->laps * v->L;
         if (stop != INT64_MAX && pth >= stop) in_loop = 0;
@@ -708,6 +708,7 @@ static double cond_gain(const SmpSfRegion *r, int key, int vel, double held) {
 static void end_voice(SmpSfVoice *v) {
   if (!v->live) return;
   v->live = 0;
+  if (v->xbuf) { sfs_xf_free(v->sfs, v->xbuf); v->xbuf = NULL; }
   if (v->ss) InterlockedExchange(&v->ss->live, 0);   /* the streamer lets go of its hold on its next pass */
   smp_sf_pcm_release(v->font, v->sample);     /* exactly once per successful start */
 }
@@ -726,6 +727,7 @@ static void stream_start(SmpSfVoice *v, SfStream *st, int slot, const void *stre
   m.loopy = v->loopy;
   m.alt = v->alt_loop;
   m.loop_count = v->reg && v->reg->cond.loop_count > 0 ? v->reg->cond.loop_count : 0;
+  m.xf = v->xf;
   m.rev = v->rev; m.rev_start = (uint32_t)v->rev_start; m.rev_end = (uint32_t)v->rev_end;
   if (v->rev) { m.p0 = 0; m.t0 = m.t1 = 0; }
   {                                            /* sample frames per second, from the pitch at the start */
@@ -827,16 +829,26 @@ int smp_sfv_start(SmpSfVoice *v, SmpFont *f, const SmpSfRegion *r, int key, int 
   v->rel_w = -1; v->ug = 1;
   if (v->rev) v->streaming = vw.stream && end > (int64_t)v->hf;
   v->alt_loop = r->cond.alt_loop && v->looping && !v->rev && (v->le - v->ls) > 1;
-  if (v->streaming && v->alt_loop) v->L = 2 * (v->L - 1);
-  v->xf = 0;
-  if (v->looping && !v->alt_loop && !v->rev && !v->streaming && v->le - v->ls > 2) {
+  v->sfs = st;
+  v->xf = 0; v->xbuf = NULL; v->xcopied = 0;
+  if (v->looping && !v->alt_loop && !v->rev && v->le - v->ls > 2 &&
+      (!v->streaming || (st && start <= v->ls))) {
     double xf = r->cond.loop_xfade_frames ? (double)r->cond.loop_xfade_frames
                                           : (double)r->cond.loop_xfade * v->srate;
     int64_t maxxf = (v->le - v->ls) / 2;
     if (maxxf < 1) maxxf = 1;
+    if (v->streaming && maxxf > SF_XF_MAX) maxxf = SF_XF_MAX;
     if (xf > (double)maxxf) xf = (double)maxxf;
-    if (xf > 0.5) v->xf = (uint32_t)(xf + 0.5);
+    if (xf > 0.5) {
+      uint32_t frames = (uint32_t)(xf + 0.5);
+      if (v->streaming) {
+        v->xbuf = sfs_xf_get(st);
+        if (v->xbuf) v->xf = frames;
+      } else v->xf = frames;
+    }
   }
+  if (v->streaming && v->alt_loop) v->L = 2 * (v->L - 1);
+  else if (v->streaming && v->xf) v->L = v->L - v->xf;
   v->live = 1;
   v->cond_gain = cond_gain(r, v->key, v->vel, held);
   {
@@ -1015,7 +1027,7 @@ static __inline float frame_stream(const SmpSfVoice *v, int64_t i, int *dry) {
     int64_t m;
     if (i < 0 || (i >= v->end && !v->loopy)) return 0;
     p = i + v->laps * v->L;
-    m = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w, 0, 0);
+    m = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w, 0, 0, 0);
     if (m < 0 || m >= v->end) return 0;
     s = v->rev_end - 1 - m;
     if (s < v->rev_start || s >= v->rev_end) return 0;
@@ -1026,7 +1038,8 @@ static __inline float frame_stream(const SmpSfVoice *v, int64_t i, int *dry) {
   }
   {
     uint32_t lc = v->reg ? v->reg->cond.loop_count : 0;
-    p = i + v->laps * v->L; s = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w, v->alt_loop, lc);
+    p = i + v->laps * v->L;
+    s = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w, v->alt_loop, lc, v->xf);
   }
   if (s >= v->end) return 0;
   if (s < v->hf) return v->is_float ? ((const float *)v->data)[s] : ((const int16_t *)v->data)[s] * (1.0f / 32768.0f);
@@ -1041,8 +1054,20 @@ static __inline float frame_stream(const SmpSfVoice *v, int64_t i, int *dry) {
 static __inline int ring_short(const SmpSfVoice *v, int64_t i) {
   int64_t p = i + v->laps * v->L, s;
   uint32_t lc = v->reg ? v->reg->cond.loop_count : 0;
-  s = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w, v->alt_loop, lc);
+  s = sf_path_frame(p, v->ls, v->le, v->loopy, v->rel_w, v->alt_loop, lc, v->xf);
   return s >= v->hf && s < v->end && !(s >= v->t0 && s < v->t1) && p >= v->avail;
+}
+/* streaming loop crossfade: blend the loop tail with the copied loop-start segment while a frame is in the tail */
+static __inline float frame_stream_xf(const SmpSfVoice *v, int64_t i, int *dry) {
+  float a = frame_stream(v, i, dry);
+  if (v->xbuf && v->xcopied && v->xf && v->looping && !v->rev &&
+      i >= (int64_t)v->le - (int64_t)v->xf && i < v->le) {
+    int64_t q = i - ((int64_t)v->le - (int64_t)v->xf);
+    double t = (double)(q + 1) / (double)v->xf;
+    float b = q >= 0 && q < (int64_t)v->xf ? v->xbuf[q] : 0.0f;
+    return (float)(a * (1.0 - t) + b * t);
+  }
+  return a;
 }
 
 /* the ring won't have every frame the next m samples and SF_UFADE more need (at most a quarter ring): fade out now. The ring fills in path
@@ -1163,10 +1188,21 @@ static int run_ring(SmpSfVoice *v, float *l, float *r, float *rev, float *cho, i
    output is the same as run_i16's. */
 static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho, int m) {
   int i, short_ahead;
-  int special = v->alt_loop || (v->reg && v->reg->cond.loop_count > 0);
+  int special = v->alt_loop || v->xf || (v->reg && v->reg->cond.loop_count > 0);
   int64_t hend = v->hf < v->end ? v->hf : v->end;   /* head frames the voice can play */
   read_avail(v);
   if (!v->fed && v->avail > v->fed0) v->fed = 1;
+  if (v->xbuf && !v->xcopied && v->xf && v->laps == 0 && v->pos <= (double)v->ls &&
+      v->avail >= (int64_t)v->ls + (int64_t)v->xf) {
+    uint32_t k; int ok = 1;
+    for (k = 0; k < v->xf; k++) {
+      int dry2 = 0;
+      float f = frame_stream(v, (int64_t)v->ls + (int64_t)k, &dry2);
+      if (dry2) { ok = 0; break; }
+      v->xbuf[k] = f;
+    }
+    if (ok) v->xcopied = 1;
+  }
   short_ahead = ahead_short(v, m);
   if (!short_ahead && v->ug == 1 && !v->rev && !special) {
     /* Most stretches lie wholly in the head or wholly in the ring, with no loop joint in them (then no lap can end
@@ -1199,8 +1235,8 @@ static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho,
       int64_t q = i0 - 1 + v->laps * v->L;
       x0 = v->ring[q & SF_RMASK]; x1 = v->ring[(q + 1) & SF_RMASK]; x2 = v->ring[(q + 2) & SF_RMASK]; x3 = v->ring[(q + 3) & SF_RMASK];
     } else {
-      x0 = frame_stream(v, i0 - 1, &dry); x1 = frame_stream(v, i0, &dry); x2 = frame_stream(v, i0 + 1, &dry);
-      x3 = frame_stream(v, i0 + 2, &dry);
+      x0 = frame_stream_xf(v, i0 - 1, &dry); x1 = frame_stream_xf(v, i0, &dry);
+      x2 = frame_stream_xf(v, i0 + 1, &dry); x3 = frame_stream_xf(v, i0 + 2, &dry);
     }
     {                                   /* the interpolation, the gains and the step, as in run_i16 */
       float t = (float)(v->pos - (double)i0);
@@ -1234,6 +1270,15 @@ static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho,
             v->laps += (int64_t)k;
             v->looped = 1;
           }
+        } else if (v->xf) {
+          double start = (double)v->ls + (double)v->xf;
+          double span = (double)v->le - start;
+          if (span > 0 && v->pos >= (double)v->le) {
+            double k = floor((v->pos - start) / span);
+            v->pos -= span * k;
+            v->laps += (int64_t)k;
+            v->looped = 1;
+          }
         } else if (v->pos >= (double)v->le) {
           double k = floor((v->pos - v->ls) / (double)(v->le - v->ls));
           v->pos -= (double)(v->le - v->ls) * k;
@@ -1242,7 +1287,8 @@ static int run_stream(SmpSfVoice *v, float *l, float *r, float *rev, float *cho,
         }
         if (special) {
           uint32_t lc = v->reg ? v->reg->cond.loop_count : 0;
-          int64_t total = sf_path_total((int64_t)v->end, (int64_t)v->ls, (int64_t)v->le, 1, v->rel_w, v->alt_loop, lc);
+          int64_t total = sf_path_total((int64_t)v->end, (int64_t)v->ls, (int64_t)v->le, 1, v->rel_w,
+                                        v->alt_loop, lc, v->xf);
           int64_t pth = (int64_t)v->pos + v->laps * v->L;
           if (total != INT64_MAX && pth >= total) return 0;
         }
