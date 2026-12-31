@@ -1,5 +1,6 @@
 """KSP script runtime: compiling and running KSP, snapshot state, and script-driven NKI presets."""
 import ctypes
+import json
 import struct
 
 import numpy as np
@@ -936,7 +937,7 @@ end on
 """
 
 
-def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None, wave=None):
+def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None, wave=None, prog_priv=b""):
     libdir = tmp_path / "Library"
     inst = libdir / "Instruments"
     inst.mkdir(parents=True, exist_ok=True)
@@ -951,7 +952,7 @@ def _simple_scripted_nki(tmp_path, name, script, stereo=False, n=None, wave=None
                         groups=[(group_pub("G0"), b"")],
                         zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
                                             num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
-                        files=["a.wav"], script=script)
+                        files=["a.wav"], script=script, prog_priv=prog_priv)
 
 
 FX_DELAY_SCRIPT = """{ Compiled on test }
@@ -2686,21 +2687,34 @@ def _nkr_entry(name, off, typ):
     return struct.pack("<HIH", 8 + 2 * (len(name) + 1), off, typ) + _nkr_utf16z(name)
 
 
-def write_nkr(path, nka=None, irs=None):
-    """Build a small .nkr resource container: generic Resources/data/*.nka files and raw IR samples."""
+def write_nkr(path, nka=None, irs=None, views=None):
+    """Build a small .nkr resource container: generic Resources/data/*.nka files, raw IR samples, and
+    Resources/performance_view/*.nckp performance views."""
     nka = nka or {}
     irs = irs or {}
+    views = views or {}
     names_data = list(nka)
     names_ir = list(irs)
+    names_view = list(views)
     root_size = _nkr_table_size(["Resources"])
     res_off = root_size
-    res_size = _nkr_table_size(["data", "ir_samples"])
-    data_off = res_off + res_size
+    subdirs = ["data", "ir_samples"] + (["performance_view"] if views else [])
+    res_size = _nkr_table_size(subdirs)
+    cur_off = res_off + res_size
+    data_off = cur_off
     data_size = _nkr_table_size(names_data) if names_data else 0x16
-    ir_off = data_off + data_size
+    cur_off += data_size
+    ir_off = cur_off
     ir_size = _nkr_table_size(names_ir) if names_ir else 0x16
-    payload_off = ir_off + ir_size
-    data_pay, ir_pay = {}, {}
+    cur_off += ir_size
+    if views:
+        view_off = cur_off
+        view_size = _nkr_table_size(names_view) if names_view else 0x16
+        cur_off += view_size
+    else:
+        view_off = view_size = 0
+    payload_off = cur_off
+    data_pay, ir_pay, view_pay = {}, {}, {}
     cur = payload_off
     for nm, content in nka.items():
         data_pay[nm] = cur
@@ -2708,11 +2722,19 @@ def write_nkr(path, nka=None, irs=None):
     for nm, content in irs.items():
         ir_pay[nm] = cur
         cur += 0x1f + len(content)
+    for nm, content in views.items():
+        view_pay[nm] = cur
+        cur += 0x16 + len(content)
     out = bytearray()
     out += _nkr_header(1) + _nkr_entry("Resources", res_off, 1)
-    out += _nkr_header(2) + _nkr_entry("data", data_off, 1) + _nkr_entry("ir_samples", ir_off, 1)
+    folder_entries = [_nkr_entry("data", data_off, 1), _nkr_entry("ir_samples", ir_off, 1)]
+    if views:
+        folder_entries.append(_nkr_entry("performance_view", view_off, 1))
+    out += _nkr_header(len(folder_entries)) + b"".join(folder_entries)
     out += _nkr_header(len(names_data)) + b"".join(_nkr_entry(n, data_pay[n], 4) for n in names_data)
     out += _nkr_header(len(names_ir)) + b"".join(_nkr_entry(n, ir_pay[n] ^ 0x1f4e0c8d, 2) for n in names_ir)
+    if views:
+        out += _nkr_header(len(names_view)) + b"".join(_nkr_entry(n, view_pay[n], 4) for n in names_view)
     assert len(out) == payload_off
     for nm, content in nka.items():
         out += struct.pack("<IHIIQ", 0x2ae905fa, 0x111, 0, 0xff, len(content)) + content
@@ -2720,6 +2742,8 @@ def write_nkr(path, nka=None, irs=None):
         hdr = struct.pack("<IHIIIB", 0x16ccf80a, 0x110, 0, 0xff, 1, 0) + struct.pack("<I", len(content))
         hdr += b"\0" * (0x1f - len(hdr))
         out += hdr + content
+    for nm, content in views.items():
+        out += struct.pack("<IHIIQ", 0x2ae905fa, 0x111, 0, 0xff, len(content)) + content
     path.write_bytes(bytes(out))
     return path
 
@@ -2864,6 +2888,70 @@ end on
     assert corr > 0.9, corr
 
 
+def _ui_cc_prog_priv(entries):
+    """Program private block records mapping MIDI-learned CCs to script UI widgets."""
+    body = b""
+    for kind, slot, index, cc in entries:
+        name = ("pts_script_%s_%d_%d" % (kind, slot, index)).encode()
+        rec = bytes([0x71, 0, 1, 0, 0, 0, 0, cc]) + b"\0" * 5 + b"\xff" * 4 + b"\0" * 4 + struct.pack("<f", 1.0)
+        body += rec + struct.pack("<I", len(name)) + name + b"\0"
+    n = len(entries)
+    return bytes(69) + struct.pack("<II", n, n) + b"\0" + body
+
+
+def test_ksp_performance_view_controls_and_learned_cc(lib, tmp_path):
+    """load_performance_view declares controls from an NCKP in the resource container, including UI tables,
+    and a MIDI-learned switch runs on ui_control from both generated and incoming MIDI CC."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    view = {
+        "formatVersion": 0,
+        "type": {"name": "UI", "version": 0},
+        "value": {"performanceView": {"controls": [{
+            "index": 0,
+            "value": {"common": {"id": "TestView"}, "controls": [
+                {"index": 8, "value": {"common": {"id": "Gate"}}},
+                {"index": 7, "value": {"common": {"id": "Level"},
+                                       "value": {"min": 0, "max": 1000, "default": 500}}},
+                {"index": 9, "value": {"common": {"id": "Table"}, "steps": {"total": 3, "visible": 3}}},
+            ]},
+        }]}},
+    }
+    write_nkr(libdir / "Perf.nkr", views={"PerfTest.nckp": json.dumps(view).encode()})
+    script = """{ Compiled on test }
+on init
+  load_performance_view("PerfTest")
+  declare $ok := 0
+  if ($TestView_Level = 500)
+    $ok := $ok + 1
+  end if
+  if (num_elements(%TestView_Table) = 3)
+    $ok := $ok + 2
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 3)
+    set_controller(22, 127)
+  end if
+end on
+on ui_control($TestView_Gate)
+  if ($TestView_Gate = 1)
+    play_note(60, 100, 0, -1)
+  end if
+end on
+"""
+    nki = _simple_scripted_nki(tmp_path, "PerfView", script,
+                               prog_priv=_ui_cc_prog_priv([("switch", 0, 0, 22)]))
+    x = _render(lib, nki, 0, tmp_path, "perf_cc_gen", secs=0.2,
+                events="midi 144 60 100 0\nmidi 128 60 0 4000\n")
+    assert _rms(x) > 0.01
+    x2 = _render(lib, nki, 0, tmp_path, "perf_cc_in", secs=0.2,
+                 events="midi 176 22 127 0\nmidi 176 22 0 4000\n")
+    assert _rms(x2) > 0.01
+
+
 def test_ksp_load_ir_long_fft_convolution(lib, tmp_path):
     """A long IR uses the partitioned FFT path; its output is delayed by the block latency plus the IR's delay."""
     libdir = tmp_path / "Lib"
@@ -2906,6 +2994,50 @@ end on
     b = dry[3000 - 612:6000 - 612, 0]
     corr = float(np.dot(a, b)) / (float(np.linalg.norm(a) * np.linalg.norm(b)) + 1e-12)
     assert corr > 0.9, corr
+
+
+def test_ksp_load_ir_auto_gain_normalizes_impulse_energy(lib, tmp_path):
+    """IRC Auto Gain normalizes a loaded IR to unit energy, so a long loud IR does not multiply the wet return
+    by its raw impulse-response energy."""
+    libdir = tmp_path / "Lib"
+    inst = libdir / "Instruments"
+    inst.mkdir(parents=True)
+    write_wav(inst / "a.wav", sine(RATE // 2, 440.0))
+    ir = np.full(4096, 0.25, dtype=np.float32)
+    ir_path = tmp_path / "dense.wav"
+    write_wav(ir_path, ir, RATE)
+    write_nkr(libdir / "Lib.nkr", irs={"dense.wav": ir_path.read_bytes()})
+    script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  load_ir_sample("dense.wav", 0, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_OUTPUT_GAIN, 396851, -1, 0, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_SEND_EFFECT_DRY_LEVEL, 0, -1, 0, $NI_SEND_BUS)
+  set_engine_par($ENGINE_PAR_IRC_AUTO_GAIN, 1000000, -1, 0, $NI_SEND_BUS)
+end on
+on async_complete
+  if ($NI_ASYNC_EXIT_STATUS = 1)
+    $ok := 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 1)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 80000)
+  end if
+end on
+"""
+    groups, zones, files = _lib_zone()
+    nki = write_k5_nki(inst / "DenseIR.nki", name="DenseIR", groups=groups, zones=zones, files=files,
+                       script=script)
+    dry = _render(lib, _simple_scripted_nki(tmp_path, "DenseDry", PLAIN_PLAY_SCRIPT),
+                  0, tmp_path, "dense_dry", secs=0.2, events="midi 144 60 100 0\n")
+    wet = _render(lib, nki, 0, tmp_path, "dense_wet", secs=0.2, events="midi 144 60 100 0\n")
+    dr = _rms(dry)
+    wr = _rms(wet)
+    assert dr > 0.01
+    assert wr < dr * 2.5, (dr, wr)
+    assert float(np.abs(wet).max()) < 1.5
 
 
 def test_ksp_async_completes_after_callback_and_wait_async(lib, tmp_path):
@@ -4891,6 +5023,18 @@ def test_scripted_nki_cc_cutoff_uses_external_shaper_curve(lib, tmp_path):
     up_r = _rms(up[int(0.03 * OUT):int(0.18 * OUT)])
     down_r = _rms(down[int(0.03 * OUT):int(0.18 * OUT)])
     assert up_r > 0.01 and up_r > down_r * 2.5, (up_r, down_r)
+
+
+def test_scripted_nki_volume_shaper_table_after_absent_description(lib, tmp_path):
+    """A real K5 modulator can put a status byte between an absent description sentinel and its 128-step shaper
+    table; the table must not be misread one byte early (an all-ones CC volume curve keeps CC 0 audible)."""
+    table = [1.0] * 128
+    mod = external_mod_blob(4, "volume", 1.0, cc=1, shaper=shaper_blob(table=table),
+                            desc=b"\xff\xff\xff\xff", prefix=b"\x01")
+    nki = _scripted_mod_nki(tmp_path, "ShaperShifted", pchunk(0x3C, fixed_array([(0, 0x0C, mod)])))
+    x = _render(lib, nki, 0, tmp_path, "shaper_shifted", secs=0.2,
+                events="midi 176 1 0 0\nmidi 144 60 100 0\n")
+    assert _rms(x[int(0.03 * OUT):int(0.18 * OUT)]) > 0.01
 
 
 def test_generic_nki_modulator_names_find_mod_and_volume_intensity(lib, tmp_path):

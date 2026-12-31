@@ -2887,8 +2887,10 @@ static void host_set_controller(void *ctx, int dest, int value) {
   } else return;
   for (i = 0; i < sc->nst; i++) {
     sc->cur_slot = i;
-    if (i == cur) ksp_state_set_cc(sc->sts[i], dest, value);
-    else ksp_state_controller(sc->sts[i], dest, value);
+    if (i == cur) {
+      ksp_state_set_cc(sc->sts[i], dest, value);
+      if (dest >= 0 && dest < 128) ksp_state_ui_cc(sc->sts[i], dest, value);
+    } else ksp_state_controller(sc->sts[i], dest, value);
   }
   sc->cur_slot = cur;
   script_finalize_events(sc->s, sc->chan);
@@ -3545,6 +3547,10 @@ static void script_channel_configure(SmpSynth *s, int c) {
     st = ksp_state_new_shared(kp->progs[i], &sc->host, sc->nst > 0 ? sc->sts[0] : NULL);
     if (!st) { h->scr = NULL; script_ctx_dispose(sc); return; }
     sc->sts[sc->nst++] = st;
+    ksp_state_set_midi_channel(st, c);
+    for (j = 0; j < kp->nui_cc; j++)
+      if (kp->ui_cc[j].slot == i)
+        ksp_state_bind_ui_cc(st, kp->ui_cc[j].kind, kp->ui_cc[j].index, kp->ui_cc[j].cc);
     for (j = 0; j < 128; j++) ksp_state_set_cc(st, j, h->c.cc[j]);
     ksp_state_set_cc(st, 128, h->c.bend - 8192);
     ksp_state_set_cc(st, 129, h->c.pressure);

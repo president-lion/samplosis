@@ -119,6 +119,7 @@ typedef struct {
   double rev_phase; int rev_rphase;
   /* convolution IR (IRC with a loaded sample): direct for short IRs, partitioned FFT for long ones */
   int ir_len, ir_direct;
+  float ir_norm;                        /* 1/sqrt(IR energy): unit-gain normalization for IRC Auto Gain */
   int ir_blk, ir_n, ir_parts, ir_blocks;
   int ir_in_pos, ir_out_pos, ir_rpos;
   float *ir_taps[2], *ir_ring[2];
@@ -223,7 +224,7 @@ static void slot_ir_free(KFxSlot *s) {
   }
   free(s->ir_work); s->ir_work = NULL;
   free(s->ir_acc); s->ir_acc = NULL;
-  s->ir_len = 0; s->ir_direct = 0; s->ir_blk = 0; s->ir_n = 0; s->ir_parts = 0;
+  s->ir_len = 0; s->ir_direct = 0; s->ir_norm = 1.0f; s->ir_blk = 0; s->ir_n = 0; s->ir_parts = 0;
   s->ir_blocks = 0; s->ir_in_pos = 0; s->ir_out_pos = 0; s->ir_rpos = 0;
 }
 static void slot_ir_clear(KFxSlot *s) {
@@ -597,7 +598,7 @@ static void ir_fft(KfxC *a, int n, int inv) {
 int kspfx_set_ir(KspFx *fx, int slot, const float *data, int chans, long frames, int src_rate) {
   KFxSlot *s;
   long outn, i;
-  float *buf[2];
+  float *buf[2], norm;
   int ch, p, blk, n, parts;
   if (!fx || slot < 0 || slot >= 8 || !data || chans < 1 || frames < 1 || src_rate < 1) return 0;
   s = &fx->s[slot];
@@ -620,8 +621,18 @@ int kspfx_set_ir(KspFx *fx, int slot, const float *data, int chans, long frames,
       buf[ch][i] = (float)(a + (b - a) * f);
     }
   }
+  {
+    double energy = 0.0;
+    long q;
+    for (q = 0; q < outn * 2; q++) {
+      double v = buf[q / outn][q % outn];
+      energy += v * v;
+    }
+    norm = energy > 1e-20 ? (float)sqrt(2.0 / energy) : 1.0f;
+  }
   slot_ir_free(s);
   s->ir_len = (int)outn;
+  s->ir_norm = norm;
   if (outn <= KFX_IR_DIRECT_MAX) {
     s->ir_direct = 1;
     for (ch = 0; ch < 2; ch++) {
@@ -689,7 +700,9 @@ static void ir_block_conv(KFxSlot *s) {
 }
 static void ir_run(KFxSlot *s, float *l, float *r, int n, double rate) {
   double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
+  double ag = kclamp(s->p[P_IRC_AUTOGAIN] / 1000000.0, 0.0, 1.0);
   int preframes, i;
+  if (ag > 0 && s->ir_norm > 0) wet *= pow((double)s->ir_norm, ag);
   if (!s->pre[0]) { if (!slot_alloc_reverb(s, rate)) return; }
   preframes = (int)(kclamp(s->p[P_IRC_PREDELAY] / 1000000.0, 0, 1) * KFX_PRE_MAX * rate + 0.5);
   if (preframes >= s->prelen) preframes = s->prelen - 1;

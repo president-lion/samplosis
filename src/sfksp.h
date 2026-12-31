@@ -253,7 +253,11 @@ void ksp_state_push_event(KspState *st, int note, int vel);
 void ksp_state_pop_event(KspState *st);
 void ksp_state_set_slot(KspState *st, int slot);        /* zero-based script slot for $CURRENT_SCRIPT_SLOT */
 int ksp_state_controller_ignored(const KspState *st);    /* the last on controller callback called ignore_controller */
+/* bind a MIDI-learned CC to the index-th UI widget of a kind (0-based, declaration order), and deliver CC input */
+int ksp_state_bind_ui_cc(KspState *st, int kind, int index, int cc);
+void ksp_state_ui_cc(KspState *st, int cc, int value);
 /* inspect variables (tests and host integration) */
+void ksp_state_set_midi_channel(KspState *st, int ch);
 int ksp_state_get_int(const KspState *st, const char *name, int index, int *out);
 int ksp_state_get_real(const KspState *st, const char *name, int index, double *out);
 int ksp_state_set_int(KspState *st, const char *name, int index, int v);
@@ -313,10 +317,12 @@ typedef struct KspModName {
 } KspModName;
 enum { KSP_GMOD_VOLUME = 1, KSP_GMOD_PITCH, KSP_GMOD_CUTOFF, KSP_GMOD_PAN, KSP_GMOD_INTENSITY,
        KSP_GMOD_ADSR_ATTACK, KSP_GMOD_ADSR_HOLD, KSP_GMOD_ADSR_DECAY, KSP_GMOD_ADSR_SUSTAIN, KSP_GMOD_ADSR_RELEASE };
+typedef struct { int slot, kind, index, cc; } KspUiCc;   /* saved MIDI-learn CC for a script UI widget */
 typedef struct KspPart {
   KspProg **progs; int nprogs;
   int ngroups;
   char **group_names;
+  KspUiCc *ui_cc; int nui_cc;              /* MIDI-learned script controls */
   KspModName *mod_names; int nmod_names;   /* named NKI modulators for find_mod / engine parameter bridge */
   KspCcVol *group_ccvol;                /* ngroups * KSP_MAX_GROUP_CCVOL controller->volume modulators */
   uint8_t *group_nccvol;                /* ngroups */

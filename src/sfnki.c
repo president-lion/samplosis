@@ -44,6 +44,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,7 @@ typedef struct Nki {
   int *emap; int nemap, capemap;        /* script mode: NKI group of each emitted zone, in order */
   uint8_t cc_route[128];               /* the script's set_controller(dest, %CC[src]) maps: source to dest + 1 */
   int16_t cc_init[128];                /* set_controller(dest, constant): a controller's starting value, -1 none */
+  KspUiCc *ui_cc; int nui_cc, capui_cc; /* MIDI-learned script UI controls (from the program private block) */
   KspEpInit *init_eps; int ninit_eps, capinit_eps;   /* saved engine FX / rack state restored before scripts init */
   KspSlice *slices; int nslices, capslices;          /* zone slice ranges (frame start/end) */
   NkiLoop *loops; int nloops, caploops;              /* 8 loop slots per zone with a modern loop chunk */
@@ -590,12 +592,30 @@ typedef struct {
   int shaper_kind, shaper_active, shaper_n;
 } NkiExtTarget;
 
+static int nki_ext_table_valid(const uint8_t *tbl) {
+  int i;
+  for (i = 0; i < 128; i++) {
+    double v = lef32p(tbl + i * 4);
+    if (!isfinite(v) || v < 0 || v > 1.001) return 0;
+  }
+  return 1;
+}
+static int nki_ext_points_valid(const uint8_t *pts, int cnt) {
+  int i;
+  if (cnt < 1 || cnt > 128) return 0;
+  for (i = 0; i < cnt; i++) {
+    double x = lef32p(pts + i * 12), y = lef32p(pts + i * 12 + 4);
+    if (!isfinite(x) || !isfinite(y) || x < 0 || x > 1.001 || y < 0 || y > 1.001) return 0;
+  }
+  return 1;
+}
 static int nki_ext_shaper(const uint8_t *b, size_t n, size_t off, size_t *next, NkiExtTarget *t) {
   if (off >= n) return 0;
   switch (b[off]) {
     case 0: *next = off + 1; return 1;
     case 1:
       if (off + 2 + 512 > n) return 0;
+      if (b[off + 1] && !nki_ext_table_valid(b + off + 2)) return 0;
       if (t) { t->shaper = b + off + 2; t->shaper_kind = 1; t->shaper_active = b[off + 1]; }
       *next = off + 2 + 512; return 1;
     case 2: {
@@ -603,6 +623,7 @@ static int nki_ext_shaper(const uint8_t *b, size_t n, size_t off, size_t *next, 
       if (off + 3 > n) return 0;
       cnt = b[off + 2];
       if (off + 3 + cnt * 12 > n) return 0;
+      if (b[off + 1] && !nki_ext_points_valid(b + off + 3, (int)cnt)) return 0;
       if (t) { t->shaper = b + off + 3; t->shaper_kind = 2; t->shaper_active = b[off + 1]; t->shaper_n = (int)cnt; }
       *next = off + 3 + cnt * 12; return 1;
     }
@@ -611,10 +632,10 @@ static int nki_ext_shaper(const uint8_t *b, size_t n, size_t off, size_t *next, 
 }
 static int nki_parse_ext_targets(const uint8_t *blk, size_t size, size_t p, int rem,
                                  NkiExtTarget *out, int max, int *nout,
-                                 char *src, size_t scap, int *stype, int *cc) {
+                                 char *src, size_t scap, int *stype, int *cc, int allow_extra) {
   if (rem == 0) {
     int extra;
-    for (extra = 0; extra <= 1; extra++) {
+    for (extra = 0; extra <= allow_extra; extra++) {
       size_t q = p + (size_t)extra, nx;
       uint32_t one, st;
       if (q + 10 > size) continue;
@@ -648,7 +669,7 @@ static int nki_parse_ext_targets(const uint8_t *blk, size_t size, size_t p, int 
       size_t next;
       NkiExtTarget tt = t;
       if (!nki_ext_shaper(blk, size, q + (size_t)unk, &next, &tt)) continue;
-      if (nki_parse_ext_targets(blk, size, next, rem - 1, out, max, nout, src, scap, stype, cc)) {
+      if (nki_parse_ext_targets(blk, size, next, rem - 1, out, max, nout, src, scap, stype, cc, allow_extra)) {
         if (*nout < max) out[*nout] = tt;
         (*nout)++;
         return 1;
@@ -662,19 +683,18 @@ static int nki_ext_shaper_curve(Nki *n, const NkiExtTarget *t) {
   float vals[128]; int i;
   if (!t->shaper || !t->shaper_active || t->shaper_kind < 1) return -1;
   if (t->shaper_kind == 1) {
+    if (!nki_ext_table_valid(t->shaper)) return -1;
     for (i = 0; i < 128; i++) {
       double v = lef32p(t->shaper + i * 4);
-      if (!isfinite(v)) return -1;
       vals[i] = (float)nki_clampd(v, 0.0, 1.0);
     }
   } else if (t->shaper_kind == 2) {
     struct P { double x, y; } pts[128];
     int cnt = t->shaper_n, j;
     double xs, ys;
-    if (cnt < 1 || cnt > 128) return -1;
+    if (!nki_ext_points_valid(t->shaper, cnt)) return -1;
     for (i = 0; i < cnt; i++) {
       double x = lef32p(t->shaper + i * 12), y = lef32p(t->shaper + i * 12 + 4);
-      if (!isfinite(x) || !isfinite(y)) return -1;
       pts[i].x = x; pts[i].y = y;
     }
     for (i = 1; i < cnt; i++) {
@@ -706,8 +726,12 @@ static void nki_parse_external_block(Nki *n, NkiGroup *g, const uint8_t *blk, si
   if (!blk || size < 13 || le32p(blk) < 1) return;
   count = le32p(blk);
   if (count > 16) count = 16;
-  if (!nki_parse_ext_targets(blk, size, 4, (int)count, ts, 16, &ntargets, src, sizeof src, &stype, &cc)) {
-    n->ig_other_mod = 1; return;
+  /* prefer an exact source alignment, tolerating one trailing pad byte only when nothing lines up otherwise */
+  if (!nki_parse_ext_targets(blk, size, 4, (int)count, ts, 16, &ntargets, src, sizeof src, &stype, &cc, 0)) {
+    ntargets = 0; stype = -1; cc = -1;
+    if (!nki_parse_ext_targets(blk, size, 4, (int)count, ts, 16, &ntargets, src, sizeof src, &stype, &cc, 1)) {
+      n->ig_other_mod = 1; return;
+    }
   }
   for (i = 0; i < ntargets && i < 16; i++) {
     int shaper = -1;
@@ -5288,6 +5312,58 @@ static const KPChunk *k5_find_chunk(const KPChunk *c, int id, int id2) {
   return NULL;
 }
 
+/* Modern K5 program private block: after the fixed properties (offset 69) comes a count, a repeated count,
+   a flag byte, and one 25-byte record plus a length-prefixed name per parameter mapping. Records with kind 1
+   and a pts_script_<widget>_<slot>_<index> name map a MIDI-learned CC (record byte 7) to a script UI widget. */
+static int nki_ui_kind_from_name(const char *s, size_t n) {
+  if (n == 6 && !_strnicmp(s, "switch", 6)) return KSP_UI_SWITCH;
+  if (n == 6 && !_strnicmp(s, "slider", 6)) return KSP_UI_SLIDER;
+  if (n == 4 && !_strnicmp(s, "knob", 4)) return KSP_UI_KNOB;
+  if (n == 4 && !_strnicmp(s, "menu", 4)) return KSP_UI_MENU;
+  if (n == 5 && !_strnicmp(s, "table", 5)) return KSP_UI_TABLE;
+  if (n == 2 && !_strnicmp(s, "xy", 2)) return KSP_UI_XY;
+  if (n == 10 && !_strnicmp(s, "value_edit", 10)) return KSP_UI_SLIDER;
+  return KSP_UI_NONE;
+}
+static void nki_parse_ui_cc(Nki *n, const uint8_t *p, size_t len) {
+  uint32_t cnt, i;
+  size_t off = 78;
+  if (!n || !p || len < 78) return;
+  cnt = le32p(p + 69);
+  if (le32p(p + 73) != cnt || p[77] != 0 || cnt > 8192) return;
+  for (i = 0; i < cnt; i++) {
+    const uint8_t *rec;
+    uint32_t nl;
+    char name[96];
+    if (off + 29 > len) break;
+    rec = p + off;
+    nl = le32p(p + off + 25);
+    if (nl < 12 || nl >= sizeof name || off + 29 + nl >= len) break;
+    memcpy(name, p + off + 29, nl); name[nl] = 0;
+    if (rec[0] == 0x71 && rec[2] == 1 && rec[7] < 128 && !strncmp(name, "pts_script_", 11)) {
+      char *kind_s = name + 11, *u2 = strrchr(kind_s, '_'), *u1 = NULL;
+      if (u2 && u2 != kind_s) {
+        char *q = u2;
+        while (q > kind_s && q[-1] != '_') q--;
+        if (q > kind_s + 1) u1 = q - 1;
+        if (u1) {
+          int kind = nki_ui_kind_from_name(kind_s, (size_t)(u1 - kind_s));
+          const char *ps = u1 + 1, *pi = u2 + 1;
+          char *ep1, *ep2;
+          long slot = strtol(ps, &ep1, 10), index = strtol(pi, &ep2, 10);
+          if (kind != KSP_UI_NONE && ep1 == u2 && ep2 && *ep2 == 0 &&
+              slot >= 0 && slot < KSP_MAX_SCRIPT_SLOTS && index >= 0 && index < 4096 &&
+              nki_grow((void **)&n->ui_cc, &n->capui_cc, n->nui_cc + 1, sizeof *n->ui_cc)) {
+            KspUiCc *e = &n->ui_cc[n->nui_cc++];
+            e->slot = (int)slot; e->kind = kind; e->index = (int)index; e->cc = (int)rec[7];
+          }
+        }
+      }
+    }
+    off += 29 + nl + 1;
+  }
+}
+
 static int k5_program_parse(Nki *n, const KPChunk *prog, char *why, int wcap) {
   int k, j;
   {
@@ -5311,6 +5387,7 @@ static int k5_program_parse(Nki *n, const KPChunk *prog, char *why, int wcap) {
     }
     (void)all;
   }
+  nki_parse_ui_cc(n, prog->priv.p, prog->priv.n);
   {
     int fx_idx = 0, bus_idx = 0;
     for (k = 0; k < prog->nch; k++) {
@@ -6341,6 +6418,7 @@ static void nki_free(Nki *x) {
   for (i = 0; i < x->nscript_recs; i++) free(x->script_recs[i].text);
   free(x->script_recs);
   free(x->curves);
+  free(x->ui_cc);
   free(x->emap);
   for (i = 0; i < x->ninit_eps; i++) free(x->init_eps[i].ir);
   free(x->init_eps);
@@ -6463,6 +6541,8 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
       memset(p, 0, sizeof *p);
       p->progs = n->progs; p->nprogs = n->nprogs;
       n->progs = NULL; n->nprogs = 0;
+      p->ui_cc = n->ui_cc; p->nui_cc = n->nui_cc;
+      n->ui_cc = NULL; n->nui_cc = n->capui_cc = 0;
       p->init_eps = n->init_eps; p->ninit_eps = n->ninit_eps;
       n->init_eps = NULL; n->ninit_eps = n->capinit_eps = 0;
       if (n->scripted && (!p->progs || p->nprogs <= 0)) { ksp_font_free(kf); return 0; }
@@ -6651,6 +6731,290 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
   return 1;
 }
 
+/* ---- performance views (.nckp): load_performance_view() declares controls in the resource container ---- */
+
+typedef struct { char *d; size_t n, cap; } PvStr;
+static void pv_str_add(PvStr *b, const char *s) {
+  size_t n = strlen(s);
+  if (b->n + n + 1 > b->cap) {
+    size_t c = b->cap ? b->cap : 4096;
+    while (c < b->n + n + 1) c *= 2;
+    char *q = realloc(b->d, c);
+    if (!q) return;
+    b->d = q; b->cap = c;
+  }
+  memcpy(b->d + b->n, s, n); b->n += n; b->d[b->n] = 0;
+}
+static void pv_str_addf(PvStr *b, const char *fmt, ...) {
+  char tmp[1024]; va_list ap;
+  va_start(ap, fmt); vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
+  pv_str_add(b, tmp);
+}
+
+typedef struct PvJVal PvJVal;
+typedef struct { char *key; PvJVal *val; } PvJMember;
+struct PvJVal {
+  int type;                          /* 1 object, 2 array, 3 string, 4 number, 5 bool, 6 null */
+  double num; char *str;
+  PvJVal **items; PvJMember *mem;
+  int n, cap;
+};
+static void pv_jfree(PvJVal *v) {
+  int i;
+  if (!v) return;
+  if (v->type == 3) free(v->str);
+  if (v->type == 1) for (i = 0; i < v->n; i++) { free(v->mem[i].key); pv_jfree(v->mem[i].val); }
+  if (v->type == 2) for (i = 0; i < v->n; i++) pv_jfree(v->items[i]);
+  free(v->mem); free(v->items); free(v);
+}
+static PvJVal *pv_jnew(int type) {
+  PvJVal *v = calloc(1, sizeof *v);
+  if (v) v->type = type;
+  return v;
+}
+static const char *pv_ws(const char *p, const char *end) {
+  while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+  return p;
+}
+static char *pv_jstr(const char **pp, const char *end) {
+  const char *p = *pp; PvStr b = {0};
+  if (p >= end || *p != '"') return NULL;
+  p++;
+  while (p < end && *p != '"') {
+    char ch = *p++;
+    if (ch == '\\') {
+      char e;
+      if (p >= end) break;
+      e = *p++;
+      switch (e) {
+        case 'b': ch = '\b'; break; case 'f': ch = '\f'; break; case 'n': ch = '\n'; break;
+        case 'r': ch = '\r'; break; case 't': ch = '\t'; break;
+        case 'u': {
+          unsigned cp = 0; int k;
+          for (k = 0; k < 4 && p < end; k++) {
+            char h = *p++; cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+          }
+          if (cp < 0x80) { char t[2] = {(char)cp, 0}; pv_str_add(&b, t); }
+          else { char t[4]; int n = 0; if (cp < 0x800) { t[n++] = (char)(0xc0 | (cp >> 6)); t[n++] = (char)(0x80 | (cp & 63)); }
+            else { t[n++] = (char)(0xe0 | (cp >> 12)); t[n++] = (char)(0x80 | ((cp >> 6) & 63)); t[n++] = (char)(0x80 | (cp & 63)); }
+            t[n] = 0; pv_str_add(&b, t); }
+          continue;
+        }
+        default: ch = e; break;
+      }
+    }
+    { char t[2] = {ch, 0}; pv_str_add(&b, t); }
+  }
+  if (p >= end) { free(b.d); return NULL; }
+  *pp = p + 1;
+  return b.d ? b.d : _strdup("");
+}
+static PvJVal *pv_jval(const char **pp, const char *end);
+static PvJVal *pv_jval(const char **pp, const char *end) {
+  const char *p = pv_ws(*pp, end);
+  PvJVal *v; int c, i;
+  if (p >= end) { *pp = p; return NULL; }
+  c = (unsigned char)*p;
+  if (c == '{' || c == '[') {
+    int obj = c == '{';
+    v = pv_jnew(obj ? 1 : 2); if (!v) { *pp = p; return NULL; }
+    p++;
+    for (;;) {
+      p = pv_ws(p, end);
+      if (p >= end) { pv_jfree(v); *pp = p; return NULL; }
+      if (*p == (obj ? '}' : ']')) { p++; break; }
+      if (obj) {
+        char *k; PvJVal *x;
+        p = pv_ws(p, end); k = pv_jstr(&p, end); if (!k) { pv_jfree(v); *pp = p; return NULL; }
+        p = pv_ws(p, end); if (p >= end || *p != ':') { free(k); pv_jfree(v); *pp = p; return NULL; }
+        p++; x = pv_jval(&p, end); if (!x) { free(k); pv_jfree(v); *pp = p; return NULL; }
+        if (v->n == v->cap) { int nc = v->cap ? v->cap * 2 : 8; PvJMember *nm = realloc(v->mem, (size_t)nc * sizeof *nm);
+          if (!nm) { free(k); pv_jfree(x); pv_jfree(v); *pp = p; return NULL; } v->mem = nm; v->cap = nc; }
+        v->mem[v->n].key = k; v->mem[v->n].val = x; v->n++;
+      } else {
+        PvJVal *x = pv_jval(&p, end); if (!x) { pv_jfree(v); *pp = p; return NULL; }
+        if (v->n == v->cap) { int nc = v->cap ? v->cap * 2 : 8; PvJVal **ni = realloc(v->items, (size_t)nc * sizeof *ni);
+          if (!ni) { pv_jfree(x); pv_jfree(v); *pp = p; return NULL; } v->items = ni; v->cap = nc; }
+        v->items[v->n++] = x;
+      }
+      p = pv_ws(p, end);
+      if (p < end && *p == ',') { p++; continue; }
+      if (p < end && *p == (obj ? '}' : ']')) { p++; break; }
+      pv_jfree(v); *pp = p; return NULL;
+    }
+    *pp = p; return v;
+  }
+  if (c == '"') {
+    char *s = pv_jstr(&p, end); if (!s) { *pp = p; return NULL; }
+    v = pv_jnew(3); if (!v) { free(s); *pp = p; return NULL; }
+    v->str = s; *pp = p; return v;
+  }
+  if (c == 't' && end - p >= 4 && !memcmp(p, "true", 4)) { v = pv_jnew(5); if (v) v->num = 1; *pp = p + 4; return v; }
+  if (c == 'f' && end - p >= 5 && !memcmp(p, "false", 5)) { v = pv_jnew(5); if (v) v->num = 0; *pp = p + 5; return v; }
+  if (c == 'n' && end - p >= 4 && !memcmp(p, "null", 4)) { *pp = p + 4; return pv_jnew(6); }
+  {
+    char *ep; double d = strtod(p, &ep);
+    if (ep == p || ep > end) { *pp = p; return NULL; }
+    v = pv_jnew(4); if (v) v->num = d; *pp = ep; return v;
+  }
+  (void)i;
+}
+static const PvJVal *pv_get(const PvJVal *v, const char *key) {
+  int i;
+  if (!v || v->type != 1 || !key) return NULL;
+  for (i = 0; i < v->n; i++) if (!_stricmp(v->mem[i].key, key)) return v->mem[i].val;
+  return NULL;
+}
+static const char *pv_s(const PvJVal *v) { return v && v->type == 3 && v->str ? v->str : ""; }
+static double pv_n(const PvJVal *v, double def) { return v && v->type == 4 ? v->num : def; }
+
+static void pv_emit_decls(const PvJVal *ctrl, const char *parent, PvStr *out) {
+  const PvJVal *v = pv_get(ctrl, "value"), *kids;
+  const char *id = pv_s(pv_get(v, "common") ? pv_get(pv_get(v, "common"), "id") : NULL);
+  char path[512];
+  int idx = (int)pv_n(pv_get(ctrl, "index"), -1), i, valid = 1;
+  if (!v || v->type != 1 || !id[0]) return;
+  if (parent && parent[0]) snprintf(path, sizeof path, "%s_%s", parent, id);
+  else snprintf(path, sizeof path, "%s", id);
+  for (i = 0; path[i]; i++) {
+    unsigned char c = (unsigned char)path[i];
+    if (!(isalnum(c) || c == '_')) { valid = 0; break; }
+  }
+  if (valid && path[0] && strlen(path) < 200) {
+    if (idx == 0) pv_str_addf(out, "declare ui_panel $%s\n", path);
+    else if (idx == 1) pv_str_addf(out, "declare ui_button $%s\n", path);
+    else if (idx == 4) pv_str_addf(out, "declare ui_label $%s(1,1)\n", path);
+    else if (idx == 5) pv_str_addf(out, "declare ui_level_meter $%s\n", path);
+    else if (idx == 6) pv_str_addf(out, "declare ui_menu $%s\n", path);
+    else if (idx == 7) {
+      const PvJVal *rv = pv_get(v, "value"), *a;
+      long long lo = 0, hi = 1000000, def = 0; int hasdef = 0;
+      if (rv && rv->type == 1) {
+        if ((a = pv_get(rv, "min")) != NULL) lo = (long long)llround(pv_n(a, 0));
+        if ((a = pv_get(rv, "max")) != NULL) hi = (long long)llround(pv_n(a, 1000000));
+        if ((a = pv_get(rv, "default")) != NULL) { def = (long long)llround(pv_n(a, 0)); hasdef = 1; }
+      }
+      if (hi < lo) { long long t = lo; lo = hi; hi = t; }
+      if (hasdef) pv_str_addf(out, "declare ui_slider $%s(%lld,%lld) := %lld\n", path, lo, hi, def);
+      else pv_str_addf(out, "declare ui_slider $%s(%lld,%lld)\n", path, lo, hi);
+    } else if (idx == 8) pv_str_addf(out, "declare ui_switch $%s\n", path);
+    else if (idx == 9) {
+      const PvJVal *steps = pv_get(v, "steps");
+      long long total = (long long)llround(pv_n(pv_get(steps, "total"), 0));
+      if (total < 1) total = 1;
+      pv_str_addf(out, "declare ui_table %%%s[%lld]\n", path, total);
+    } else if (idx == 11) {
+      const PvJVal *rv = pv_get(v, "value"), *a;
+      long long lo = 0, hi = 127, step = 1;
+      if (rv && rv->type == 1) {
+        if ((a = pv_get(rv, "min")) != NULL) lo = (long long)llround(pv_n(a, 0));
+        if ((a = pv_get(rv, "max")) != NULL) hi = (long long)llround(pv_n(a, 127));
+      }
+      pv_str_addf(out, "declare ui_value_edit $%s(%lld,%lld,%lld)\n", path, lo, hi, step);
+    } else if (idx == 14) {
+      const PvJVal *cur = pv_get(v, "cursors");
+      int nc = cur && cur->type == 2 && cur->n > 0 ? cur->n : 1;
+      pv_str_addf(out, "declare ui_xy ?%s[%d]\n", path, nc * 2);
+    }
+  }
+  kids = pv_get(v, "controls");
+  if (kids && kids->type == 2)
+    for (i = 0; i < kids->n; i++) pv_emit_decls(kids->items[i], path, out);
+}
+
+static char *nki_perf_view_json(Nki *n, const char *fname, size_t *outlen) {
+  wchar_t root[NKI_WP], nkrw[NKI_WP], cand[NKI_WP];
+  char *nkr; int len = 0; char err[160]; unsigned char *data = NULL;
+  const char *nm = fname; char leaf[256];
+  if (!n || !fname || !fname[0]) return NULL;
+  { const char *s = fname, *b = fname; for (; *s; s++) if (*s == '/' || *s == '\\') b = s + 1; nm = b; }
+  nki_library_root_w(n->dir, root, NKI_WP);
+  if (nki_find_nkr(n->dir, root, nkrw, NKI_WP)) {
+    nkr = nki_narrow(nkrw);
+    if (nkr) {
+      data = sf_nkr_read_file(nkr, "Resources/performance_view", fname, &len, err, sizeof err);
+      free(nkr);
+      if (data && len > 0) { *outlen = (size_t)len; return (char *)data; }
+      free(data);
+    }
+  }
+  /* loose fallbacks: beside the NKI, or under the library's Resources/performance_view */
+  snprintf(leaf, sizeof leaf, "%s", nm);
+  if (!strstr(leaf, ".")) { size_t l = strlen(leaf); snprintf(leaf + l, sizeof leaf - l, ".nckp"); }
+  {
+    wchar_t lib[NKI_WP]; char *out = NULL;
+    nki_library_root_w(n->dir, lib, NKI_WP);
+    if (swprintf(cand, NKI_WP, L"%ls%hs", n->dir, leaf) > 0) out = nki_read_file(cand, NKI_MAX_FILE, outlen, err, sizeof err);
+    if (!out && swprintf(cand, NKI_WP, L"%lsResources\\performance_view\\%hs", n->dir, leaf) > 0)
+      out = nki_read_file(cand, NKI_MAX_FILE, outlen, err, sizeof err);
+    if (!out && swprintf(cand, NKI_WP, L"%ls\\Resources\\performance_view\\%hs", lib, leaf) > 0)
+      out = nki_read_file(cand, NKI_MAX_FILE, outlen, err, sizeof err);
+    return out;
+  }
+  (void)fname;
+}
+
+static void nki_apply_perf_views(Nki *n) {
+  int si, i;
+  if (!n) return;
+  if (n->nparts > 0) { for (i = 0; i < n->nparts; i++) nki_apply_perf_views(&n->parts[i]); return; }
+  for (si = 0; si < n->nscripts; si++) {
+    char *src = n->scripts[si], *hit, *q, *fname = NULL;
+    size_t cut, flen;
+    char filebuf[256];
+    if (!src) continue;
+    hit = NULL;
+    for (q = src; *q; q++) if (!_strnicmp(q, "load_performance_view", 21)) { hit = q; break; }
+    if (!hit) continue;
+    q = hit + 21;
+    while (*q == ' ' || *q == '\t') q++;
+    if (*q != '(') continue;
+    q++;
+    while (*q && *q != '"') q++;
+    if (*q != '"') continue;
+    q++;
+    { size_t k = 0; while (*q && *q != '"' && k + 1 < sizeof filebuf) filebuf[k++] = *q++; filebuf[k] = 0; }
+    if (!filebuf[0]) continue;
+    fname = filebuf;
+    {
+      size_t jlen = 0; char *json = nki_perf_view_json(n, fname, &jlen), *z;
+      PvStr out = {0}; const PvJVal *root, *pv, *controls;
+      const char *p, *end;
+      if (!json || jlen == 0) { free(json); continue; }
+      for (p = json; p < json + jlen && (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t' || (unsigned char)*p == 0xef ||
+           (unsigned char)*p == 0xbb || (unsigned char)*p == 0xbf); p++);
+      z = malloc(jlen + 1); if (!z) { free(json); continue; }
+      memcpy(z, json, jlen); z[jlen] = 0; free(json);
+      end = z + jlen;
+      p = z;
+      root = pv_jval(&p, end);
+      if (root && root->type == 1) {
+        pv = pv_get(root, "value"); if (pv) pv = pv_get(pv, "performanceView");
+        controls = pv ? pv_get(pv, "controls") : NULL;
+        if (controls && controls->type == 2)
+          for (i = 0; i < controls->n; i++) pv_emit_decls(controls->items[i], "", &out);
+      }
+      pv_jfree(root); free(z);
+      if (!out.d || !out.d[0]) { free(out.d); continue; }
+      /* insert the generated declarations right after the load_performance_view line */
+      q = hit; while (*q && *q != '\n') q++; cut = (size_t)(q - src) + (*q == '\n' ? 1 : 0);
+      {
+        size_t slen = strlen(src), dn = strlen(out.d);
+        char *ns = malloc(slen + dn + 2);
+        if (!ns) { free(out.d); continue; }
+        memcpy(ns, src, cut);
+        memcpy(ns + cut, out.d, dn);
+        memcpy(ns + cut + dn, src + cut, slen - cut + 1);
+        free(src); n->scripts[si] = ns;
+      }
+      free(out.d); flen = 0; (void)flen;
+    }
+  }
+}
+
 /* Compile the KSP sources read into one NKI program (a single instrument or one multi part). Snapshots that
    carry static articulation-slot state keep using the older slot importer instead. */
 static void nki_compile_scripts(Nki *n, int legacy) {
@@ -6746,6 +7110,7 @@ int sf_parse_nki(SmpFont *f, const char *path, int (*cancel)(void *), void *carg
     nki_discover_snapshots(&x);
   }
   if (cancel && cancel(carg)) { snprintf(why, (size_t)wcap, "cancelled"); goto done; }
+  nki_apply_perf_views(&x);
   {
     int legacy = 0, any_scripted = 0, any_ksp = 0, pi;
     for (int si = 0; si < x.nsnaps; si++) if (x.snaps[si].has_state) legacy = 1;

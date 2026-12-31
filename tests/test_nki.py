@@ -310,16 +310,17 @@ def shaper_blob(curve=None, table=None, active=True):
     return b"\x00"
 
 
-def external_mod_target_blob(target, intensity=1.0, flags=0x10, shaper=None):
+def external_mod_target_blob(target, intensity=1.0, flags=0x10, shaper=None, desc=None, prefix=b""):
     b = ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
-    b += ascii_u32("VEL_VOLUME") + (shaper if shaper is not None else b"\x00")
+    b += ascii_u32("VEL_VOLUME") if desc is None else desc
+    b += prefix + (shaper if shaper is not None else b"\x00")
     return b
 
 
 def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None, flags=0x10, name="SRC",
-                      shaper=None):
+                      shaper=None, desc=None, prefix=b""):
     # block: count, first modulated parameter, source
-    blk = u32(1) + external_mod_target_blob(target, intensity, flags, shaper)
+    blk = u32(1) + external_mod_target_blob(target, intensity, flags, shaper, desc, prefix)
     blk += ascii_u32(name) + u32(1) + u32(source_type)
     if source_type == 4:
         blk += bytes([cc if cc is not None else 1])
@@ -639,7 +640,7 @@ def preset_note(lib, f, preset, key, vel=100, n=24000):
 
 def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=False, compressed=True, prog_vol=1.0,
                  stream_table=None, script=None, banked=False, raw_script=None, raw_records=(), raw_scripts=(),
-                 raw_script_block=None, prog_extra=b"", irs=(), filelist_v3=False):
+                 raw_script_block=None, prog_extra=b"", irs=(), filelist_v3=False, prog_priv=b""):
     """groups: (group chunks children bytes, group public[, group private bytes]); zones: (group_index, public,
     children); files: paths. stream_table (65536 bytes) encrypts the compressed subtree stream with the library's
     resource table. script: embedded KSP source text (in a synthetic PAR_SCRIPT-like chunk). banked: wrap the
@@ -686,7 +687,7 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
         prog_children += pchunk(0x06, b"\x00" + pub)
     fl = pchunk(0x4B, filelist_k5_v3(list(files), irs, stem=name) if filelist_v3 else filelist_v2(list(files), irs))
     if banked:
-        prog_struct = structured(0x95, program_pub(name, volume=prog_vol), b"", prog_children)
+        prog_struct = structured(0x95, program_pub(name, volume=prog_vol), prog_priv, prog_children)
         plist = u32(1) + prog_struct
         container = pchunk(0x29, structured(0x50, b"\x00" * 12, b"", pchunk(0x2B, b"") +
                                                            pchunk(0x36, plist)))
@@ -694,7 +695,7 @@ def write_k5_nki(path, name="Synth", groups=(), zones=(), files=(), encrypt=Fals
         bank = pchunk(0x03, structured(0x71, b"\x00" * 42, b"", slots))
         preset = bank + fl
     else:
-        prog = pchunk(0x28, structured(0x95, program_pub(name, volume=prog_vol), b"", prog_children))
+        prog = pchunk(0x28, structured(0x95, program_pub(name, volume=prog_vol), prog_priv, prog_children))
         preset = prog + fl
     if script is not None:
         sb = script.encode("utf-8") if isinstance(script, str) else script
