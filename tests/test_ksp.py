@@ -2191,6 +2191,20 @@ def _saved_fx_unscripted_nki(tmp_path, name, groups=None, prog_extra=b"", irs=()
                         filelist_v3=filelist_v3)
 
 
+def test_unscripted_saved_fx_missing_sample_reports_missing(lib, tmp_path):
+    """Saved engine FX on an unscripted NKI must not turn all-missing samples into an 'out of memory' error."""
+    inst = tmp_path / "MissingFx" / "Instruments"
+    inst.mkdir(parents=True)
+    nki = write_k5_nki(inst / "MissingFx.nki", name="MissingFx",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=RATE // 2, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["gone.wav"],
+                       prog_extra=_k5_fx_array_chunk({0: _k5_filter_fx(0.22, 0.0)}))
+    f, err = sf_open(lib, nki)
+    assert not f and "Missing 1 sample (first: gone.wav)" in err, err
+
+
 def test_saved_nki_fx_state_applies_to_unscripted_instruments(lib, tmp_path):
     """Saved insert/main racks and group insert effects shape an unscripted NKI's sound, and its saved send rack
     with group Send Levels feeds the reverb return."""

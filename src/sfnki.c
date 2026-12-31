@@ -182,6 +182,8 @@ typedef struct Nki {
   int wpath_dir_set; wchar_t dir[NKI_WP];              /* the .nki's folder, with a trailing backslash */
   int dirs_left; ULONGLONG until;
   int (*cancel)(void *); void *carg;
+  struct { char *base, *path; } *idx; int nidx, capidx; int idx_done, idx_dirs; ULONGLONG idx_until;
+  wchar_t stem_dir[NKI_WP]; int stem_dir_tried;
   NkiSnap *snaps; int nsnaps, capsnaps;
   char **scripts; int nscripts, capscripts;   /* the KSP source texts in the preset, in script-slot order */
   int has_compiled_scripts;
@@ -825,11 +827,111 @@ static int nki_find_in_dir(const wchar_t *dir, const wchar_t *name, int depth, N
   return 0;
 }
 
+/* name index of the instrument's package folder, for samples whose stored paths no longer match the folder
+   layout (author's home folder, renamed sample folders, samples beside the Kontakt folder) */
+static void nki_index_scan(Nki *n, const wchar_t *dir, int depth) {
+  wchar_t pat[NKI_WP], sub[NKI_WP];
+  WIN32_FIND_DATAW fd; HANDLE h;
+  if (depth > NKI_UP || n->nidx >= 32768 || n->idx_dirs >= NKI_MAX_DIRS || GetTickCount64() > n->idx_until) return;
+  if (swprintf(pat, NKI_WP, L"%ls\\*", dir) < 0) return;
+  h = FindFirstFileW(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  n->idx_dirs++;
+  do {
+    if (n->nidx >= 32768 || n->idx_dirs >= NKI_MAX_DIRS || GetTickCount64() > n->idx_until) break;
+    if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+    if (fd.cFileName[0] == L'.') continue;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (!_wcsicmp(fd.cFileName, L"__MACOSX")) continue;
+      if (depth < NKI_UP && swprintf(sub, NKI_WP, L"%ls\\%ls", dir, fd.cFileName) > 0)
+        nki_index_scan(n, sub, depth + 1);
+    } else if (swprintf(sub, NKI_WP, L"%ls\\%ls", dir, fd.cFileName) > 0) {
+      char *p = nki_narrow(sub), *b = nki_narrow(fd.cFileName);
+      if (p && b && nki_grow((void **)&n->idx, &n->capidx, n->nidx + 1, sizeof *n->idx)) {
+        n->idx[n->nidx].base = b; n->idx[n->nidx].path = p; n->nidx++;
+        b = NULL; p = NULL;
+      }
+      free(p); free(b);
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+}
+static int nki_find_stem_dir(const wchar_t *dir, const wchar_t *stem, int depth, Nki *n, wchar_t *out, int cap) {
+  wchar_t pat[NKI_WP], sub[NKI_WP];
+  WIN32_FIND_DATAW fd; HANDLE h;
+  if (depth > NKI_UP || n->dirs_left <= 0 || GetTickCount64() > n->until) return 0;
+  if (swprintf(pat, NKI_WP, L"%ls\\*", dir) < 0) return 0;
+  h = FindFirstFileW(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  n->dirs_left--;
+  do {
+    if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+    if (fd.cFileName[0] == L'.') continue;
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+    if (!_wcsicmp(fd.cFileName, stem) && swprintf(out, (size_t)cap, L"%ls\\%ls", dir, fd.cFileName) > 0) {
+      FindClose(h);
+      return 1;
+    }
+    if (depth < NKI_UP && swprintf(sub, NKI_WP, L"%ls\\%ls", dir, fd.cFileName) > 0 &&
+        nki_find_stem_dir(sub, stem, depth + 1, n, out, cap)) {
+      FindClose(h);
+      return 1;
+    }
+  } while (FindNextFileW(h, &fd) && n->dirs_left > 0 && GetTickCount64() <= n->until);
+  FindClose(h);
+  return 0;
+}
+static void nki_index_root(const wchar_t *dir, wchar_t *out, int cap) {
+  wchar_t d[NKI_WP]; size_t n, cut = 0;
+  wcsncpy(d, dir, NKI_WP - 1); d[NKI_WP - 1] = 0;
+  n = wcslen(d); while (n > 1 && (d[n - 1] == L'\\' || d[n - 1] == L'/')) d[--n] = 0;
+  for (const wchar_t *p = d; *p; ) {
+    const wchar_t *st = p;
+    size_t len;
+    while (*p && *p != L'\\' && *p != L'/') p++;
+    len = (size_t)(p - st);
+    if ((len == 7 && !_wcsnicmp(st, L"Kontakt", 7)) || (len == 11 && !_wcsnicmp(st, L"Instruments", 11)))
+      cut = (size_t)(st - d);
+    if (*p) p++;
+  }
+  if (cut > 1) {
+    size_t rn = cut;
+    if (rn > 0 && (d[rn - 1] == L'\\' || d[rn - 1] == L'/')) rn--;
+    if (rn == 0) rn = cut;
+    if (rn >= (size_t)cap) rn = (size_t)cap - 1;
+    memcpy(out, d, rn * sizeof(wchar_t)); out[rn] = 0;
+    return;
+  }
+  wcsncpy(out, d, (size_t)cap - 1); out[cap - 1] = 0;
+}
+static char *nki_index_lookup(Nki *n, const wchar_t *base) {
+  if (!n->idx_done) {
+    wchar_t root[NKI_WP];
+    n->idx_done = 1;
+    n->idx_until = GetTickCount64() + NKI_SEARCH_MS;
+    nki_index_root(n->dir, root, NKI_WP);
+    if (root[0]) nki_index_scan(n, root, 0);
+  }
+  {
+    char *b = nki_narrow(base);
+    int i;
+    if (!b) return NULL;
+    for (i = 0; i < n->nidx; i++) if (!_stricmp(n->idx[i].base, b)) {
+      char *r = nki_dup(n->idx[i].path);
+      free(b);
+      return r;
+    }
+    free(b);
+  }
+  return NULL;
+}
+
 /* resolves rel (relative to the nki folder unless absolute) to a path that exists, else NULL */
 static char *nki_resolve(Nki *n, const char *rel) {
-  wchar_t *w = nki_widen(rel), *base, cand[NKI_WP], found[NKI_WP];
+  wchar_t *w = nki_widen(rel), *base, *stemw = NULL, cand[NKI_WP], found[NKI_WP];
   char *u = NULL, *dot;
   if (!w) return NULL;
+  if (n->fallback_name[0]) stemw = nki_widen(n->fallback_name);
   /* a protected sample path: <archive>.nkx followed directly by the path inside it. The path as stored may
      come from the library author's machine (another drive or folder); find the .nkx archive beside the NKI,
      in Samples beside it, or up to a few folders above. */
@@ -911,10 +1013,31 @@ static char *nki_resolve(Nki *n, const char *rel) {
         if (swprintf(cand, NKI_WP, L"%ls\\Samples\\%ls", anc, base) > 0 && nki_exists_w(cand)) { u = nki_narrow(cand); goto done; }
       }
     }
+    {
+      wchar_t sroot[NKI_WP];
+      nki_index_root(n->dir, sroot, NKI_WP);
+      if (sroot[0] && stemw) {
+        if (swprintf(cand, NKI_WP, L"%ls\\%ls\\%ls", sroot, stemw, base) > 0 && nki_exists_w(cand)) { u = nki_narrow(cand); goto done; }
+        if (swprintf(cand, NKI_WP, L"%ls\\Audio\\%ls\\%ls", sroot, stemw, base) > 0 && nki_exists_w(cand)) { u = nki_narrow(cand); goto done; }
+        if (swprintf(cand, NKI_WP, L"%ls\\Samples\\%ls\\%ls", sroot, stemw, base) > 0 && nki_exists_w(cand)) { u = nki_narrow(cand); goto done; }
+        if (swprintf(cand, NKI_WP, L"%ls\\Audio\\%ls", sroot, base) > 0 && nki_exists_w(cand)) { u = nki_narrow(cand); goto done; }
+      }
+      if (!n->stem_dir_tried && sroot[0] && stemw && stemw[0]) {
+        n->stem_dir_tried = 1;
+        n->dirs_left = 2000; n->until = GetTickCount64() + NKI_SEARCH_MS;
+        nki_find_stem_dir(sroot, stemw, 0, n, n->stem_dir, NKI_WP);
+      }
+      if (n->stem_dir[0] && swprintf(cand, NKI_WP, L"%ls\\%ls", n->stem_dir, base) > 0 && nki_exists_w(cand)) {
+        u = nki_narrow(cand); goto done;
+      }
+    }
     n->dirs_left = NKI_MAX_DIRS; n->until = GetTickCount64() + NKI_SEARCH_MS;
     if (nki_find_in_dir(n->dir, base, 0, n, found, NKI_WP)) { u = nki_narrow(found); goto done; }
+    u = nki_index_lookup(n, base);
+    if (u) goto done;
   }
 done:
+  free(stemw);
   free(w);
   if (u) {
     for (dot = u; *dot; dot++) if (*dot == '/') *dot = '\\';
@@ -6203,6 +6326,8 @@ static void nki_free(Nki *x) {
   }
   for (i = 0; i < x->ns; i++) { free(x->s[i].path); free(x->s[i].name); free(x->s[i].rel); }
   for (i = 0; i < x->ng; i++) { free(x->g[i].mods); free(x->g[i].names); }
+  for (i = 0; i < x->nidx; i++) { free(x->idx[i].base); free(x->idx[i].path); }
+  free(x->idx);
   free(x->s); free(x->g); free(x->z);
   for (i = 0; i < x->nsnaps; i++) {
     int r;
@@ -6637,7 +6762,7 @@ int sf_parse_nki(SmpFont *f, const char *path, int (*cancel)(void *), void *carg
     }
     x.scripted = any_scripted;
     ok = sfz_build(f, path, feed_nki, &x, cancel, carg, why, wcap);
-    if (ok && any_ksp) { if (!nki_make_ksp_font(f, &x)) { ok = 0; snprintf(why, (size_t)wcap, "out of memory"); } }
+    if (ok > 0 && any_ksp) { if (!nki_make_ksp_font(f, &x)) { ok = 0; snprintf(why, (size_t)wcap, "out of memory"); } }
   }
   if (ok == 0 && !strcmp(why, "it has no regions with samples")) snprintf(why, (size_t)wcap, "it has no samples to play");
 done:
