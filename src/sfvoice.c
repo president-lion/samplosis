@@ -77,7 +77,7 @@ static double curve(double x, int cvx) {       /* x: a fractional step */
   return curve_step(i, cvx) + (curve_step(i + 1, cvx) - curve_step(i, cvx)) * (x - i);
 }
 
-typedef struct { const SmpSfChan *c; int key, vel, poly_key; } ModCtx;
+typedef struct { const SmpSfChan *c; int key, vel, poly_key; const float *curves; int ncurves; } ModCtx;
 
 /* a modulator source, mapped through its curve, polarity and direction (the four flags of section 8.2.1).
    The mapping is FluidSynth's (measured in Task 7), which reads the spec's 127/128 ranges literally:
@@ -123,14 +123,27 @@ static double source(unsigned s, const ModCtx *m) {
 /* the default velocity-to-attenuation modulator (SF2.04 section 8.4.1), which a region's amp_veltrack replaces */
 static int is_vel_atten(const SmpSfMod *d) { return d->src == 0x0502 && d->dest == G_ATTEN && d->amt_src == 0; }
 
+static double mod_curve_value(const ModCtx *m, const SmpSfMod *d, double raw) {
+  int ci = d->trans & 0x3FFF;
+  double x = clampd(raw * 128.0 / 127.0, 0.0, 1.0), y;
+  if (m->curves && ci >= 0 && ci < m->ncurves) {
+    double pos = x * 127.0;
+    int i = (int)pos;
+    y = i >= 127 ? m->curves[ci * 128 + 127] :
+        m->curves[ci * 128 + i] + (m->curves[ci * 128 + i + 1] - m->curves[ci * 128 + i]) * (pos - i);
+  } else y = x;
+  return (d->trans & 0x4000) ? y : (2.0 * y - 1.0);
+}
 static void add_mods(double *sum, const SmpSfMod *list, int n, const ModCtx *m, int no_vel) {
   int i;
   for (i = 0; i < n; i++) {
     const SmpSfMod *d = &list[i];
-    double y;
+    double y, sx;
     if (d->dest >= SMP_SF_NGEN) continue;     /* the parser drops these; be safe */
     if (no_vel && is_vel_atten(d)) continue;
-    y = d->amount * source(d->src, m) * source(d->amt_src, m);
+    sx = source(d->src, m);
+    if (d->trans & 0x8000) sx = mod_curve_value(m, d, sx);
+    y = d->amount * sx * source(d->amt_src, m);
     if (d->trans == 2) y = fabs(y);
     sum[d->dest] += y;
   }
@@ -160,7 +173,10 @@ static void kontakt_env_mods(const SmpSfRegion *r, const ModCtx *m, double *time
     double x, I;
     if (d->dest < SF_DEST_AMP_K_DELAY || d->dest > SF_DEST_AMP_K_RELEASE) continue;
     stage = (int)d->dest - SF_DEST_AMP_K_DELAY;
-    x = clampd(source(d->src, m) * 128.0 / 127.0, 0.0, 1.0);
+    x = source(d->src, m);
+    if (d->trans & 0x8000) x = mod_curve_value(m, d, x);
+    else x *= 128.0 / 127.0;
+    x = clampd(x, 0.0, 1.0);
     I = clampd((double)d->amount / 1000.0, -1.0, 1.0);
     if (stage == 4) *sus_pct = clampd(*sus_pct + I * x * 100.0, 0.0, 100.0);
     else if (stage >= 0 && stage < 6) times[stage] = kontakt_env_time(times[stage], I, x);
@@ -400,6 +416,7 @@ static void derive(SmpSfVoice *v, const SmpSfChan *c) {
   double *g = v->g, rate = v->rate, q_db, peak;
   int i, k;
   m.c = c; m.key = v->pkey; m.vel = v->vel; m.poly_key = v->key;   /* the key source is keynum when set, as in FluidSynth */
+  m.curves = v->font ? v->font->mod_curves : NULL; m.ncurves = v->font ? v->font->nmod_curves : 0;
   memset(v->mod, 0, sizeof v->mod);
   add_mods(v->mod, r->imod, r->nimod, &m, !isnan(r->cond.amp_veltrack));   /* set: the default is replaced */
   add_mods(v->mod, r->pmod, r->npmod, &m, !isnan(r->cond.amp_veltrack));

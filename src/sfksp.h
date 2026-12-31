@@ -306,10 +306,18 @@ typedef struct {
   float *pcm; int pcm_channels, pcm_version;
 } KspUserZone;
 int ksp_state_user_zones(KspState *st, KspUserZone **out);   /* shared user zones and their count */
+typedef struct KspModName {
+  char name[64];
+  int group, target, is_lfo;
+  float intensity;
+} KspModName;
+enum { KSP_GMOD_VOLUME = 1, KSP_GMOD_PITCH, KSP_GMOD_CUTOFF, KSP_GMOD_PAN, KSP_GMOD_INTENSITY,
+       KSP_GMOD_ADSR_ATTACK, KSP_GMOD_ADSR_HOLD, KSP_GMOD_ADSR_DECAY, KSP_GMOD_ADSR_SUSTAIN, KSP_GMOD_ADSR_RELEASE };
 typedef struct KspPart {
   KspProg **progs; int nprogs;
   int ngroups;
   char **group_names;
+  KspModName *mod_names; int nmod_names;   /* named NKI modulators for find_mod / engine parameter bridge */
   KspCcVol *group_ccvol;                /* ngroups * KSP_MAX_GROUP_CCVOL controller->volume modulators */
   uint8_t *group_nccvol;                /* ngroups */
   int ncc_curves; float (*cc_curves)[128];

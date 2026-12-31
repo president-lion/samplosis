@@ -89,6 +89,7 @@ typedef struct {
   double env_curve, env_attack, env_hold, env_decay, env_sustain, env_release;   /* seconds, 0..1 */
   int lfo_wave; double lfo_delay, lfo_freq, lfo_phase;
   int cc;
+  int shaper;                           /* index into Nki.curves, or -1 */
 } NkiMod;
 
 #define NKI_MAX_CCVOL 16
@@ -107,6 +108,8 @@ typedef struct {
   struct { int cc; double depth; int curve; } ccvol[NKI_MAX_CCVOL];
   int nccvol;                           /* CC->volume modulators: controller, depth, curve index (-1 linear) */
   NkiMod *mods; int nmods, capmods;     /* pitch/filter/pan/volume envelopes, LFOs and controller modulators */
+  struct NkiModName { char name[64]; int target, source; double intensity; int is_lfo; } *names;
+  int nnames, capnames;                 /* modulator names scripts can find with find_mod */
 } NkiGroup;
 
 typedef struct {
@@ -277,20 +280,22 @@ static NkiMod *nki_add_mod(NkiGroup *g) {
   m = &g->mods[g->nmods++];
   memset(m, 0, sizeof *m);
   m->lfo_freq = 1.0;
+  m->shaper = -1;
   return m;
 }
-static int nki_curve_index(Nki *n, const uint8_t *cp) {
+static int nki_curve_add(Nki *n, const float *v) {
   int k;
-  for (k = 0; k < 128; k++) {
-    float f;
-    memcpy(&f, cp + k * 4, 4);
-    if (!isfinite(f) || f < 0 || f > 1.001f) return -1;
-  }
-  for (k = 0; k < n->ncurves; k++) if (!memcmp(n->curves[k], cp, 512)) return k;
-  if (n->ncurves >= 100) return -1;
+  for (k = 0; k < 128; k++) if (!isfinite(v[k]) || v[k] < 0 || v[k] > 1.001f) return -1;
+  for (k = 0; k < n->ncurves; k++) if (!memcmp(n->curves[k], v, 512)) return k;
+  if (n->ncurves >= 150) return -1;
   if (!nki_grow((void **)&n->curves, &n->capcurves, n->ncurves + 1, sizeof *n->curves)) return -1;
-  memcpy(n->curves[n->ncurves], cp, 512);
+  memcpy(n->curves[n->ncurves], v, 512);
   return n->ncurves++;
+}
+static int nki_curve_index(Nki *n, const uint8_t *cp) {
+  float v[128]; int k;
+  for (k = 0; k < 128; k++) { float f; memcpy(&f, cp + k * 4, 4); if (!isfinite(f) || f < 0 || f > 1.001f) return -1; v[k] = f > 1 ? 1.0f : f; }
+  return nki_curve_add(n, v);
 }
 static int nki_add_env_mod(NkiGroup *g, int target, double intensity, const char *source_name,
                            const uint8_t *b2, size_t b2n) {
@@ -324,6 +329,20 @@ static int nki_add_env_mod(NkiGroup *g, int target, double intensity, const char
   m->env_sustain = ahd ? 0.0 : nki_clampd(s, 0, 1);
   return 1;
 }
+static void nki_add_mod_name(NkiGroup *g, const char *name, int target, int source, double intensity, int is_lfo) {
+  int i;
+  if (!g || !name || !name[0] || !target) return;
+  for (i = 0; i < g->nnames; i++) if (!_stricmp(g->names[i].name, name)) return;
+  if (g->nnames >= 128) return;
+  if (!nki_grow((void **)&g->names, &g->capnames, g->nnames + 1, sizeof *g->names)) return;
+  memset(&g->names[g->nnames], 0, sizeof *g->names);
+  snprintf(g->names[g->nnames].name, sizeof g->names[g->nnames].name, "%s", name);
+  g->names[g->nnames].target = target;
+  g->names[g->nnames].source = source;
+  g->names[g->nnames].intensity = isfinite(intensity) ? intensity : 0;
+  g->names[g->nnames].is_lfo = is_lfo;
+  g->nnames++;
+}
 static int nki_add_lfo_mod(NkiGroup *g, int target, double intensity, const uint8_t *b2, size_t b2n) {
   NkiMod *m;
   int wave; float delay, freq, phase;
@@ -341,12 +360,14 @@ static int nki_add_lfo_mod(NkiGroup *g, int target, double intensity, const uint
 }
 static void nki_handle_internal_mod(Nki *n, NkiGroup *g, const char *target_s, int source_index,
                                     double intensity, int flags, const char *source_name,
-                                    const uint8_t *b2, size_t b2n) {
+                                    const uint8_t *b2, size_t b2n, const char *mod_name) {
   int target = nki_mod_target(target_s);
   int inverted = (flags & 2) != 0;
   double si = inverted ? -intensity : intensity;
   int dbd, ahd;
-  if (!isfinite(intensity) || intensity == 0) return;
+  if (!isfinite(intensity)) return;
+  if (target) nki_add_mod_name(g, mod_name, target, source_index == 1 ? NKIM_S_LFO : NKIM_S_ENV, intensity, source_index == 1);
+  if (intensity == 0) return;
   if (!target) {
     if (source_index == 0 || source_index == 2) n->ig_other_env = 1; else n->ig_other_mod = 1;
     return;
@@ -399,13 +420,15 @@ static int nki_ext_source(int stype) {
   return 0;
 }
 static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, int stype, int cc,
-                                    double intensity, int flags, const uint8_t *curve) {
+                                    double intensity, int flags, int shaper, const char *mod_name) {
   int target = nki_mod_target(target_s);
   int src = nki_ext_source(stype);
   int inverted = (flags & 2) != 0;
   double si = inverted ? -intensity : intensity;
   NkiMod *m;
-  if (!isfinite(intensity) || intensity == 0) return;   /* a zero-intensity modulator does nothing */
+  if (!isfinite(intensity)) return;
+  if (target && src) nki_add_mod_name(g, mod_name, target, src, intensity, 0);
+  if (intensity == 0) return;                           /* a zero-intensity modulator does nothing */
   if (!target || !src) { n->ig_other_mod = 1; return; }
   if (src == NKIM_S_CONSTANT) {
     if (target == NKIM_T_VOLUME || target == NKIM_T_PAN || target == NKIM_T_CUTOFF) {
@@ -426,7 +449,7 @@ static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, i
       if (found == g->nccvol) g->nccvol++;
       g->ccvol[found].cc = cc;
       g->ccvol[found].depth = nki_clampd(si, 0, 1);
-      g->ccvol[found].curve = curve ? nki_curve_index(n, curve) : -1;
+      g->ccvol[found].curve = shaper;
     } else n->ig_other_mod = 1;
     return;
   }
@@ -446,6 +469,7 @@ static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, i
       m = nki_add_mod(g);
       if (!m) return;
       m->target = target; m->source = src; m->intensity = si; m->cc = cc;
+      if (shaper >= 0) m->shaper = shaper;
     } else n->ig_other_mod = 1;
     return;
   }
@@ -462,6 +486,7 @@ static void nki_handle_external_mod(Nki *n, NkiGroup *g, const char *target_s, i
       m = nki_add_mod(g);
       if (!m) return;
       m->target = target; m->source = src; m->intensity = si; m->cc = cc;
+      if (shaper >= 0) m->shaper = shaper;
     } else n->ig_other_mod = 1;
     return;
   }
@@ -550,62 +575,146 @@ static void nki_parse_internal_blocks(Nki *n, NkiGroup *g, const uint8_t *b1, si
     np = 1;
   }
   for (i = 0; i < np && i < 16; i++)
-    nki_handle_internal_mod(n, g, params[i].target, src_idx, params[i].intensity, params[i].flags, source, b2, n2);
+    nki_handle_internal_mod(n, g, params[i].target, src_idx, params[i].intensity, params[i].flags, source, b2, n2, source);
 }
 /* After an external modulator's target, intensity and description are 0..2 unknown bytes, then the modulation
    shaper (0 none, 1 a 128-step table, 2 a curve), then 0..1 unknown byte and the source: an ASCII name, u32 1,
    u32 source type and, for a MIDI CC, its controller byte. */
-static int nki_parse_ext_source(const uint8_t *b, size_t n, size_t p, char *src, size_t scap,
-                                int *stype, int *cc, const uint8_t **table) {
-  int unk, extra;
-  for (unk = 0; unk <= 2; unk++) {
-    size_t o = p + (size_t)unk, next;
-    const uint8_t *tbl = NULL;
-    if (o >= n) continue;
-    if (b[o] == 0) next = o + 1;
-    else if (b[o] == 1) {
-      if (o + 2 + 512 > n) continue;
-      if (b[o + 1]) tbl = b + o + 2;
-      next = o + 2 + 512;
-    } else if (b[o] == 2) {
+typedef struct {
+  char target[64];
+  float intensity;
+  int flags;
+  const uint8_t *shaper;
+  int shaper_kind, shaper_active, shaper_n;
+} NkiExtTarget;
+
+static int nki_ext_shaper(const uint8_t *b, size_t n, size_t off, size_t *next, NkiExtTarget *t) {
+  if (off >= n) return 0;
+  switch (b[off]) {
+    case 0: *next = off + 1; return 1;
+    case 1:
+      if (off + 2 + 512 > n) return 0;
+      if (t) { t->shaper = b + off + 2; t->shaper_kind = 1; t->shaper_active = b[off + 1]; }
+      *next = off + 2 + 512; return 1;
+    case 2: {
       size_t cnt;
-      if (o + 3 > n) continue;
-      cnt = b[o + 2];
-      if (o + 3 + cnt * 12 > n) continue;
-      next = o + 3 + cnt * 12;
-    } else continue;
+      if (off + 3 > n) return 0;
+      cnt = b[off + 2];
+      if (off + 3 + cnt * 12 > n) return 0;
+      if (t) { t->shaper = b + off + 3; t->shaper_kind = 2; t->shaper_active = b[off + 1]; t->shaper_n = (int)cnt; }
+      *next = off + 3 + cnt * 12; return 1;
+    }
+    default: return 0;
+  }
+}
+static int nki_parse_ext_targets(const uint8_t *blk, size_t size, size_t p, int rem,
+                                 NkiExtTarget *out, int max, int *nout,
+                                 char *src, size_t scap, int *stype, int *cc) {
+  if (rem == 0) {
+    int extra;
     for (extra = 0; extra <= 1; extra++) {
-      size_t q = next + (size_t)extra, nx;
+      size_t q = p + (size_t)extra, nx;
       uint32_t one, st;
-      if (q + 10 > n) continue;
-      if (!nki_ascii_at(b, n, q, src, scap, &nx) || nx == q + 4 || nx + 8 > n) continue;
-      one = le32p(b + nx); st = le32p(b + nx + 4);
+      if (q + 10 > size) continue;
+      if (!nki_ascii_at(blk, size, q, src, scap, &nx) || nx == q + 4 || nx + 8 > size) continue;
+      one = le32p(blk + nx); st = le32p(blk + nx + 4);
       if (one != 1 || st > 16) continue;
       *stype = (int)st;
-      *cc = st == 4 && nx + 9 <= n ? b[nx + 8] : -1;
-      if (table) *table = tbl;
+      *cc = st == 4 && nx + 9 <= size ? blk[nx + 8] : -1;
       return 1;
     }
+    return 0;
+  }
+  {
+    NkiExtTarget t;
+    char desc[64], target[64];
+    size_t q, nx;
+    uint16_t marker;
+    int unk;
+    memset(&t, 0, sizeof t);
+    t.shaper_kind = 0;
+    if (p >= size || !nki_ascii_at(blk, size, p, target, sizeof target, &q) || q + 9 > size) return 0;
+    snprintf(t.target, sizeof t.target, "%s", target);
+    t.intensity = lef32p(blk + q);
+    marker = le16p(blk + q + 4);
+    t.flags = blk[q + 6];
+    if (marker != 0xFFFF && marker != 0x029A && marker != 0) return 0;
+    q += 9;
+    if (q + 4 <= size && le32p(blk + q) == 0xFFFFFFFFu) q += 4;
+    else if (!nki_ascii_at(blk, size, q, desc, sizeof desc, &q)) return 0;
+    for (unk = 0; unk <= 2; unk++) {
+      size_t next;
+      NkiExtTarget tt = t;
+      if (!nki_ext_shaper(blk, size, q + (size_t)unk, &next, &tt)) continue;
+      if (nki_parse_ext_targets(blk, size, next, rem - 1, out, max, nout, src, scap, stype, cc)) {
+        if (*nout < max) out[*nout] = tt;
+        (*nout)++;
+        return 1;
+      }
+    }
+    (void)nx;
   }
   return 0;
 }
+static int nki_ext_shaper_curve(Nki *n, const NkiExtTarget *t) {
+  float vals[128]; int i;
+  if (!t->shaper || !t->shaper_active || t->shaper_kind < 1) return -1;
+  if (t->shaper_kind == 1) {
+    for (i = 0; i < 128; i++) {
+      double v = lef32p(t->shaper + i * 4);
+      if (!isfinite(v)) return -1;
+      vals[i] = (float)nki_clampd(v, 0.0, 1.0);
+    }
+  } else if (t->shaper_kind == 2) {
+    struct P { double x, y; } pts[128];
+    int cnt = t->shaper_n, j;
+    double xs, ys;
+    if (cnt < 1 || cnt > 128) return -1;
+    for (i = 0; i < cnt; i++) {
+      double x = lef32p(t->shaper + i * 12), y = lef32p(t->shaper + i * 12 + 4);
+      if (!isfinite(x) || !isfinite(y)) return -1;
+      pts[i].x = x; pts[i].y = y;
+    }
+    for (i = 1; i < cnt; i++) {
+      struct P pv = pts[i];
+      for (j = i - 1; j >= 0 && pts[j].x > pv.x; j--) pts[j + 1] = pts[j];
+      pts[j + 1] = pv;
+    }
+    for (i = 0; i < 128; i++) {
+      double x = (double)i / 127.0, y;
+      if (x <= pts[0].x) y = pts[0].y;
+      else if (x >= pts[cnt - 1].x) y = pts[cnt - 1].y;
+      else {
+        int k = 0;
+        while (k + 1 < cnt && pts[k + 1].x < x) k++;
+        xs = pts[k].x; ys = pts[k].y;
+        if (pts[k + 1].x > xs) y = ys + (pts[k + 1].y - ys) * (x - xs) / (pts[k + 1].x - xs);
+        else y = pts[k + 1].y;
+      }
+      vals[i] = (float)nki_clampd(y, 0.0, 1.0);
+    }
+  } else return -1;
+  return nki_curve_add(n, vals);
+}
 static void nki_parse_external_block(Nki *n, NkiGroup *g, const uint8_t *blk, size_t size) {
-  char target[64], desc[64], src[64];
-  float inten;
-  int flags, stype = -1, cc = -1;
-  size_t p, q;
-  const uint8_t *curve = NULL;
+  NkiExtTarget ts[16];
+  char src[64];
+  int ntargets = 0, stype = -1, cc = -1, i, any = 0;
+  uint32_t count;
   if (!blk || size < 13 || le32p(blk) < 1) return;
-  if (!nki_ascii_at(blk, size, 4, target, sizeof target, &p) || p + 9 > size) return;
-  inten = lef32p(blk + p); flags = blk[p + 6];
-  p += 9;
-  if (!isfinite(inten) || inten == 0) return;     /* no effect, even when its source is unknown */
-  if (p + 4 <= size && le32p(blk + p) == 0xFFFFFFFFu) p += 4;   /* no description */
-  else if (nki_ascii_at(blk, size, p, desc, sizeof desc, &q)) p = q;
-  if (!nki_parse_ext_source(blk, size, p, src, sizeof src, &stype, &cc, &curve)) {
+  count = le32p(blk);
+  if (count > 16) count = 16;
+  if (!nki_parse_ext_targets(blk, size, 4, (int)count, ts, 16, &ntargets, src, sizeof src, &stype, &cc)) {
     n->ig_other_mod = 1; return;
   }
-  nki_handle_external_mod(n, g, target, stype, cc, inten, flags, stype == 4 ? curve : NULL);
+  for (i = 0; i < ntargets && i < 16; i++) {
+    int shaper = -1;
+    if (!isfinite(ts[i].intensity)) continue;
+    if (ts[i].intensity != 0) shaper = nki_ext_shaper_curve(n, &ts[i]);
+    nki_handle_external_mod(n, g, ts[i].target, stype, cc, ts[i].intensity, ts[i].flags, shaper, src);
+    any = 1;
+  }
+  (void)any;
 }
 
 static char *nki_dup(const char *s) {
@@ -942,8 +1051,16 @@ static int nki_is_supported_findmod(const char *t) {
   for (i = 0; names[i]; i++) if (!_stricmp(t, names[i])) return 1;
   return 0;
 }
+static int nki_has_mod_name(const Nki *n, const char *name) {
+  int gi, k;
+  if (!n || !name || !name[0]) return 0;
+  for (gi = 0; gi < n->ng; gi++)
+    for (k = 0; k < n->g[gi].nnames; k++)
+      if (!_stricmp(n->g[gi].names[k].name, name)) return 1;
+  return 0;
+}
 /* what the runtime cannot do in a scripted preset: unsupported effect/engine parameters or modulator names */
-static void nki_scan_script_support(const char *src, int *fx, int *filt, int *mod) {
+static void nki_scan_script_support(const Nki *n, const char *src, int *fx, int *filt, int *mod) {
   const char *p;
   *fx = *filt = *mod = 0;
   if (!src) return;
@@ -999,10 +1116,10 @@ static void nki_scan_script_support(const char *src, int *fx, int *filt, int *mo
       if (*q == '(') {
         while (*q && *q != '"') q++;
         if (*q == '"') {
-          char nm[48]; int n = 0; q++;
-          while (*q && *q != '"' && n + 1 < (int)sizeof nm) nm[n++] = *q++;
-          nm[n] = 0;
-          if (n && !nki_is_supported_findmod(nm)) *mod = 1;
+          char nm[48]; int nl = 0; q++;
+          while (*q && *q != '"' && nl + 1 < (int)sizeof nm) nm[nl++] = *q++;
+          nm[nl] = 0;
+          if (nl && !nki_is_supported_findmod(nm) && !nki_has_mod_name(n, nm)) *mod = 1;
         }
       }
     }
@@ -1017,7 +1134,7 @@ static void nki_report_ignored(SfzBuild *b, const Nki *n) {
     int fx = 0, filt = 0, mod = 0, si;
     for (si = 0; si < n->nscripts && si < KSP_MAX_SCRIPT_SLOTS; si++) {
       int sfx = 0, sfilt = 0, smod = 0;
-      nki_scan_script_support(n->scripts[si], &sfx, &sfilt, &smod);
+      nki_scan_script_support(n, n->scripts[si], &sfx, &sfilt, &smod);
       fx |= sfx; filt |= sfilt; mod |= smod;
     }
     if (n->nscripts > KSP_MAX_SCRIPT_SLOTS) sfz_ignored(b, "extra KSP script slots");
@@ -1159,7 +1276,23 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g, int script) {
     } else {
       switch (m->target) {
         case NKIM_T_CUTOFF:
-          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+          if (m->shaper >= 0 && m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+            char vv[64];
+            snprintf(nm, sizeof nm, "samplosis_shaped_cutoff_cc%d", m->cc);
+            snprintf(vv, sizeof vv, "%.9g %d", nki_clampd(m->intensity * 12000.0, -32767, 32767),
+                     100 + m->shaper);
+            sfz_opcode(b, nm, vv);
+          } else if (m->shaper >= 0 && m->source == NKIM_S_VELOCITY) {
+            char vv[64];
+            snprintf(vv, sizeof vv, "%.9g %d", nki_clampd(m->intensity * 9600.0, -32767, 32767),
+                     100 + m->shaper);
+            sfz_opcode(b, "samplosis_shaped_cutoff_vel", vv);
+          } else if (m->shaper >= 0 && m->source == NKIM_S_KEYPOS) {
+            char vv[64];
+            snprintf(vv, sizeof vv, "%.9g %d", nki_clampd(m->intensity * 12000.0, -32767, 32767),
+                     100 + m->shaper);
+            sfz_opcode(b, "samplosis_shaped_cutoff_key", vv);
+          } else if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
             snprintf(nm, sizeof nm, "cutoff_oncc%d", m->cc);
             nki_opd(b, nm, nki_clampd(m->intensity * 12000.0, -9600, 9600));
           } else if (m->source == NKIM_S_VELOCITY) {
@@ -1188,15 +1321,19 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g, int script) {
                             m->target == NKIM_T_AHDSR_HOLD ? "hold" :
                             m->target == NKIM_T_AHDSR_DECAY ? "decay" :
                             m->target == NKIM_T_AHDSR_SUSTAIN ? "sustain" : "release";
-          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128) {
+          if (m->source == NKIM_S_CC && m->cc >= 0 && m->cc < 128)
             snprintf(nm, sizeof nm, "samplosis_ktime_%s_cc%d", stg, m->cc);
-            nki_opd(b, nm, m->intensity);
-          } else if (m->source == NKIM_S_VELOCITY) {
+          else if (m->source == NKIM_S_VELOCITY)
             snprintf(nm, sizeof nm, "samplosis_ktime_%s_vel", stg);
-            nki_opd(b, nm, m->intensity);
-          } else if (m->source == NKIM_S_KEYPOS) {
+          else if (m->source == NKIM_S_KEYPOS)
             snprintf(nm, sizeof nm, "samplosis_ktime_%s_key", stg);
-            nki_opd(b, nm, m->intensity);
+          else nm[0] = 0;
+          if (nm[0]) {
+            if (m->shaper >= 0) {
+              char vv[64];
+              snprintf(vv, sizeof vv, "%.9g %d", m->intensity, 100 + m->shaper);
+              sfz_opcode(b, nm, vv);
+            } else nki_opd(b, nm, m->intensity);
           }
           break;
         }
@@ -1215,7 +1352,7 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g, int script) {
    script-driven font (script mode keeps every group and leaves start criteria to the KSP script) */
 static int nki_feed_raw(SfzBuild *b, Nki *n, int script) {
   int gi, i, sw_lo = 128, sw_hi = -1, any_solo = 0, len, pos;
-  if (!script) for (gi = 0; gi < n->ncurves; gi++) {
+  for (gi = 0; gi < n->ncurves; gi++) {
     int k; char nm[16];
     sfz_header(b, "curve");
     nki_opi(b, "curve_index", 100 + gi);
@@ -1880,7 +2017,7 @@ static void k2_parse_group(Nki *n, const KxDoc *d, int ge, int index_attr) {
           if (strcmp(kx_ename(d, t), "Target")) continue;
           tn = kx_v(d, t, "target"); in = kx_d(d, t, "intensity", 1);
           if (!tn) continue;
-          nki_handle_external_mod(n, g, tn, stype, cc, in, 0, NULL);
+          nki_handle_external_mod(n, g, tn, stype, cc, in, 0, -1, kx_v(d, c, "name"));
         }
       }
     }
@@ -2027,6 +2164,8 @@ static void k2_parse_target_env(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
     if (!tn) continue;
     intensity = kx_d(d, t, "intensity", 1);
     target = nki_mod_target(tn);
+    nki_add_mod_name(g, kx_v(d, mod, "name"), target, env >= 0 ? NKIM_S_ENV : lfo >= 0 ? NKIM_S_LFO : 0,
+                     intensity, lfo >= 0);
     if (env >= 0) {
       const char *type = kx_attr(d, env, "type");
       double a = kx_d(d, env, "attack", 0), h = kx_d(d, env, "hold", 0), dec = kx_d(d, env, "decay", 0);
@@ -2514,6 +2653,8 @@ static void k1_parse_intmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
   env = kx_child(d, mod, "Envelope");
   lfo = kx_child(d, mod, "LFO");
   if (lfo < 0) lfo = kx_child(d, mod, "Lfo");
+  nki_add_mod_name(g, k1_v(d, mod, "name"), target_id, env >= 0 ? NKIM_S_ENV : lfo >= 0 ? NKIM_S_LFO : 0,
+                   inten, lfo >= 0);
   if (env >= 0) {
     const char *type = kx_attr(d, env, "type");
     double a = k1_d(d, env, "attack", 0), h = k1_d(d, env, "hold", 0), dec = k1_d(d, env, "decay", 0);
@@ -2575,7 +2716,7 @@ static void k1_parse_extmod(Nki *n, NkiGroup *g, const KxDoc *d, int mod) {
   if (!src || !target) return;
   stype = nki_xml_source_stype(src);
   if (stype == 4) cc = k1_i(d, mod, "ccNumber", -1);
-  nki_handle_external_mod(n, g, target, stype, cc, inten, 0, NULL);
+  nki_handle_external_mod(n, g, target, stype, cc, inten, 0, -1, k1_v(d, mod, "name"));
 }
 
 static void k1_parse_group(Nki *n, const KxDoc *d, int ge, int index_attr) {
@@ -6061,7 +6202,7 @@ static void nki_free(Nki *x) {
     x->parts = NULL; x->nparts = 0;
   }
   for (i = 0; i < x->ns; i++) { free(x->s[i].path); free(x->s[i].name); free(x->s[i].rel); }
-  for (i = 0; i < x->ng; i++) free(x->g[i].mods);
+  for (i = 0; i < x->ng; i++) { free(x->g[i].mods); free(x->g[i].names); }
   free(x->s); free(x->g); free(x->z);
   for (i = 0; i < x->nsnaps; i++) {
     int r;
@@ -6217,6 +6358,22 @@ static int nki_make_ksp_font(SmpFont *f, Nki *x) {
             p->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].depth = (float)n->g[i].ccvol[k].depth;
             p->group_ccvol[i * KSP_MAX_GROUP_CCVOL + k].curve = n->g[i].ccvol[k].curve;
           }
+        }
+      }
+      {
+        int total = 0, gi, ni, k = 0;
+        for (gi = 0; gi < n->ng; gi++) total += n->g[gi].nnames;
+        if (total > 0) {
+          p->mod_names = calloc((size_t)total, sizeof *p->mod_names);
+          if (!p->mod_names) { ksp_font_free(kf); return 0; }
+          for (gi = 0; gi < n->ng; gi++) for (ni = 0; ni < n->g[gi].nnames; ni++) {
+            const struct NkiModName *nm = &n->g[gi].names[ni];
+            KspModName *km = &p->mod_names[k++];
+            snprintf(km->name, sizeof km->name, "%s", nm->name);
+            km->group = gi; km->target = nm->target; km->is_lfo = nm->is_lfo;
+            km->intensity = (float)nki_clampd(fabs(nm->intensity), 0.0, 1.0);
+          }
+          p->nmod_names = k;
         }
       }
       if (f->rstart) { r0 = f->rstart[pi]; nr = f->rstart[pi + 1] - r0; }

@@ -4647,6 +4647,7 @@ void ksp_font_free(KspFont *kf) {
         free(p->group_names);
       }
       free(p->group_ccvol); free(p->group_nccvol); free(p->cc_curves);
+      free(p->mod_names);
       if (p->zone_names) {
         for (j = 0; j < p->nzones; j++) free(p->zone_names[j]);
         free(p->zone_names);

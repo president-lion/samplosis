@@ -120,6 +120,7 @@ struct SmpFont {
      regions [rstart[i], rstart[i+1]). The modulator lists live in the same block, shared where identical. */
   SmpSfRegion *regions; int nregions;
   int *rstart;
+  const float *mod_curves; int nmod_curves;   /* 128-point modulation shaper curves (SmpSfMod.trans 0x8000|index) */
   /* Built by sf_finish_regions at open, immutable after:
      - swmask: per phdr preset, 16 bytes: a 128-bit mask of the keyswitch keys (the regions' sw_lokey..sw_hikey
        ranges, in a preset with some sw_last, and sw_last keys), which set the last keyswitch and never sound. NULL

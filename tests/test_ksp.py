@@ -8,7 +8,8 @@ import soundfile as sf
 from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub, pchunk, loop_array,
                       k2_xml, k2_group, k2_zone, write_k2, k2path, write_k5_nkm,
                       k42_scripted_program, k42_scripted_stream, k42_nkm_stream, k42_header, k42_standalone,
-                      fastlz_literals, structured, fixed_array, internal_mod_blob, external_mod_blob)
+                      fastlz_literals, structured, fixed_array, internal_mod_blob, external_mod_blob,
+                      shaper_blob)
 from test_sf2 import sf_open, presets, regions
 from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
 
@@ -4862,6 +4863,67 @@ def test_nki_cc_envelope_time_modulation_uses_kontakt_curve(lib, tmp_path):
     w = slice(int(0.18 * OUT), int(0.5 * OUT))
     ur = _rms(up[w]); dr = _rms(down[w])
     assert ur > 0.004 and ur > dr * 3.0, (ur, dr)
+
+
+def test_scripted_nki_cc_cutoff_uses_external_shaper_curve(lib, tmp_path):
+    """A CC-to-cutoff modulator with an active modulation shaper follows the curve across the CC range."""
+    curve = shaper_blob(curve=[(0.0, 0.0), (1.0, 1.0)])
+    cc = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(4, "filterCutoff", 1.0, cc=1, shaper=curve))]))
+    nki = _scripted_mod_nki(tmp_path, "FilterShapedCC", cc)
+    up = _render(lib, nki, 0, tmp_path, "shaped_cc_up", secs=0.2,
+                 events="midi 176 1 127 0\nmidi 144 60 100 0\n")
+    down = _render(lib, nki, 0, tmp_path, "shaped_cc_dn", secs=0.2,
+                   events="midi 176 1 0 0\nmidi 144 60 100 0\n")
+    up_r = _rms(up[int(0.03 * OUT):int(0.18 * OUT)])
+    down_r = _rms(down[int(0.03 * OUT):int(0.18 * OUT)])
+    assert up_r > 0.01 and up_r > down_r * 2.5, (up_r, down_r)
+
+
+def test_generic_nki_modulator_names_find_mod_and_volume_intensity(lib, tmp_path):
+    """find_mod finds a named NKI modulator from the group metadata, get/set ENGINE_PAR_MOD_TARGET_INTENSITY
+    round-trips its value, and a volume target scales the played group."""
+    def make(tag, set_value):
+        inst = tmp_path / tag / "Instruments"
+        inst.mkdir(parents=True)
+        n = RATE
+        write_wav(inst / "a.wav", sine(n, 440.0))
+        script = """{ Compiled on test }
+on init
+  declare $ok := 0
+  declare $m := -1
+  declare $before := 0
+  declare $after := 0
+  $m := find_mod(0, "MY_VOL")
+  $before := get_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 0, $m, -1)
+  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, %d, 0, $m, -1)
+  $after := get_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, 0, $m, -1)
+  if ($m >= 0 and $before = 500000 and $after = %d)
+    $ok := 1
+  end if
+end on
+on note
+  ignore_event($EVENT_ID)
+  if ($ok = 1)
+    play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 60000)
+  end if
+end on
+""" % (set_value, set_value)
+        mods = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(9, "volume", 0.5, name="MY_VOL"))], slots=32))
+        return write_k5_nki(inst / (tag + ".nki"), name=tag,
+                            groups=[(group_pub("G0"), mods)],
+                            zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                                num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                            files=["a.wav"], script=script)
+    p0 = make("GenMod0", 0)
+    f = opened(lib, p0)
+    try:
+        assert ignored(lib, f) == (0, "")      # a named NKI modulator find_mod can return is supported
+    finally:
+        lib.smp_sf_close(f)
+    dry = _render(lib, p0, 0, tmp_path, "gen_mod_0", secs=0.2)
+    half = _render(lib, make("GenMod25", 250000), 0, tmp_path, "gen_mod_25", secs=0.2)
+    assert _rms(dry) > 0.01
+    assert 0.68 < _rms(half) / _rms(dry) < 0.82, (_rms(dry), _rms(half))
 
 
 def test_ksp_note_expressions_and_ump_per_note_controllers_shape_voices(lib, tmp_path):

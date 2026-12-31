@@ -191,8 +191,9 @@ typedef struct {
      5 sqrt x, 6 sqrt (1 - x); others (and any a <curve> redefines) the file's own */
   int nccm; struct { uint8_t cc, target, curve; double amount; } ccm[MAX_CCM];
   int layer;                                   /* samplosis_layer (Decent Sampler's knobs): cond.layer */
-  /* NKI Kontakt envelope time modulation (samplosis_ktime_*) and constant modulators */
-  int nkmod; struct { uint8_t stage; uint16_t src; double amount; } kmod[16];
+  /* NKI Kontakt envelope time modulation (samplosis_ktime_*) and constant/shaped modulators */
+  int nkmod; struct { uint8_t stage; uint16_t src; double amount; int curve; } kmod[16];
+  int nshaped; struct { uint16_t dest, src; double amount; int curve; } shaped[16];
   double const_pan, const_cutoff;              /* percent, cents */
 } Opts;
 
@@ -457,9 +458,23 @@ static int env_stage(const char *s) {
   return -1;
 }
 
-/* samplosis_ktime_<stage>_<vel|key|ccN>=<intensity>: Kontakt's log-knob envelope time modulation */
+/* samplosis_ktime_<stage>_<vel|key|ccN>=<intensity> [<curve-index>]: Kontakt's log-knob envelope time
+   modulation, optionally through a <curve> shaper */
+static int num2(const char *v, double *a, int *b) {
+  char *e; double d;
+  while (ws(*v)) v++;
+  d = strtod(v, &e);
+  if (e == v || !isfinite(d)) return 0;
+  *a = d; *b = -1;
+  while (ws(*e) || *e == ',') e++;
+  if (*e) {
+    char *e2; long k = strtol(e, &e2, 10);
+    if (e2 != e) *b = (int)k;
+  }
+  return 1;
+}
 static void ktime_opcode(Opts *o, const char *s, const char *v) {
-  char stage[16]; const char *us; size_t n; double d; int st, src = -1;
+  char stage[16]; const char *us; size_t n; double d; int st, src = -1, curve = -1;
   us = strchr(s, '_');
   if (!us || (n = (size_t)(us - s)) == 0 || n >= sizeof stage) return;
   memcpy(stage, s, n); stage[n] = 0;
@@ -472,11 +487,29 @@ static void ktime_opcode(Opts *o, const char *s, const char *v) {
     if (*e || k < 0 || k > 127) return;
     src = 0x0080 | (int)k;
   } else return;
-  if (!num(v, &d) || o->nkmod >= 16) return;
+  if (!num2(v, &d, &curve) || o->nkmod >= 16) return;
   o->kmod[o->nkmod].stage = (uint8_t)st;
   o->kmod[o->nkmod].src = (uint16_t)src;
   o->kmod[o->nkmod].amount = d;
+  o->kmod[o->nkmod].curve = curve;
   o->nkmod++;
+}
+/* samplosis_shaped_cutoff_<vel|key|ccN>=<amount> <curve-index>: cutoff modulation through a shaper curve */
+static void shaped_cutoff_opcode(Opts *o, const char *s, const char *v) {
+  double amt; int curve = -1, src = -1;
+  if (!strcmp(s, "vel")) src = 0x0002;
+  else if (!strcmp(s, "key")) src = 0x0003;
+  else if (!strncmp(s, "cc", 2) && s[2] >= '0' && s[2] <= '9') {
+    char *e; long k = strtol(s + 2, &e, 10);
+    if (*e || k < 0 || k > 127) return;
+    src = 0x0080 | (int)k;
+  } else return;
+  if (!num2(v, &amt, &curve) || curve < 0 || o->nshaped >= 16) return;
+  o->shaped[o->nshaped].dest = 8;
+  o->shaped[o->nshaped].src = (uint16_t)src;
+  o->shaped[o->nshaped].amount = amt;
+  o->shaped[o->nshaped].curve = curve;
+  o->nshaped++;
 }
 
 /* an LFO opcode's last part: freq, delay, pitch, volume, cutoff */
@@ -790,6 +823,7 @@ static void opcode(P *p, Opts *o, const char *nm, const char *v) {
     else if (IS("samplosis_const_pan") && num(v, &d)) o->const_pan = d;
     else if (IS("samplosis_const_cutoff") && num(v, &d)) o->const_cutoff = d;
     else if (!strncmp(nm, "samplosis_ktime_", 16)) ktime_opcode(o, nm + 16, v);
+    else if (!strncmp(nm, "samplosis_shaped_cutoff_", 24)) shaped_cutoff_opcode(o, nm + 24, v);
     return;
   }
   if (!strncmp(nm, "xfin_", 5) || !strncmp(nm, "xfout_", 6)) {   /* controller crossfades: xfin_locc67=64 */
@@ -1811,6 +1845,12 @@ static int add_mods(P *p, const SmpSfMod *m, int n) {
 }
 
 /* amp_velcurve_N's points as 128 values, linear between the points given (0 at 0 and 1 at 127 unless given) */
+static int add_curve_values(P *p, const float *c) {
+  if (p->nc && !memcmp(p->curves + (size_t)(p->nc - 1) * 128, c, 128 * sizeof(float))) return p->nc - 1;
+  if (!grow((void **)&p->curves, &p->capc, (p->nc + 1) * 128, sizeof(float))) { p->oom = 1; return -1; }
+  memcpy(p->curves + (size_t)p->nc * 128, c, 128 * sizeof(float));
+  return p->nc++;
+}
 static int add_curve(P *p, const Opts *o) {
   float c[128]; int i, last = 0;
   float lv = o->velset[0] ? o->velcurve[0] : 0;
@@ -1823,10 +1863,14 @@ static int add_curve(P *p, const Opts *o) {
       last = i; lv = v;
     }
   }
-  if (p->nc && !memcmp(p->curves + (size_t)(p->nc - 1) * 128, c, sizeof c)) return p->nc - 1;
-  if (!grow((void **)&p->curves, &p->capc, (p->nc + 1) * 128, sizeof(float))) { p->oom = 1; return -1; }
-  memcpy(p->curves + (size_t)p->nc * 128, c, sizeof c);
-  return p->nc++;
+  return add_curve_values(p, c);
+}
+/* a modulation shaper <curve> index as 128 values in p->curves */
+static int add_shaper_curve(P *p, int id) {
+  float c[128]; int i;
+  if (id < 0) return -1;
+  for (i = 0; i < 128; i++) c[i] = (float)clampd(curve_val(p, id, i), 0.0, 1.0);
+  return add_curve_values(p, c);
 }
 
 /* a controller's value before any MIDI: set_ccN's, else what a reset gives it (CC7 100, CC10 64, CC11 127, else 0) */
@@ -2003,7 +2047,7 @@ static void finish_region(P *p) {
   int64_t start, endx, ls_abs, le_abs;
   uint32_t at = 0, hf, rate;
   SmpSfRegion r;
-  SmpSfMod m[16 + MAX_CCM + 24];
+  SmpSfMod m[16 + MAX_CCM + 48];
   double db, fc_raw;
   if (p->collect) { if (o->sample[0]) sample_file(p, o->sample); return; }
   fold_static(p, &p->region);
@@ -2257,9 +2301,25 @@ static void finish_region(P *p) {
     {
       int k;
       for (k = 0; k < o->nkmod; k++) {
+        uint16_t tr = 0;
+        if (o->kmod[k].curve >= 0) {
+          int cs = add_shaper_curve(p, o->kmod[k].curve);
+          if (cs >= 0) tr = (uint16_t)(0x8000u | 0x4000u | (unsigned)cs);
+        }
         SmpSfMod w = {o->kmod[k].src, (uint16_t)(SF_DEST_AMP_K_DELAY + o->kmod[k].stage),
                       (int16_t)clampi((int)floor(clampd(o->kmod[k].amount, -1.0, 1.0) * 1000.0 +
-                                                 (o->kmod[k].amount >= 0 ? 0.5 : -0.5)), -1000, 1000), 0, 0};
+                                                 (o->kmod[k].amount >= 0 ? 0.5 : -0.5)), -1000, 1000), 0, tr};
+        m[nmod++] = w;
+      }
+      for (k = 0; k < o->nshaped; k++) {
+        uint16_t tr = 0;
+        if (o->shaped[k].curve >= 0) {
+          int cs = add_shaper_curve(p, o->shaped[k].curve);
+          if (cs >= 0) tr = (uint16_t)(0x8000u | (unsigned)cs);
+        }
+        SmpSfMod w = {o->shaped[k].src, o->shaped[k].dest,
+                      (int16_t)clampi((int)floor(o->shaped[k].amount + (o->shaped[k].amount >= 0 ? 0.5 : -0.5)),
+                                      -32768, 32767), 0, tr};
         m[nmod++] = w;
       }
       if (o->const_pan != 0) {
@@ -2948,6 +3008,8 @@ int sfz_build(SmpFont *f, const char *path, SfzFeed feed, void *ctx, int (*cance
     if (!block) { snprintf(why, (size_t)wcap, "out of memory"); goto done; }
     f->regions = (SmpSfRegion *)block;
     f->rstart = (int *)(block + sreg);
+    f->mod_curves = (const float *)(block + cur_at);
+    f->nmod_curves = p->nc;
     mods = (SmpSfMod *)(block + mod_at);
     curves = (float *)(block + cur_at);
     xds = (SmpSfxDsp *)(block + xd_at);

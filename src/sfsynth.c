@@ -249,6 +249,7 @@ enum {
   KSPMOD_TABLE_PAN, KSPMOD_TABLE_CUTOFF, KSPMOD_TABLE_LFO,
   KSPMOD_VEL_VOLUME, KSPMOD_PB_PITCH
 };
+#define KSPMOD_GENERIC_BASE 64
 
 typedef struct { char *name; int size, is_str; int *vals; char *sval; } PgsKey;
 
@@ -275,6 +276,7 @@ struct ScriptCtx {
   uint8_t *group_lfo_bypass;
   float *group_vel_int;           /* velocity->volume modulator intensity 0..1, -1 until set */
   float *group_pb_range;          /* pitch-bend->pitch modulator intensity (stored) */
+  float *gmod_int;                /* per named NKI modulator intensity (KSPMOD_GENERIC_BASE + index) */
   /* per-group insert slots (8 slots per group) and the stereo modeller width per group */
   uint8_t *gslot_type, *gslot_sub, *gslot_bypass;
   float *gslot_fc, *gslot_q;
@@ -2150,6 +2152,42 @@ static void script_fx_set_param(ScriptCtx *sc, KspFx *fx, int slot, int par, dou
   }
   kspfx_set_param(fx, slot, par, value);
 }
+static int gmod_index(const ScriptCtx *sc, int slot) {
+  int i;
+  if (!sc || !sc->part || slot < KSPMOD_GENERIC_BASE || !sc->gmod_int) return -1;
+  i = slot - KSPMOD_GENERIC_BASE;
+  return i >= 0 && i < sc->part->nmod_names ? i : -1;
+}
+static void gmod_apply(ScriptCtx *sc, int i, float amt) {
+  const KspModName *m;
+  int g;
+  if (!sc || !sc->part || i < 0 || i >= sc->part->nmod_names) return;
+  m = &sc->part->mod_names[i];
+  g = m->group;
+  if (g < 0 || g >= sc->ngroups) return;
+  if (m->is_lfo) {
+    sc->group_lfo_depth[g] = amt;
+    script_update_lfo_group(sc, g);
+    return;
+  }
+  if (m->target == KSP_GMOD_VOLUME) {
+    sc->group_mod_tvol[g] = amt;
+    script_update_group_gain(sc, g);
+  } else if (m->target == KSP_GMOD_CUTOFF) {
+    sc->group_cut_mod[g] = amt;
+    script_update_group_filter(sc, g);
+  } else if (m->target == KSP_GMOD_PAN) {
+    sc->group_cvpan_int[g] = amt;
+    sc->group_pan_tbl[g] = 1;
+    sc->group_cvpan[g] = (sc->group_cvpan_inv[g] ? 1.0f : -1.0f) * amt * amt;
+    script_update_group_pan(sc, g);
+  } else if (m->target == KSP_GMOD_PITCH) {
+    float old = sc->group_cvpitch[g];
+    sc->group_cvpitch_int[g] = amt;
+    sc->group_cvpitch[g] = cvpitch_value(sc, g);
+    script_update_group_pitch(sc, g, old);
+  }
+}
 static void host_set_engine_par(void *ctx, int par, double value, int group, int slot, int bus) {
   ScriptCtx *sc = (ScriptCtx *)ctx; int i, bi; double *stored;
   stored = ep_slot(sc, par, group, slot, bus, 1);
@@ -2345,8 +2383,18 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
   if (par == KSP_EP_MOD_INTENSITY) {
     float amt = (float)(value / 1000000.0);
     if (amt < 0) amt = 0; if (amt > 1) amt = 1;
+    if (slot >= KSPMOD_GENERIC_BASE) {
+      int gi = gmod_index(sc, slot);
+      if (gi >= 0) { sc->gmod_int[gi] = amt; gmod_apply(sc, gi, amt); }
+      return;
+    }
     if (slot == KSPMOD_VEL_VOLUME) { if (sc->group_vel_int) sc->group_vel_int[group] = amt; return; }
     if (slot == KSPMOD_PB_PITCH) { if (sc->group_pb_range) sc->group_pb_range[group] = amt; return; }
+    if (slot == KSPMOD_TABLE_LFO) {
+      sc->group_lfo_depth[group] = amt;
+      script_update_lfo_group(sc, group);
+      return;
+    }
     if (slot == KSPMOD_GLOBAL_ADSR) sc->group_mod_adsr[group] = amt;
     else if (slot == KSPMOD_VOL_ENV_TABLE) sc->group_mod_venv[group] = amt;
     else if (slot == KSPMOD_TABLE_VOL) sc->group_mod_tvol[group] = amt;
@@ -2379,18 +2427,55 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
     } else return;
     script_update_group_gain(sc, group);
   } else if (par == KSP_EP_MOD_BYPASS) {
-    if (slot == KSPMOD_LFO_SINE) {
+    int gi = gmod_index(sc, slot);
+    if (gi >= 0) {
+      const KspModName *m = &sc->part->mod_names[gi];
+      if (m->is_lfo && m->group >= 0 && m->group < sc->ngroups) {
+        sc->group_lfo_bypass[m->group] = value != 0;
+        script_update_lfo_group(sc, m->group);
+      }
+      return;
+    }
+    if (slot == KSPMOD_LFO_SINE || slot == KSPMOD_TABLE_LFO) {
       sc->group_lfo_bypass[group] = value != 0;
       script_update_lfo_group(sc, group);
     }
   } else if (par == KSP_EP_MOD_FREQUENCY) {
-    if (slot == KSPMOD_LFO_SINE) {
+    int gi = gmod_index(sc, slot);
+    if (gi >= 0) {
+      const KspModName *m = &sc->part->mod_names[gi];
+      if (m->is_lfo && m->group >= 0 && m->group < sc->ngroups) {
+        sc->group_lfo_freq[m->group] = value > 0 ? (float)(value / 100000.0) : 0;
+        script_update_lfo_group(sc, m->group);
+      }
+      return;
+    }
+    if (slot == KSPMOD_LFO_SINE || slot == KSPMOD_TABLE_LFO) {
       sc->group_lfo_freq[group] = value > 0 ? (float)(value / 100000.0) : 0;
       script_update_lfo_group(sc, group);
     }
   } else if (par == KSP_EP_MOD_FREQ_UNIT) {
     /* absolute frequency units are what the script always uses */
   } else if (par == KSP_EP_MOD_INVERT) {
+    int gi = gmod_index(sc, slot);
+    if (gi >= 0) {
+      const KspModName *m = &sc->part->mod_names[gi];
+      int g = m->group;
+      if (g >= 0 && g < sc->ngroups) {
+        if (m->target == KSP_GMOD_PAN) {
+          sc->group_cvpan_inv[g] = value != 0;
+          sc->group_cvpan[g] = (sc->group_cvpan_inv[g] ? 1.0f : -1.0f) *
+                               sc->group_cvpan_int[g] * sc->group_cvpan_int[g];
+          script_update_group_pan(sc, g);
+        } else if (m->target == KSP_GMOD_PITCH) {
+          float old = sc->group_cvpitch[g];
+          sc->group_cvpitch_inv[g] = value != 0;
+          sc->group_cvpitch[g] = cvpitch_value(sc, g);
+          script_update_group_pitch(sc, g, old);
+        }
+      }
+      return;
+    }
     if (slot == KSPMOD_CV_PAN || slot == KSPMOD_TABLE_PAN) {
       float a = sc->group_cvpan_int[group];
       int tbl = slot == KSPMOD_TABLE_PAN || (slot == KSPMOD_CV_PAN && sc->group_pan_tbl[group]);
@@ -2440,6 +2525,10 @@ static void host_set_engine_par(void *ctx, int par, double value, int group, int
 }
 static double host_get_engine_par(void *ctx, int par, int group, int slot, int bus) {
   ScriptCtx *sc = (ScriptCtx *)ctx; double *stored; int bi;
+  if (par == KSP_EP_MOD_INTENSITY && slot >= KSPMOD_GENERIC_BASE) {
+    int gi = gmod_index(sc, slot);
+    if (gi >= 0) return (double)sc->gmod_int[gi] * 1000000.0;
+  }
   stored = ep_slot(sc, par, group, slot, bus, 0);
   if (stored && par != KSP_EP_OUTPUT_CHANNEL) return *stored;
   bi = script_bus_index(bus);
@@ -2754,7 +2843,7 @@ static void host_zone_set_loop(void *ctx, int zone, int loop, int par, int value
   sc->loop_ov[((size_t)zi * 8u + (size_t)loop) * KSP_LP_NPARAMS + par] = value;
 }
 static int host_find_mod(void *ctx, int zone, const char *name) {
-  (void)ctx; (void)zone;
+  ScriptCtx *sc = (ScriptCtx *)ctx;
   if (!name) return -1;
   if (!_stricmp(name, "GLOBAL_ADSR")) return KSPMOD_GLOBAL_ADSR;
   if (!_stricmp(name, "VOL_ENV_TABLE")) return KSPMOD_VOL_ENV_TABLE;
@@ -2770,6 +2859,14 @@ static int host_find_mod(void *ctx, int zone, const char *name) {
   if (!_stricmp(name, "TABLE_LFO")) return KSPMOD_TABLE_LFO;
   if (!_stricmp(name, "VEL_VOLUME")) return KSPMOD_VEL_VOLUME;
   if (!_stricmp(name, "PB_PITCH")) return KSPMOD_PB_PITCH;
+  if (sc && sc->part && sc->part->mod_names) {
+    int i;
+    for (i = 0; i < sc->part->nmod_names; i++) {
+      const KspModName *m = &sc->part->mod_names[i];
+      if ((zone < 0 || m->group == zone) && !_stricmp(m->name, name))
+        return KSPMOD_GENERIC_BASE + i;
+    }
+  }
   return -1;
 }
 static void host_set_controller(void *ctx, int dest, int value) {
@@ -3263,7 +3360,7 @@ static void script_ctx_dispose(ScriptCtx *sc) {
   free(sc->group_xy_lpf); free(sc->group_xy_hpf);
   free(sc->group_att); free(sc->group_hold); free(sc->group_dec); free(sc->group_sus); free(sc->group_rel);
   free(sc->group_lfo_freq); free(sc->group_lfo_depth); free(sc->group_lfo_bypass);
-  free(sc->group_vel_int); free(sc->group_pb_range);
+  free(sc->group_vel_int); free(sc->group_pb_range); free(sc->gmod_int);
   free(sc->gslot_type); free(sc->gslot_sub); free(sc->gslot_bypass); free(sc->gslot_fc); free(sc->gslot_q);
   free(sc->gslot_send); free(sc->group_out); free(sc->group_phase_inv); free(sc->group_lr_swap);
   if (sc->gfx) {
@@ -3331,6 +3428,8 @@ static void script_channel_configure(SmpSynth *s, int c) {
   sc->group_lfo_bypass = malloc((size_t)(sc->ngroups ? sc->ngroups : 1));
   sc->group_vel_int = malloc((size_t)(sc->ngroups ? sc->ngroups : 1) * sizeof *sc->group_vel_int);
   sc->group_pb_range = calloc((size_t)(sc->ngroups ? sc->ngroups : 1), sizeof *sc->group_pb_range);
+  sc->gmod_int = kp->nmod_names > 0 ? calloc((size_t)kp->nmod_names, sizeof *sc->gmod_int) : NULL;
+  if (sc->gmod_int) for (i = 0; i < kp->nmod_names; i++) sc->gmod_int[i] = kp->mod_names[i].intensity;
   sc->gslot_type = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
   sc->gslot_sub = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
   sc->gslot_bypass = calloc((size_t)((sc->ngroups ? sc->ngroups : 1) * 8), 1);
@@ -3390,7 +3489,7 @@ static void script_channel_configure(SmpSynth *s, int c) {
       !sc->group_xy_lpf || !sc->group_xy_hpf ||
       !sc->group_att || !sc->group_hold || !sc->group_dec || !sc->group_sus || !sc->group_rel ||
       !sc->group_lfo_freq || !sc->group_lfo_depth || !sc->group_lfo_bypass ||
-      !sc->group_vel_int || !sc->group_pb_range ||
+      !sc->group_vel_int || !sc->group_pb_range || (kp->nmod_names > 0 && !sc->gmod_int) ||
       !sc->gslot_type || !sc->gslot_sub || !sc->gslot_bypass || !sc->gslot_fc || !sc->gslot_q ||
       !sc->gslot_send || !sc->gfx || !sc->grp_l || !sc->grp_r ||
       !sc->group_out || !sc->group_phase_inv || !sc->group_lr_swap ||

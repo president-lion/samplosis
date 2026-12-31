@@ -300,15 +300,41 @@ def internal_lfo_blob(target="pitch", wave=0, freq=1.0, delay=0.0, phase=0.0, in
     return pub
 
 
-def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None, flags=0x10, name="SRC"):
+def shaper_blob(curve=None, table=None, active=True):
+    if curve is not None:
+        return bytes([2, 1 if active else 0, len(curve)]) + b"".join(
+            struct.pack("<3f", x, y, slope) for x, y, slope in
+            [(p[0], p[1], p[2] if len(p) > 2 else 0.0) for p in curve])
+    if table is not None:
+        return bytes([1, 1 if active else 0]) + b"".join(struct.pack("<f", v) for v in table)
+    return b"\x00"
+
+
+def external_mod_target_blob(target, intensity=1.0, flags=0x10, shaper=None):
+    b = ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
+    b += ascii_u32("VEL_VOLUME") + (shaper if shaper is not None else b"\x00")
+    return b
+
+
+def external_mod_blob(source_type, target="volume", intensity=1.0, cc=None, flags=0x10, name="SRC",
+                      shaper=None):
     # block: count, first modulated parameter, source
-    blk = u32(1) + ascii_u32(target) + f32(intensity) + u16(0xFFFF) + bytes([flags]) + struct.pack("<h", 0)
-    blk += ascii_u32("VEL_VOLUME") + b"\x00"                 # no modulation shaper
+    blk = u32(1) + external_mod_target_blob(target, intensity, flags, shaper)
     blk += ascii_u32(name) + u32(1) + u32(source_type)
     if source_type == 4:
         blk += bytes([cc if cc is not None else 1])
     pub = b"\x01\x00\x00" + u32(len(blk)) + blk
     return pub
+
+
+def external_mod_multi_blob(targets, source_type, cc=None, name="SRC"):
+    """targets: list of (target, intensity, flags, shaper), using one common source."""
+    blk = u32(len(targets)) + b"".join(
+        external_mod_target_blob(t, i, f, sh) for t, i, f, sh in targets)
+    blk += ascii_u32(name) + u32(1) + u32(source_type)
+    if source_type == 4:
+        blk += bytes([cc if cc is not None else 1])
+    return b"\x01\x00\x00" + u32(len(blk)) + blk
 
 
 def start_criteria(mode, key_min=0, key_max=127, cycle=0):
@@ -2079,6 +2105,84 @@ def test_nki_kontakt_envelope_time_modulation(lib, tmp_path):
         assert fr > sr * 3.0, (sr, fr)
     finally:
         lib.smp_sf_close(f)
+
+
+def test_nki_modulation_shaper_curves_and_multiple_targets(lib, tmp_path):
+    """External modulation shaper curves/tables shape cutoff and envelope time modulation, and all targets in
+    a multi-target external modulator are read."""
+    # velocity -> cutoff with a flat curve at y=0 (bipolar -1 closes the filter); neutral y=0.5 leaves it open
+    closed_curve = shaper_blob(curve=[(0.0, 0.0), (1.0, 0.0)])
+    neutral_curve = shaper_blob(curve=[(0.0, 0.5), (1.0, 0.5)])
+    closed = _mod_nki(tmp_path, "ShaperClosed", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(6, "filterCutoff", 1.0, shaper=closed_curve)),
+    ], slots=32)))
+    neutral = _mod_nki(tmp_path, "ShaperNeutral", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(6, "filterCutoff", 1.0, shaper=neutral_curve)),
+    ], slots=32)))
+    fc = opened(lib, closed); fn = opened(lib, neutral)
+    try:
+        assert ignored(lib, fc) == (0, "") and ignored(lib, fn) == (0, "")
+        rc = regions(lib, fc, 0)[0]
+        ms = [(rc.imod[i].dest, rc.imod[i].amount, rc.imod[i].trans) for i in range(rc.nimod)]
+        assert any(dest == 8 and (trans & 0x8000) for dest, amt, trans in ms), ms
+        xc, _ = note(lib, fc, 69, n=int(0.3 * OUT))
+        xn, _ = note(lib, fn, 69, n=int(0.3 * OUT))
+        w = slice(int(0.05 * OUT), int(0.25 * OUT))
+        c_rms = float(np.sqrt(np.mean(xc[w] ** 2))); n_rms = float(np.sqrt(np.mean(xn[w] ** 2)))
+        assert n_rms > 0.01 and c_rms < n_rms * 0.25, (c_rms, n_rms)
+    finally:
+        lib.smp_sf_close(fc); lib.smp_sf_close(fn)
+
+    # 128-step shaper table works the same way
+    flat_zero = [0.0] * 128
+    tbl = _mod_nki(tmp_path, "ShaperTable", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(6, "filterCutoff", 1.0, shaper=shaper_blob(table=flat_zero))),
+    ], slots=32)))
+    ft = opened(lib, tbl)
+    try:
+        assert ignored(lib, ft) == (0, "")
+        x, _ = note(lib, ft, 69, n=int(0.3 * OUT))
+        w = slice(int(0.05 * OUT), int(0.25 * OUT))
+        assert float(np.sqrt(np.mean(x[w] ** 2))) < 0.005
+    finally:
+        lib.smp_sf_close(ft)
+
+    # multi-target external modulator: shaped cutoff plus velocity-to-volume in one block
+    multi = _mod_nki(tmp_path, "MultiTargetMod", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_multi_blob([
+            ("filterCutoff", 1.0, 0x10, neutral_curve),
+            ("volume", 0.5, 0x10, None),
+        ], 6)),
+    ], slots=32)))
+    fm = opened(lib, multi)
+    try:
+        assert ignored(lib, fm) == (0, "")
+        rm = regions(lib, fm, 0)[0]
+        ms = [(rm.imod[i].dest, rm.imod[i].amount, rm.imod[i].trans) for i in range(rm.nimod)]
+        assert any(dest == 8 and (trans & 0x8000) for dest, amt, trans in ms), ms
+        assert rm.cond.amp_veltrack == 100 and rm.cond.amp_velcurve is not None
+    finally:
+        lib.smp_sf_close(fm)
+
+    # key-position -> envelope decay with shaper curve flat low (short) vs flat high (base 2 s)
+    env = internal_mod_blob(attack=0, hold=0, decay=2000, sustain=0, release=100, intensity=1.0,
+                            target="volume", source_name="ENV_AHDSR", source_index=2)
+    short = _mod_nki(tmp_path, "ShaperEnvShort", pchunk(0x3B, fixed_array([(0, 0x0D, env)])) +
+                     pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(
+                         5, "ahdsr_decay", 1.0, shaper=shaper_blob(curve=[(0.0, 0.2), (1.0, 0.2)])))], slots=32)))
+    long_ = _mod_nki(tmp_path, "ShaperEnvLong", pchunk(0x3B, fixed_array([(0, 0x0D, env)])) +
+                     pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(
+                         5, "ahdsr_decay", 1.0, shaper=shaper_blob(curve=[(0.0, 1.0), (1.0, 1.0)])))], slots=32)))
+    fs = opened(lib, short); fl = opened(lib, long_)
+    try:
+        assert ignored(lib, fs) == (0, "") and ignored(lib, fl) == (0, "")
+        xs, _ = note(lib, fs, 69, n=int(0.45 * OUT))
+        xl, _ = note(lib, fl, 69, n=int(0.45 * OUT))
+        w = slice(int(0.15 * OUT), int(0.42 * OUT))
+        sr = float(np.sqrt(np.mean(xs[w] ** 2))); lr = float(np.sqrt(np.mean(xl[w] ** 2)))
+        assert lr > 0.01 and sr < lr * 0.2, (sr, lr)
+    finally:
+        lib.smp_sf_close(fs); lib.smp_sf_close(fl)
 
 
 def test_nki_random_lfo_wave(lib, tmp_path):
