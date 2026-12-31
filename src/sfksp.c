@@ -2940,8 +2940,8 @@ static double call_builtin(KspState *st, const Expr *e) {
     case BI_COS: return cos(a0);
     case BI_LOG: return log(a0);
     case BI_INT_TO_REAL: return a0;
-    case BI_REAL_TO_INT: return (double)to_int(a0);
-    case BI_INT: return (double)to_int(a0);
+    case BI_REAL_TO_INT: return (double)(int)a0;     /* KSP truncates toward zero, like int() in NKSP */
+    case BI_INT: return (double)(int)a0;
     case BI_REAL: return a0;
     case BI_MSB: { uint32_t u = (uint32_t)to_i32(a0); return (double)((u >> 7) & 127u); }
     case BI_LSB: { uint32_t u = (uint32_t)to_i32(a0); return (double)(u & 127u); }

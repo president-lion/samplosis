@@ -460,6 +460,8 @@ static void script_rpn(SmpSynth *s, int c, int is_nrpn, int addr, int val);
 static void script_update_slot_gain(ScriptCtx *sc, int at);
 static int script_slot_pan(const ScriptCtx *sc, const Slot *t);
 static void script_update_event_pan(ScriptCtx *sc, int ei);
+static float draw(SmpSynth *s);
+static int region_seq_random_ok(SmpSynth *s, int c, const SmpSfRegion *r, float rnd);
 static float script_mod_gain(const ScriptCtx *sc, int group);
 static float script_lfo_factor(const ScriptCtx *sc, int group);
 static double script_cc_gain(const ScriptCtx *sc, int group);
@@ -1193,8 +1195,11 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
   const KspPart *kp = sc->part;
   ScriptEvent *ev = &sc->ev[ei];
   int k;
+  float rnd;
   if (!kp || !ev->active || ev->started) return;
   ev->started = 1;
+  s->serial++;
+  rnd = draw(s);
   if (ev->length_us > 0) ev->stop_at = (double)(s->now ? s->now : s->clock) + ev->length_us * 1e-6 * s->rate;
   for (k = 0; k < kp->nregions; k++) {
     const SmpSfRegion *r = &kp->regions[k];
@@ -1212,6 +1217,7 @@ static void script_start_event(SmpSynth *s, int c, ScriptCtx *sc, int ei) {
     if (!((ev->mask[g >> 3] >> (g & 7)) & 1)) continue;
     if (sc->group_purged && sc->group_purged[g]) continue;
     if (ev->key < lok || ev->key > hik || ev->vel < lov || ev->vel > hiv) continue;
+    if (!region_seq_random_ok(s, c, r, rnd)) continue;
     gg = sc->group_gain ? sc->group_gain[g] : 1.0f;
     if (gg <= 0) continue;
     at = free_slot(s);
@@ -1798,10 +1804,11 @@ static int script_group_filter_list(const ScriptCtx *sc, int group, ScriptGroupF
   }
   if (n == 0) {
     out[0].kind = SMP_FIL_LP; out[0].fc = sc->group_fc[group]; out[0].q = sc->group_q[group];
-    return 1;
+    n = 1;
   }
   for (i = 0; i < n; i++) {
-    double gv = out[i].fc * (1.0 - clamp01(sc->group_cut_mod[group]));
+    double gv = out[i].fc + clamp01(sc->group_cut_mod[group]) * 1003433.0;   /* full intensity: +12000 cents */
+    if (gv > 1000000.0) gv = 1000000.0;
     if (sc->group_xy_lpf[group] > 0) gv *= 1.0 - clamp01(sc->group_xy_lpf[group]);
     else if (sc->group_xy_hpf[group] > 0) {
       gv *= clamp01(sc->group_xy_hpf[group]);
@@ -3837,37 +3844,20 @@ static float draw(SmpSynth *s) {
   return (float)((x >> 8) * (1.0 / 16777216.0));
 }
 
-/* 1 when region r plays for this note event on channel c: a note-on (release 0; others is how many other keys are
-   down) or a note-off's release triggers (release 1). Its round-robin set advances here, once per event (serial),
-   when everything else holds, so call this for every region of the event, in any order, as often as needed. */
-static int cond_ok(SmpSynth *s, int c, const SmpSfRegion *r, int key, int vel, int release, float rnd, int others) {
-  Chan *h = &s->ch[c]; const SmpSfCond *d = &r->cond; int i;
-  if (key < r->lokey || key > r->hikey || vel < r->lovel || vel > r->hivel) return 0;
-  if (release) { if (d->trigger != SMP_TRIG_RELEASE) return 0; }
-  else switch (d->trigger) {
-    case SMP_TRIG_ATTACK: break;
-    case SMP_TRIG_FIRST: if (others) return 0; break;
-    case SMP_TRIG_LEGATO: if (!others) return 0; break;
-    default: return 0;
-  }
+/* Round-robin and random start-criteria conditions shared by normal and script-triggered notes. The round-robin
+   set advances once per event (serial), so it must be called for every region of the event. */
+static int region_seq_random_ok(SmpSynth *s, int c, const SmpSfRegion *r, float rnd) {
+  const SmpSfCond *d = &r->cond;
   if (rnd < d->lorand || (rnd >= d->hirand && d->hirand < 1)) return 0;
-  if (d->sw_lokey >= 0 && key >= d->sw_lokey && key <= d->sw_hikey && bit(sf_preset_swmask(s->cur, h->preset), key)) return 0;
-  if (d->sw_last >= 0 && (h->sw_last >= 0 ? h->sw_last : d->sw_default) != d->sw_last) return 0;
-  if (d->sw_down >= 0 && !h->held[d->sw_down]) return 0;
-  if (d->sw_up >= 0 && h->held[d->sw_up]) return 0;
-  if (d->sw_previous >= 0 && h->prev_key != d->sw_previous) return 0;
-  for (i = 0; i < d->locc_n && i < 4; i++)
-    if (h->c.cc[d->locc[i].cc & 127] < d->locc[i].lo || h->c.cc[d->locc[i].cc & 127] > d->locc[i].hi) return 0;
   if (d->seq_len && r->rr_set >= 0) {
-    Seq *q = s->sq; uint32_t *cnt; int rnd = 0;
-    if (!q || r->rr_set >= q->n) return d->seq_pos == 1;   /* never (the counters fit the font): the first step */
-    if (s->cur && s->cur->rr_random) {
+    Seq *q = s->sq; uint32_t *cnt; int seq_random = 0;
+    if (!q || r->rr_set >= q->n) return d->seq_pos == 1;
+    if (s->cur && s->cur->rr_random && s->cur->regions &&
+        r >= s->cur->regions && r < s->cur->regions + s->cur->nregions) {
       int idx = (int)(r - s->cur->regions);
-      if (idx >= 0 && idx < s->cur->nregions) rnd = s->cur->rr_random[idx];
+      if (idx >= 0 && idx < s->cur->nregions) seq_random = s->cur->rr_random[idx];
     }
-    if (rnd) {
-      /* seq_mode=random: one draw per set per event, never the same position twice in a row (the script's
-         random(0, count), with its repeat changed to the neighbour) */
+    if (seq_random) {
       uint32_t *pick = &q->seq[(size_t)c * q->n + r->rr_set];
       uint32_t *last = &q->last[(size_t)c * q->n + r->rr_set];
       if (q->stamp[r->rr_set] != s->serial) {
@@ -3885,6 +3875,30 @@ static int cond_ok(SmpSynth *s, int c, const SmpSfRegion *r, int key, int vel, i
       if ((int)((*cnt - 1) % d->seq_len) + 1 != d->seq_pos) return 0;
     }
   }
+  return 1;
+}
+
+/* 1 when region r plays for this note event on channel c: a note-on (release 0; others is how many other keys are
+   down) or a note-off's release triggers (release 1). Its round-robin set advances here, once per event (serial),
+   when everything else holds, so call this for every region of the event, in any order, as often as needed. */
+static int cond_ok(SmpSynth *s, int c, const SmpSfRegion *r, int key, int vel, int release, float rnd, int others) {
+  Chan *h = &s->ch[c]; const SmpSfCond *d = &r->cond; int i;
+  if (key < r->lokey || key > r->hikey || vel < r->lovel || vel > r->hivel) return 0;
+  if (release) { if (d->trigger != SMP_TRIG_RELEASE) return 0; }
+  else switch (d->trigger) {
+    case SMP_TRIG_ATTACK: break;
+    case SMP_TRIG_FIRST: if (others) return 0; break;
+    case SMP_TRIG_LEGATO: if (!others) return 0; break;
+    default: return 0;
+  }
+  if (d->sw_lokey >= 0 && key >= d->sw_lokey && key <= d->sw_hikey && bit(sf_preset_swmask(s->cur, h->preset), key)) return 0;
+  if (d->sw_last >= 0 && (h->sw_last >= 0 ? h->sw_last : d->sw_default) != d->sw_last) return 0;
+  if (d->sw_down >= 0 && !h->held[d->sw_down]) return 0;
+  if (d->sw_up >= 0 && h->held[d->sw_up]) return 0;
+  if (d->sw_previous >= 0 && h->prev_key != d->sw_previous) return 0;
+  for (i = 0; i < d->locc_n && i < 4; i++)
+    if (h->c.cc[d->locc[i].cc & 127] < d->locc[i].lo || h->c.cc[d->locc[i].cc & 127] > d->locc[i].hi) return 0;
+  if (!region_seq_random_ok(s, c, r, rnd)) return 0;
   return 1;
 }
 

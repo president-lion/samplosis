@@ -116,6 +116,18 @@ DEFAULT_TARGETS = [
            description="old XML scripted instrument"),
     Target("jazz_funk", r"D:\musiclibs\Orange Tree Samples Jazz Funk Kit\Jazz Funk Kit.nki",
            description="old XML monolith kit"),
+    Target("for_effect", r"E:\samplepacks\sfz\publicsamples-synths\publicsamples__Akai-AX80\Kontakt\ForEffect.nki",
+           description="saved insert delay with wet-only zero output gain"),
+    Target("em25_frontend", r"E:\samplepacks\sfz\publicsamples-synths\publicsamples__Elektronika-EM-25-K6\EM25 FrontEnd XL.nki",
+           description="saved wet/dry insert effects"),
+    Target("alarms_tenet", r"E:\samplepacks\Devastator Breakout Pro\Instruments\07. ALARMS\04. Alarms - Full Spectrum (Tenet Pulse Mode).nki",
+           note=36, description="scripted group filter cutoff table and rhythm sequencer"),
+    Target("squares_juno", r"E:\samplepacks\sfz\publicsamples-synths\publicsamples__Roland-Alpha-Juno\Kontakt\Square\Squares.nki",
+           note=24, description="low-keyed samples with a shifted playable range"),
+    Target("casio_modular", r"E:\samplepacks\sfz\publicsamples-synths\publicsamples__Casio-HT700-Waveform-Library\Modular Filter\ht700-00 Disting Resonator.nki",
+           description="samples in a similarly named sibling category folder"),
+    Target("drones_preserves", r"E:\samplepacks\sfz\publicsamples-synths\publicsamples__Drones\Kontakt\Computers Preserves.nki",
+           description="sample name with characters Windows filenames cannot hold"),
 ]
 
 
@@ -172,6 +184,7 @@ def bind_library(path: str):
         ("smp_sf_open", vp, [cp, cp, ci]), ("smp_sf_close", None, [vp]),
         ("smp_sf_preset_count", ci, [vp]), ("smp_sf_ignored", ci, [vp, cp, ci]),
         ("smp_sf_problem", cp, [vp]),
+        ("smp_sf_preset_info", ci, [vp, ci, ctypes.POINTER(ci), ctypes.POINTER(ci), cp, ci]),
         ("smp_synth_new", vp, [cd, ci]), ("smp_synth_free", None, [vp]),
         ("smp_synth_script_apply", ci, [vp, cp, cp, ci]),
         ("smp_synth_render_test", ci, [vp, cp, cl, ci, cp, ci]),
@@ -195,6 +208,7 @@ def probe_target(dll, target: Target, path: str, workdir: str) -> ProbeResult:
         r.failures.append("OPEN")
         r.seconds = time.perf_counter() - t0
         return r
+    bank = program = 0
     try:
         r.presets = int(dll.smp_sf_preset_count(f))
         ib = ctypes.create_string_buffer(2048)
@@ -202,6 +216,10 @@ def probe_target(dll, target: Target, path: str, workdir: str) -> ProbeResult:
         r.ignored = ib.value.decode("utf-8", "replace")
         prob = dll.smp_sf_problem(f)
         r.problem = prob.decode("utf-8", "replace") if prob else ""
+        if 0 <= target.preset < r.presets:
+            cb = ctypes.c_int(); cp = ctypes.c_int(); nm = ctypes.create_string_buffer(256)
+            dll.smp_sf_preset_info(f, target.preset, ctypes.byref(cb), ctypes.byref(cp), nm, 256)
+            bank, program = cb.value, cp.value
     finally:
         dll.smp_sf_close(f)
     if r.problem:
@@ -219,8 +237,8 @@ def probe_target(dll, target: Target, path: str, workdir: str) -> ProbeResult:
         r.seconds = time.perf_counter() - t0
         return r
     try:
-        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 %d\nsf_used 0:%d\n'
-                 % (path, target.preset, target.preset)).encode("utf-8")
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset %d %d\nsf_used %d:%d\n'
+                 % (path, bank, program, bank, program)).encode("utf-8")
         rc = dll.smp_synth_script_apply(s, state, err, 2048)
         if rc != 0:
             r.failures.append("APPLY")

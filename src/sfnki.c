@@ -68,7 +68,8 @@
 #define NKI_MAX_SNAPS   4096
 #define NKI_UP          6               /* folders deep a missing sample is searched */
 #define NKI_MAX_DIRS    20000           /* folders opened by searches, all samples together */
-#define NKI_SEARCH_MS   2000
+#define NKI_MAX_INDEX   131072          /* files indexed in a package, for relocated sample paths */
+#define NKI_SEARCH_MS   15000
 #define NKI_WP          (MAX_PATH * 4)
 
 typedef struct {
@@ -856,13 +857,13 @@ static int nki_find_in_dir(const wchar_t *dir, const wchar_t *name, int depth, N
 static void nki_index_scan(Nki *n, const wchar_t *dir, int depth) {
   wchar_t pat[NKI_WP], sub[NKI_WP];
   WIN32_FIND_DATAW fd; HANDLE h;
-  if (depth > NKI_UP || n->nidx >= 32768 || n->idx_dirs >= NKI_MAX_DIRS || GetTickCount64() > n->idx_until) return;
+  if (depth > NKI_UP || n->nidx >= NKI_MAX_INDEX || n->idx_dirs >= NKI_MAX_DIRS || GetTickCount64() > n->idx_until) return;
   if (swprintf(pat, NKI_WP, L"%ls\\*", dir) < 0) return;
   h = FindFirstFileW(pat, &fd);
   if (h == INVALID_HANDLE_VALUE) return;
   n->idx_dirs++;
   do {
-    if (n->nidx >= 32768 || n->idx_dirs >= NKI_MAX_DIRS || GetTickCount64() > n->idx_until) break;
+    if (n->nidx >= NKI_MAX_INDEX || n->idx_dirs >= NKI_MAX_DIRS || GetTickCount64() > n->idx_until) break;
     if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
     if (fd.cFileName[0] == L'.') continue;
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -905,6 +906,28 @@ static int nki_find_stem_dir(const wchar_t *dir, const wchar_t *stem, int depth,
   FindClose(h);
   return 0;
 }
+static int nki_dir_exists(const wchar_t *p) {
+  DWORD a = GetFileAttributesW(p);
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static int nki_sibling_prefix_dir(const wchar_t *parent, const wchar_t *stem) {
+  wchar_t pat[NKI_WP], sub[NKI_WP]; WIN32_FIND_DATAW fd; HANDLE h; size_t sl = wcslen(stem);
+  if (sl < 3) return 0;
+  if (swprintf(pat, NKI_WP, L"%ls\\*", parent) < 0) return 0;
+  h = FindFirstFileW(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do {
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+    if (wcslen(fd.cFileName) > sl && !_wcsnicmp(fd.cFileName, stem, sl)) {
+      if (swprintf(sub, NKI_WP, L"%ls\\%ls", parent, fd.cFileName) > 0 && nki_dir_exists(sub)) {
+        FindClose(h);
+        return 1;
+      }
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return 0;
+}
 static void nki_index_root(const wchar_t *dir, wchar_t *out, int cap) {
   wchar_t d[NKI_WP]; size_t n, cut = 0;
   wcsncpy(d, dir, NKI_WP - 1); d[NKI_WP - 1] = 0;
@@ -925,6 +948,34 @@ static void nki_index_root(const wchar_t *dir, wchar_t *out, int cap) {
     if (rn >= (size_t)cap) rn = (size_t)cap - 1;
     memcpy(out, d, rn * sizeof(wchar_t)); out[rn] = 0;
     return;
+  }
+  /* a package may keep its presets in a category folder (or a converter's folder) and its samples in a
+     sibling Audio/Samples folder or a similarly named sibling category; if so the package root is the parent */
+  {
+    wchar_t anc[NKI_WP], stem[NKI_WP], chk[NKI_WP];
+    const wchar_t *base = wcsrchr(d, L'\\');
+    const wchar_t *mk[4] = { L"Kontakt", L"Instruments", L"Samples", L"Audio" };
+    int level, k;
+    base = base ? base + 1 : d;
+    wcsncpy(stem, base, NKI_WP - 1); stem[NKI_WP - 1] = 0;
+    wcsncpy(anc, d, NKI_WP - 1); anc[NKI_WP - 1] = 0;
+    for (level = 0; level < 4; level++) {
+      wchar_t *sl = wcsrchr(anc, L'\\');
+      if (!sl) sl = wcsrchr(anc, L'/');
+      if (!sl || sl == anc) break;
+      *sl = 0;
+      if (!anc[0] || (anc[1] == L':' && !anc[2])) break;
+      for (k = 0; k < 4; k++) {
+        if (swprintf(chk, NKI_WP, L"%ls\\%ls", anc, mk[k]) > 0 && nki_dir_exists(chk)) {
+          wcsncpy(out, anc, (size_t)cap - 1); out[cap - 1] = 0;
+          return;
+        }
+      }
+      if (nki_sibling_prefix_dir(anc, stem)) {
+        wcsncpy(out, anc, (size_t)cap - 1); out[cap - 1] = 0;
+        return;
+      }
+    }
   }
   wcsncpy(out, d, (size_t)cap - 1); out[cap - 1] = 0;
 }
@@ -948,6 +999,22 @@ static char *nki_index_lookup(Nki *n, const wchar_t *base) {
     free(b);
   }
   return NULL;
+}
+
+/* Windows can't hold * ? < > " | : in a file name; libraries moved from another system often have those
+   characters replaced by _ on disk while the NKI still names the old file. Returns 1 when anything changed. */
+static int nki_sanitize_base(const wchar_t *base, wchar_t *out, size_t cap) {
+  size_t i; int changed = 0;
+  if (!cap) return 0;
+  for (i = 0; base[i] && i < cap - 1; i++) {
+    wchar_t c = base[i];
+    if (c == L'*' || c == L'?' || c == L'<' || c == L'>' || c == L'"' || c == L'|' || c == L':') {
+      c = L'_'; changed = 1;
+    }
+    out[i] = c;
+  }
+  out[i] = 0;
+  return changed;
 }
 
 /* resolves rel (relative to the nki folder unless absolute) to a path that exists, else NULL */
@@ -1059,6 +1126,16 @@ static char *nki_resolve(Nki *n, const char *rel) {
     if (nki_find_in_dir(n->dir, base, 0, n, found, NKI_WP)) { u = nki_narrow(found); goto done; }
     u = nki_index_lookup(n, base);
     if (u) goto done;
+    {
+      wchar_t sbase[NKI_WP];
+      if (nki_sanitize_base(base, sbase, NKI_WP)) {
+        if (swprintf(cand, NKI_WP, L"%ls%ls", n->dir, sbase) > 0 && nki_exists_w(cand)) { u = nki_narrow(cand); goto done; }
+        n->dirs_left = NKI_MAX_DIRS; n->until = GetTickCount64() + NKI_SEARCH_MS;
+        if (nki_find_in_dir(n->dir, sbase, 0, n, found, NKI_WP)) { u = nki_narrow(found); goto done; }
+        u = nki_index_lookup(n, sbase);
+        if (u) goto done;
+      }
+    }
   }
 done:
   free(stemw);
@@ -1341,7 +1418,7 @@ static void nki_emit_mods(SfzBuild *b, const NkiGroup *g, int script) {
     if (m->source == NKIM_S_CONSTANT) {
       if (m->target == NKIM_T_VOLUME) cgain *= nki_clampd(1.0 - m->intensity, 0.0, 4.0);
       else if (m->target == NKIM_T_PAN) cpan += nki_clampd(m->intensity, -1.0, 1.0) * 100.0;
-      else if (m->target == NKIM_T_CUTOFF) ccents += nki_clampd(-m->intensity * 12000.0, -12000.0, 12000.0);
+      else if (m->target == NKIM_T_CUTOFF) ccents += nki_clampd(m->intensity * 12000.0, -12000.0, 12000.0);
       continue;
     }
     if (m->source == NKIM_S_ENV) {
@@ -1604,7 +1681,7 @@ static int nki_feed_raw(SfzBuild *b, Nki *n, int script) {
       if (!script && g->start_mode == 1 && g->key_switch >= 0 && sw_hi >= sw_lo) {
         nki_opi(b, "sw_lokey", sw_lo); nki_opi(b, "sw_hikey", sw_hi); nki_opi(b, "sw_last", g->key_switch);
         if (n->has_sw_default) nki_opi(b, "sw_default", n->sw_default);
-      } else if (!script && (g->start_mode == 3 || g->start_mode == 4)) {
+      } else if (g->start_mode == 3 || g->start_mode == 4) {
         len = nki_seq_len(n, i, g->start_mode);
         pos = (g->cycle_class >= 0 ? g->cycle_class : 0) + 1;
         if (pos > len) pos = len;

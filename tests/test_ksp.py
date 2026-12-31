@@ -10,7 +10,7 @@ from test_nki import (write_k5_nki, write_nksn, snap_state, group_pub, zone_pub,
                       k2_xml, k2_group, k2_zone, write_k2, k2path, write_k5_nkm,
                       k42_scripted_program, k42_scripted_stream, k42_nkm_stream, k42_header, k42_standalone,
                       fastlz_literals, structured, fixed_array, internal_mod_blob, external_mod_blob,
-                      shaper_blob)
+                      shaper_blob, start_criteria)
 from test_sf2 import sf_open, presets, regions
 from test_sfz import RATE, OUT, sine, write_wav, ignored, write_sfz, Player, on, off, opened
 
@@ -2244,6 +2244,19 @@ def test_saved_nki_fx_state_applies_to_unscripted_instruments(lib, tmp_path):
     tail = float(np.sqrt(np.mean(np.square(snd[int(0.2 * OUT):int(0.45 * OUT)]))))
     assert head > 0.02
     assert tail > 0.001
+
+
+def test_saved_insert_delay_zero_output_keeps_dry_signal(lib, tmp_path):
+    """A saved delay insert with Output level 0 and Dry level 0 dB passes the dry signal, not silence:
+    insert Output Gain scales the effect's wet path; dry has its own level."""
+    dry = _render(lib, _saved_fx_unscripted_nki(tmp_path, "InsertDryOnly"),
+                  0, tmp_path, "insert_dry_only", secs=0.22, events="midi 144 60 100 0\n")
+    fx = _k5_fx_array_chunk({0: _k5_parfx(18, 67, 0, 0, b"", out=0.0, dry=1.0)})
+    only_dry = _render(lib, _saved_fx_unscripted_nki(tmp_path, "InsertMutedWet", prog_extra=fx),
+                       0, tmp_path, "insert_muted_wet", secs=0.22, events="midi 144 60 100 0\n")
+    assert _rms(dry) > 0.01
+    assert _rms(only_dry) > 0.01
+    assert float(np.max(np.abs(only_dry - dry))) < 1e-4
 
 
 def test_saved_nki_irc_file_list_index_loads_impulse_response(lib, tmp_path):
@@ -4512,6 +4525,25 @@ end on
         lib.smp_synth_free(s)
 
 
+def test_ksp_real_to_int_truncates_toward_zero(lib):
+    """KSP's real_to_int drops the fractional part (including for negative values), while round() rounds."""
+    source = """{ Compiled on test }
+on init
+  declare $ok := 0
+  if (real_to_int(3.99) = 3 and real_to_int(0.99) = 0 and real_to_int(-3.99) = -3 and int(2.99) = 2 and round(3.6) = 4)
+    $ok := 1
+  end if
+end on
+"""
+    p = _compile(lib, source)
+    st = lib.smp_ksp_state_new(p)
+    assert st
+    try:
+        assert lib.smp_ksp_get_int(st, b"$ok", 0) == 1
+    finally:
+        lib.smp_ksp_state_free(st)
+
+
 def test_ksp_tempo_transport_and_duration_variables(lib):
     """KSP timing variables follow the host tempo, time signature, song position and script slot."""
     source = """{ Compiled on test }
@@ -4964,6 +4996,34 @@ def _scripted_mod_nki(tmp_path, name, children):
                         files=["a.wav"], script=FILTER_MOD_SCRIPT)
 
 
+def test_scripted_nki_group_round_robin_start_criteria(lib, tmp_path):
+    """Group cycle/random start criteria still select one template group per note when a KSP script is present."""
+    inst = tmp_path / "RRInst"
+    inst.mkdir()
+    n = RATE // 2
+    write_wav(inst / "low.wav", sine(n, 440.0))
+    write_wav(inst / "high.wav", sine(n, 880.0))
+    script = "{ Compiled on test }\non init\n  declare $x := 0\nend on\n"
+    nki = write_k5_nki(inst / "RR.nki", name="RR",
+                       groups=[(group_pub("G0"), pchunk(0x38, start_criteria(3, cycle=0))),
+                               (group_pub("G1"), pchunk(0x38, start_criteria(3, cycle=1)))],
+                       zones=[(0, zone_pub(root_key=60, low_key=60, high_key=60, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0))),
+                              (1, zone_pub(root_key=60, low_key=60, high_key=60, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=1), pchunk(0x39, loop_array(0)))],
+                       files=["low.wav", "high.wav"], script=script)
+    x = _render(lib, nki, 0, tmp_path, "script_rr", secs=0.85,
+                events="midi 144 60 100 0\nmidi 128 60 0 8000\n"
+                       "midi 144 60 100 24000\nmidi 128 60 0 32000\n")
+    def energy(seg, hz):
+        t = np.arange(len(seg)) / OUT
+        return abs(np.sum(seg.mean(axis=1) * np.exp(-2j * np.pi * hz * t)))
+    first = x[int(0.03 * OUT):int(0.15 * OUT)]
+    second = x[int(0.53 * OUT):int(0.65 * OUT)]
+    assert energy(first, 440.0) > energy(first, 880.0) * 2.0
+    assert energy(second, 880.0) > energy(second, 440.0) * 2.0
+
+
 def test_scripted_nki_filter_envelope_and_external_cutoff_modulators(lib, tmp_path):
     """A K5 group filter envelope opens a script-set group low-pass filter and decays it closed; an external
     CC-to-cutoff modulator opens the same filter while the controller is raised."""
@@ -5082,6 +5142,38 @@ end on
     half = _render(lib, make("GenMod25", 250000), 0, tmp_path, "gen_mod_25", secs=0.2)
     assert _rms(dry) > 0.01
     assert 0.68 < _rms(half) / _rms(dry) < 0.82, (_rms(dry), _rms(half))
+
+
+def test_scripted_table_cutoff_intensity_opens_group_filter(lib, tmp_path):
+    """A positive constant cutoff modulation opens the group filter, as Breakout's TABLE_CUTOFF does; zero
+    intensity leaves the base cutoff (not the other way around)."""
+    def make(tag, intensity):
+        inst = tmp_path / tag / "Instruments"
+        inst.mkdir(parents=True)
+        n = RATE
+        write_wav(inst / "a.wav", sine(n, 440.0))
+        script = """{ Compiled on test }
+on init
+  declare $m := -1
+  $m := find_mod(0, "TABLE_CUTOFF")
+end on
+on note
+  ignore_event($EVENT_ID)
+  set_engine_par($ENGINE_PAR_CUTOFF, 100000, 0, -1, -1)
+  set_engine_par($ENGINE_PAR_MOD_TARGET_INTENSITY, %d, 0, $m, -1)
+  play_note($EVENT_NOTE, $EVENT_VELOCITY, 0, 150000)
+end on
+""" % intensity
+        mods = pchunk(0x3C, fixed_array([(0, 0x0C, external_mod_blob(9, "filterCutoff", 1.0, name="TABLE_CUTOFF"))], slots=32))
+        return write_k5_nki(inst / (tag + ".nki"), name=tag,
+                            groups=[(group_pub("G0"), mods)],
+                            zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                                num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                            files=["a.wav"], script=script)
+    openr = _render(lib, make("CutBoost", 1000000), 0, tmp_path, "cut_boost", secs=0.2)
+    dark = _render(lib, make("CutBase", 0), 0, tmp_path, "cut_base", secs=0.2)
+    assert _rms(openr) > 0.03
+    assert _rms(dark) < _rms(openr) * 0.25, (_rms(openr), _rms(dark))
 
 
 def test_ksp_note_expressions_and_ump_per_note_controllers_shape_voices(lib, tmp_path):

@@ -2066,6 +2066,18 @@ def test_nki_constant_modulators_and_zero_intensity(lib, tmp_path):
         assert ignored(lib, f) == (0, "")
         x, _ = note(lib, f, 69, n=int(0.3 * OUT))
         rms = float(np.sqrt(np.mean(x[int(0.05 * OUT):int(0.25 * OUT)] ** 2)))
+        assert rms > base_rms * 0.9, (base_rms, rms)
+    finally:
+        lib.smp_sf_close(f)
+
+    cut_inv = _mod_nki(tmp_path, "ConstCutInv", pchunk(0x3C, fixed_array([
+        (0, 0x0C, external_mod_blob(9, "filterCutoff", 0.8, flags=0x12, name="TABLE_CUTOFF")),
+    ], slots=32)))
+    f = opened(lib, cut_inv)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, _ = note(lib, f, 69, n=int(0.3 * OUT))
+        rms = float(np.sqrt(np.mean(x[int(0.05 * OUT):int(0.25 * OUT)] ** 2)))
         assert rms < base_rms * 0.2, (base_rms, rms)
     finally:
         lib.smp_sf_close(f)
@@ -2337,6 +2349,77 @@ def test_nki_k1_niss_pitch_envelope_lfo_and_filter_mods(lib, tmp_path):
         early = peak_hz(x[int(0.015 * OUT):int(0.10 * OUT), 0], OUT)
         late = peak_hz(x[int(0.35 * OUT):int(0.65 * OUT), 0], OUT)
         assert early > 620 and abs(late - 440) < 12
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k5_sample_name_with_windows_invalid_characters(lib, tmp_path):
+    """Samples exported from another system can have * or ? replaced by _ on disk while the old path in the
+    NKI still names them; the fallback search should still find the file by its name."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Kontakt"
+    samples = libdir / "Audio" / "Sub"
+    inst.mkdir(parents=True)
+    samples.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(samples / "bad_name_.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "Wild.nki", name="Wild",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["Users/old/Audio/bad*name?.wav"])
+    f = opened(lib, nki)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, nv = note(lib, f, 60)
+        assert nv == 1 and np.max(np.abs(x)) > 0.01
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k5_sample_in_similar_sibling_category_folder(lib, tmp_path):
+    """An NKI in a category folder whose samples sit in a sibling category with a longer matching name
+    (Modular Filter -> Modular Filters) resolves them from the package root."""
+    libdir = tmp_path / "Library"
+    inst = libdir / "Modular Filter"
+    samples = libdir / "Modular Filters" / "00 Patch"
+    inst.mkdir(parents=True)
+    samples.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(samples / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "Patch.nki", name="Patch",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["Users/old/a.wav"])
+    f = opened(lib, nki)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, nv = note(lib, f, 60)
+        assert nv == 1 and np.max(np.abs(x)) > 0.01
+    finally:
+        lib.smp_sf_close(f)
+
+
+def test_nki_k5_sample_in_ancestor_package_audio_folder(lib, tmp_path):
+    """An NKI inside a converted Reason/NN-XT subfolder finds a sample in the package's Audio folder above it."""
+    pkg = tmp_path / "Package"
+    inst = pkg / "Modular" / "Reason" / "NN-XT"
+    samples = pkg / "Modular" / "Audio" / "Multisamples" / "sub"
+    inst.mkdir(parents=True)
+    samples.mkdir(parents=True)
+    n = RATE // 2
+    write_wav(samples / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(inst / "Patch.nki", name="Patch",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["Users/old/a.wav"])
+    f = opened(lib, nki)
+    try:
+        assert ignored(lib, f) == (0, "")
+        x, nv = note(lib, f, 60)
+        assert nv == 1 and np.max(np.abs(x)) > 0.01
     finally:
         lib.smp_sf_close(f)
 

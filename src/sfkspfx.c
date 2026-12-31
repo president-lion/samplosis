@@ -141,6 +141,20 @@ static double ksp_gain(double v) {
   double g = x * x * x;
   return g > 16.0 ? 16.0 : g;
 }
+/* Effects that mix a dry path with an effect output: their Output Gain scales the wet path, so it must not
+   attenuate the separately controlled dry level. Inline processors (filter, EQ, dynamics, ...) apply it to
+   their whole output instead. */
+static int kfx_has_dry_path(int type) {
+  switch (type) {
+    case KSP_EFX_REPLIKA: case KSP_EFX_DELAY: case KSP_EFX_IRC:
+    case KSP_EFX_REVERB2: case KSP_EFX_REVERB: case KSP_EFX_CHORUS:
+    case KSP_EFX_FLANGER: case KSP_EFX_PHASER: case KSP_EFX_PLATEREVERB:
+    case KSP_EFX_RAUM:
+      return 1;
+    default:
+      return 0;
+  }
+}
 
 static void slot_defaults(KFxSlot *s) {
   memset(s->p, 0, sizeof s->p);
@@ -699,7 +713,7 @@ static void ir_block_conv(KFxSlot *s) {
   s->ir_blocks = cur + 1;
 }
 static void ir_run(KFxSlot *s, float *l, float *r, int n, double rate) {
-  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
+  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]) * ksp_gain(s->p[P_OUT_GAIN]);
   double ag = kclamp(s->p[P_IRC_AUTOGAIN] / 1000000.0, 0.0, 1.0);
   int preframes, i;
   if (ag > 0 && s->ir_norm > 0) wet *= pow((double)s->ir_norm, ag);
@@ -960,7 +974,7 @@ static void delay_run(KFxSlot *s, float *l, float *r, int n, double bpm, double 
   lpk = 1.0 - exp(-2.0 * KFX_PI * lc_hz / rate);          /* one-pole high-pass coefficient */
   hpk = 1.0 - exp(-2.0 * KFX_PI * hc_hz / rate);          /* one-pole low-pass coefficient */
   dry = ksp_gain(s->p[P_DRY]);
-  wet = ksp_gain(s->p[P_GAIN]);
+  wet = ksp_gain(s->p[P_GAIN]) * ksp_gain(s->p[P_OUT_GAIN]);
   depth = kclamp(s->p[P_RDL_DEPTH] / 1000000.0, 0, 1);
   rate_hz = 0.05 + kclamp(s->p[P_RDL_RATE] / 1000000.0, 0, 1) * 8.0;
   rate_hz *= 0.6 + kclamp(s->p[P_RDL_FEEL] / 1000000.0, 0, 1) * 0.8;
@@ -1167,7 +1181,7 @@ static void reverb_run(KFxSlot *s, float *l, float *r, int n, double rate, int m
     er_hpk = (float)(1.0 - exp(-2.0 * KFX_PI * er_lp_hz / rate));
   }
   dry = ksp_gain(s->p[P_DRY]);
-  wet = ksp_gain(s->p[P_GAIN]);
+  wet = ksp_gain(s->p[P_GAIN]) * ksp_gain(s->p[P_OUT_GAIN]);
   if (!s->running) { slot_clear_state(s); s->running = 1; }
   s->rev_fb = (float)(0.7 + 0.28 * room);
   s->rev_damp = (float)damp;
@@ -1249,7 +1263,7 @@ static void reverb_run(KFxSlot *s, float *l, float *r, int n, double rate, int m
 /* ---- chorus / flanger / phaser / gainer ---- */
 
 static void chorus_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
-  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
+  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]) * ksp_gain(s->p[P_OUT_GAIN]);
   double depth = kclamp(s->p[P_CH_DEPTH] / 1000000.0, 0, 1);
   double speed = kclamp(s->p[P_CH_SPEED] / 1000000.0, 0, 1);
   double phase = kclamp(s->p[P_CH_PHASE] / 1000000.0, 0, 1);
@@ -1302,7 +1316,7 @@ static void chorus_run(KFxSlot *s, float *l, float *r, int n, double bpm, double
 }
 
 static void flanger_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
-  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
+  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]) * ksp_gain(s->p[P_OUT_GAIN]);
   double depth = kclamp(s->p[P_FL_DEPTH] / 1000000.0, 0, 1);
   double speed = kclamp(s->p[P_FL_SPEED] / 1000000.0, 0, 1);
   double phase = kclamp(s->p[P_FL_PHASE] / 1000000.0, 0, 1);
@@ -1338,7 +1352,7 @@ static void flanger_run(KFxSlot *s, float *l, float *r, int n, double bpm, doubl
 }
 
 static void phaser_run(KFxSlot *s, float *l, float *r, int n, double bpm, double rate) {
-  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]);
+  double dry = ksp_gain(s->p[P_DRY]), wet = ksp_gain(s->p[P_GAIN]) * ksp_gain(s->p[P_OUT_GAIN]);
   double depth = kclamp(s->p[P_PH_DEPTH] / 1000000.0, 0, 1);
   double speed = kclamp(s->p[P_PH_SPEED] / 1000000.0, 0, 1);
   double phase = kclamp(s->p[P_PH_PHASE] / 1000000.0, 0, 1);
@@ -1847,7 +1861,7 @@ void kspfx_process_tap(KspFx *fx, float *l, float *r, int n, double bpm,
       continue;
     }
     kfx_run_slot(s, l, r, n, bpm, fx->rate);
-    apply_out_gain(s, l, r, n);
+    if (!kfx_has_dry_path(s->type)) apply_out_gain(s, l, r, n);
   }
   for (i = 0; i < n; i++) {
     if (!(fabsf(l[i]) < 1e30f)) l[i] = 0;
@@ -1918,7 +1932,7 @@ void kspfx_process_sends(KspFx *fx, float *l, float *r, int n, double bpm,
       double g = ksp_gain(s->p[P_GAIN]);
       for (i = 0; i < n; i++) { tmp_l[i] = (float)(tmp_l[i] * g); tmp_r[i] = (float)(tmp_r[i] * g); }
     }
-    apply_out_gain(s, tmp_l, tmp_r, n);
+    if (!kfx_has_dry_path(s->type)) apply_out_gain(s, tmp_l, tmp_r, n);
     for (i = 0; i < n; i++) {
       float a = tmp_l[i], b = tmp_r[i];
       if (a == a && fabsf(a) < 1e30f) l[i] += a;
