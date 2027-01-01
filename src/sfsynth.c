@@ -131,10 +131,14 @@ typedef struct {
   int mode;                       /* MODE_ONE or MODE_ALL */
   int bank, program;              /* one mode's preset */
   int channel;                    /* one mode: 0 every channel, else 1..16 */
-  int pin[NCH];                   /* all mode: bank * 128 + program the channel always plays, or -1 */
+  int pin[NCH];                   /* all mode: (bank << 16) | program the channel always plays, or -1 */
   int out[NCH];                   /* all mode: the channel's output, 0..15 */
   const KspUiOverSnap *uiover;    /* KSP UI control values to restore */
 } Cfg;
+
+static int pin_pack(int bank, int program) { return (bank << 16) | (program & 0xFFFF); }
+static int pin_bank(int v) { return (v >> 16) & 0xFFFF; }
+static int pin_program(int v) { return v & 0xFFFF; }
 
 typedef struct ScriptCtx ScriptCtx;
 
@@ -722,9 +726,9 @@ static int want_preset(const SmpSynth *s, int c, int *drum) {
     return lookup(f, s->cfg.bank, s->cfg.program, *drum);
   }
   if (s->cfg.pin[c] >= 0) {
-    bank = s->cfg.pin[c] / 128;
+    bank = pin_bank(s->cfg.pin[c]);
     *drum = bank >= 127;
-    return lookup(f, bank, s->cfg.pin[c] % 128, *drum);
+    return lookup(f, bank, pin_program(s->cfg.pin[c]), *drum);
   }
   bank = h->bank;
   if (c == 9 && bank != 127 && bank != 128) bank = 128;   /* channel 10: drums unless a drum bank came in */
@@ -4822,7 +4826,7 @@ static KspUiSnap *ksp_ui_preview_build(SmpSynth *s) {
   if (s->mcfg.mode == MODE_ONE) {
     preset = lookup(s->font, s->mcfg.bank, s->mcfg.program, s->mcfg.bank >= 127);
   } else {
-    if (s->mcfg.pin[0] >= 0) preset = lookup(s->font, s->mcfg.pin[0] / 128, s->mcfg.pin[0] % 128, s->mcfg.pin[0] / 128 >= 127);
+    if (s->mcfg.pin[0] >= 0) preset = lookup(s->font, pin_bank(s->mcfg.pin[0]), pin_program(s->mcfg.pin[0]), pin_bank(s->mcfg.pin[0]) >= 127);
     else preset = lookup(s->font, 0, 0, 0);
   }
   if (preset < 0 || preset >= kf->npresets) return ksp_ui_snap_alloc_empty(s->font, -1, -1);
@@ -5813,7 +5817,7 @@ SMP_API int smp_synth_script_write(const SmpSynth *s, char *out, int cap) {
   else snprintf(line, sizeof line, "sf_channel all\n");
   put(&o, line);
   for (i = 0; i < NCH; i++)
-    if (c->pin[i] >= 0) { snprintf(line, sizeof line, "sf_channel_preset %d %d %d\n", i + 1, c->pin[i] / 128, c->pin[i] % 128); put(&o, line); }
+    if (c->pin[i] >= 0) { snprintf(line, sizeof line, "sf_channel_preset %d %d %d\n", i + 1, pin_bank(c->pin[i]), pin_program(c->pin[i])); put(&o, line); }
   for (i = 0; i < NCH; i++)
     if (c->out[i]) { snprintf(line, sizeof line, "sf_output %d %d\n", i + 1, c->out[i] + 1); put(&o, line); }
   if (s->font) {                                /* the presets in use: the channels' and the held sf_used ones */
@@ -5938,8 +5942,8 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
       else if (!strcmp(rest, "all")) c.mode = MODE_ALL;
       else { snprintf(m, sizeof m, "sf_mode is one or all, not '%s'", rest); fail(err, cap, lineno, m); return 1; }
     } else if (!strcmp(name, "sf_preset")) {
-      int v[2], lo[2] = {0, 0}, hi[2] = {16383, 127};
-      if (!ints(rest, 2, v, lo, hi)) { snprintf(m, sizeof m, "sf_preset needs a bank and a program (0 to 127), not '%s'", rest); fail(err, cap, lineno, m); return 1; }
+      int v[2], lo[2] = {0, 0}, hi[2] = {16383, 65535};
+      if (!ints(rest, 2, v, lo, hi)) { snprintf(m, sizeof m, "sf_preset needs a bank (0 to 16383) and a program (0 to 65535), not '%s'", rest); fail(err, cap, lineno, m); return 1; }
       c.bank = v[0]; c.program = v[1];
     } else if (!strcmp(name, "sf_channel")) {
       int v[1], lo[1] = {1}, hi[1] = {16};
@@ -5947,9 +5951,9 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
       else if (ints(rest, 1, v, lo, hi)) c.channel = v[0];
       else { snprintf(m, sizeof m, "sf_channel is all or 1 to 16, not '%s'", rest); fail(err, cap, lineno, m); return 1; }
     } else if (!strcmp(name, "sf_channel_preset")) {
-      int v[3], lo[3] = {1, 0, 0}, hi[3] = {16, 16383, 127};
-      if (!ints(rest, 3, v, lo, hi)) { snprintf(m, sizeof m, "sf_channel_preset needs a channel (1 to 16), a bank and a program, not '%s'", rest); fail(err, cap, lineno, m); return 1; }
-      c.pin[v[0] - 1] = v[1] * 128 + v[2];
+      int v[3], lo[3] = {1, 0, 0}, hi[3] = {16, 16383, 65535};
+      if (!ints(rest, 3, v, lo, hi)) { snprintf(m, sizeof m, "sf_channel_preset needs a channel (1 to 16), a bank (0 to 16383) and a program (0 to 65535), not '%s'", rest); fail(err, cap, lineno, m); return 1; }
+      c.pin[v[0] - 1] = pin_pack(v[1], v[2]);
     } else if (!strcmp(name, "sf_output")) {
       int v[2], lo[2] = {1, 1}, hi[2] = {16, 16};
       if (!ints(rest, 2, v, lo, hi)) { snprintf(m, sizeof m, "sf_output needs a channel and an output, 1 to 16 each, not '%s'", rest); fail(err, cap, lineno, m); return 1; }
@@ -5964,7 +5968,7 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
         if (*e != ':' || !isdigit((unsigned char)e[1])) goto bad_used;
         q = e + 1;
         pr = strtol(q, &e, 10);
-        if ((*e && !isspace((unsigned char)*e)) || b > 16383 || pr > 127) goto bad_used;
+        if ((*e && !isspace((unsigned char)*e)) || b > 16383 || pr > 65535) goto bad_used;
         if (nu < MAXUSED) { ub[nu] = (int)b; up[nu] = (int)pr; nu++; }
         q = e;
         while (isspace((unsigned char)*q)) q++;
@@ -6047,7 +6051,7 @@ static int script_apply(SmpSynth *s, const char *text, char *err, int cap, int c
     if (kf && s->font) {
       int preset;
       if (c.mode == MODE_ONE) preset = lookup(s->font, c.bank, c.program, c.bank >= 127);
-      else if (c.pin[0] >= 0) preset = lookup(s->font, c.pin[0] / 128, c.pin[0] % 128, c.pin[0] / 128 >= 127);
+      else if (c.pin[0] >= 0) preset = lookup(s->font, pin_bank(c.pin[0]), pin_program(c.pin[0]), pin_bank(c.pin[0]) >= 127);
       else preset = lookup(s->font, 0, 0, 0);
       if (preset >= 0) kpv = ksp_font_preset_part(kf, preset);
     }

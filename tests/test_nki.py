@@ -2424,6 +2424,51 @@ def test_nki_k5_sample_in_ancestor_package_audio_folder(lib, tmp_path):
         lib.smp_sf_close(f)
 
 
+def test_nki_snapshot_program_above_127_applies(lib, tmp_path):
+    """Instruments with more than 128 snapshots number their presets past 127; sf_preset and sf_used must
+    accept those program numbers and select the right snapshot."""
+    libdir = tmp_path / "Library"
+    (libdir / "Instruments").mkdir(parents=True)
+    (libdir / "Snapshots" / "Many").mkdir(parents=True)
+    n = RATE // 4
+    write_wav(libdir / "Instruments" / "a.wav", sine(n, 440.0))
+    nki = write_k5_nki(libdir / "Instruments" / "Many.nki", name="Many",
+                       groups=[(group_pub("G0"), b"")],
+                       zones=[(0, zone_pub(root_key=60, low_key=0, high_key=127, low_vel=1, high_vel=127,
+                                           num_frames=n, filename_id=0), pchunk(0x39, loop_array(0)))],
+                       files=["a.wav"])
+    for k in range(130):
+        write_nksn(libdir / "Snapshots" / "Many" / ("S%03d.nksn" % k),
+                   snap_state([1.0], [0.0], [0], []))
+    f = opened(lib, nki)
+    try:
+        assert lib.smp_sf_preset_count(f) == 130
+        ps = presets(lib, f)
+        assert ps[0] == (0, 0, "S000") and ps[129] == (0, 129, "S129"), ps[-1]
+    finally:
+        lib.smp_sf_close(f)
+    s = lib.smp_synth_new(float(RATE), 256)
+    assert s
+    try:
+        err = ctypes.create_string_buffer(1024)
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode one\nsf_preset 0 129\n'
+                 'sf_used 0:129\n' % nki).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        out = tmp_path / "many.wav"
+        events = "midi 144 60 100 0\nmidi 128 60 0 8000\n"
+        assert lib.smp_synth_render_test(s, events.encode(), 12000, 256, str(out).encode(), 0) == 0
+        x, _ = sf.read(out, dtype="float32", always_2d=True)
+        assert np.max(np.abs(x)) > 0.01
+        state = ('plays soundfont\nsoundfont "%s"\nsf_mode all\nsf_channel_preset 1 0 129\n'
+                 'sf_used 0:129\n' % nki).encode()
+        assert lib.smp_synth_script_apply(s, state, err, 1024) == 0, err.value
+        assert lib.smp_synth_render_test(s, events.encode(), 12000, 256, str(out).encode(), 0) == 0
+        x, _ = sf.read(out, dtype="float32", always_2d=True)
+        assert np.max(np.abs(x)) > 0.01
+    finally:
+        lib.smp_synth_free(s)
+
+
 def test_nki_k5_sample_in_sibling_package_folder_with_old_path(lib, tmp_path):
     """A K5 file list with the author's old machine path finds the sample by name in the package folder beside
     the instrument folder, as laid out by converted or relocated libraries."""
